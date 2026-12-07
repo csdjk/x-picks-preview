@@ -104,7 +104,6 @@ function card(entry) {
     thumb.src = entry.media.path;
     thumb.alt = '';
     thumb.loading = 'lazy';
-    thumb.addEventListener('error', () => thumb.remove());
     marker.replaceChildren(thumb);
     thumb.addEventListener('error', () => { marker.textContent = '图片'; }, {once: true});
   }
@@ -297,7 +296,7 @@ async function load() {
     get('title').textContent = isToday ? '今日精选' : '最近一期精选';
     get('edition-date').dateTime = batch.date;
     get('edition-date').textContent = batch.date.replaceAll('-', ' / ');
-    get('update').textContent = '北京时间 ' + dayKey(updated) + ' ' + clockFormatter.format(updated) + ' 更新'
+    get('update').textContent = '北京时间 ' + clockFormatter.format(updated) + ' 更新'
       + (isToday ? '' : ' · 今日尚无新一期');
     entries = batch.items;
     batchLoaded = true;
