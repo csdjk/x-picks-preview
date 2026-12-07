@@ -5,14 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#202622">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css">
-  <script type="module" src="app.js"></script>
+  <link rel="stylesheet" href="style.css?v=2">
+  <script type="module" src="app.js?v=2"></script>
 </head>
 <body>
   <header class="masthead">
     <div class="wrap masthead-inner">
       <a class="brand" href="./" aria-label="X 每日选题首页"><span aria-hidden="true">X</span> 每日选题</a>
-      <time id="edition-date" class="edition" aria-label="本期日期"></time>
+      <div class="masthead-actions">
+        <a class="feedback-access" href="https://github.com/csdjk/x-picks-feedback/issues" target="_blank" rel="noopener noreferrer">我的反馈 ↗</a>
+        <time id="edition-date" class="edition" aria-label="本期日期"></time>
+      </div>
     </div>
   </header>
   <main class="wrap" id="workspace">
@@ -54,14 +57,23 @@
     <div id="toast" class="toast" role="status" hidden></div>
   </main>
   <template id="card-template">
-    <button class="card" type="button">
+    <article class="card">
+      <button class="card-open" type="button">
       <span class="card-icon" aria-hidden="true"></span>
       <span class="card-summary">
         <span class="card-meta"><span class="topic"></span><span class="card-state"></span></span>
         <strong class="card-title"></strong>
         <span class="card-desc"></span>
       </span>
-    </button>
+      </button>
+      <div class="card-tools">
+        <a class="card-source" target="_blank" rel="noopener noreferrer"></a>
+        <div class="votes" role="group" aria-label="选题反馈">
+          <a class="vote" data-value="1" target="_blank" rel="noopener noreferrer" aria-label="喜欢这个选题">👍</a>
+          <a class="vote" data-value="-1" target="_blank" rel="noopener noreferrer" aria-label="不喜欢这个选题">👎</a>
+        </div>
+      </div>
+    </article>
   </template>
   <template id="detail-template">
     <article class="detail">
@@ -79,6 +91,9 @@
       <div class="body-head"><h3>发帖文案</h3><button class="copy secondary" type="button">复制文案</button></div>
       <p class="body-text"></p>
       <a class="official" target="_blank" rel="noopener noreferrer"></a>
+      <section class="details-sources" aria-label="选题来源">
+        <h3>选题来源</h3><ul></ul>
+      </section>
       <div class="detail-actions">
         <a class="compose primary" target="_blank" rel="noopener noreferrer">去 X 发帖 ↗</a>
         <button class="skip secondary" type="button">跳过</button>

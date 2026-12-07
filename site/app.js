@@ -1,3 +1,5 @@
+import {feedbackURL} from "./feedback.js";
+
 const scopeLabels = {game: '游戏与开发', ai: 'AI', github: 'GitHub'};
 const mediaLabels = {image: '图片', video: '视频', gif: 'GIF', text: '纯文本'};
 const stateLabels = {skipped: '已跳过', posted: '已发'};
@@ -17,6 +19,7 @@ let feedbackTimer;
 let listScroll = 0;
 let flags = {};
 let batchLoaded = false;
+let batchDate;
 try {
   flags = JSON.parse(localStorage.getItem(storageKey)) || {};
 } catch {}
@@ -94,6 +97,10 @@ function shortBody(entry) {
     : entry.body;
 }
 
+function sourcesFor(entry) {
+  return entry.sources || (entry.url ? [{label: entry.original ? '主参考资料' : '官方来源', url: entry.url}] : []);
+}
+
 function card(entry) {
   const node = get('card-template').content.firstElementChild.cloneNode(true);
   const marker = node.querySelector('.card-icon');
@@ -108,12 +115,26 @@ function card(entry) {
     thumb.addEventListener('error', () => { marker.textContent = '图片'; }, {once: true});
   }
   node.dataset.entry = entry.id;
-  node.setAttribute('aria-current', String(entry.id === selectedId));
+  const opener = node.querySelector('.card-open');
+  const primary = sourcesFor(entry)[0];
+  const source = node.querySelector('.card-source');
+  if (primary) {
+    source.href = primary.url;
+    source.textContent = primary.label + ' ↗';
+    source.title = new URL(primary.url).hostname;
+  } else {
+    source.hidden = true;
+  }
+  for (const vote of node.querySelectorAll('.vote')) {
+    vote.href = feedbackURL(entry, batchDate, Number(vote.dataset.value));
+    vote.title = vote.getAttribute('aria-label') + '，在 GitHub 确认';
+  }
+  opener.setAttribute('aria-current', String(entry.id === selectedId));
   node.querySelector('.topic').textContent = scopeLabels[entry.scope] + ' · ' + mediaLabels[entry.media?.type || 'text'];
   node.querySelector('.card-state').textContent = [labels.saved ? '已收藏' : '', stateLabels[labels.status] || ''].filter(Boolean).join(' · ');
   node.querySelector('.card-title').textContent = entry.title;
   node.querySelector('.card-desc').textContent = shortBody(entry).split('\n')[0];
-  node.addEventListener('click', () => {
+  opener.addEventListener('click', () => {
     selectedId = entry.id;
     if (mobile.matches) {
       listScroll = window.scrollY;
@@ -134,7 +155,7 @@ function restoreList(restoreFocus = true) {
   get('workbench').classList.remove('show-detail');
   if (restoreFocus && mobile.matches) {
     requestAnimationFrame(() => {
-      const match = [...get('list').querySelectorAll('[data-entry]')].find((node) => node.dataset.entry === selectedId);
+      const match = [...get('list').querySelectorAll('[data-entry]')].find((node) => node.dataset.entry === selectedId)?.querySelector('.card-open');
       (match || get('query')).focus({preventScroll: true});
       window.scrollTo(0, listScroll);
     });
@@ -187,6 +208,21 @@ function renderPreview(entry) {
     official.textContent = entry.url;
   } else {
     query('.official').hidden = true;
+  }
+  const references = sourcesFor(entry);
+  if (!references.length) {
+    query('.details-sources').hidden = true;
+  } else {
+    for (const reference of references) {
+      const item = document.createElement('li');
+      const link = document.createElement('a');
+      link.href = reference.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = reference.label + ' · ' + new URL(reference.url).hostname + ' ↗';
+      item.append(link);
+      query('.details-sources ul').append(item);
+    }
   }
   const compose = query('.compose');
   compose.href = 'https://x.com/intent/tweet?' + new URLSearchParams({text: entry.body});
@@ -290,7 +326,7 @@ async function load() {
     const response = await fetch('data/latest.json', {cache: 'no-cache'});
     if (!response.ok) throw new Error('选题数据不可用');
     const batch = await response.json();
-    if (batch.version !== 1 || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
+    if (![1, 2].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
     const updated = new Date(batch.updated_at);
     const isToday = batch.date === dayKey(new Date());
     get('title').textContent = isToday ? '今日精选' : '最近一期精选';
@@ -300,6 +336,7 @@ async function load() {
       + (isToday ? '' : ' · 今日尚无新一期');
     entries = batch.items;
     batchLoaded = true;
+    batchDate = batch.date;
     render();
   } catch {
     get('update').textContent = '暂时无法读取选题。';

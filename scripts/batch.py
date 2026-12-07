@@ -22,6 +22,7 @@ MAX_MANIFEST_BYTES = 256 * 1024
 MANIFEST = "data/latest.json"
 EVENT = re.compile(r"[a-z0-9][a-z0-9._-]{0,139}")
 SCOPE = {"game", "ai", "github"}
+SOURCE_TYPES = {"official", "discovery", "evidence"}
 FORMAT = {".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "gif", ".mp4": "video"}
 
 
@@ -62,16 +63,19 @@ def validate_manifest(batch):
     require(isinstance(batch, dict) and set(batch) == {"version", "date", "updated_at", "items"},
             "公开清单字段不匹配")
     day = date.fromisoformat(batch["date"])
-    require(batch["version"] == 1 and timestamp(batch["updated_at"]).date() == day, "清单版本或日期不匹配")
+    version = batch["version"]
+    require(type(version) is int and version in {1, 2} and timestamp(batch["updated_at"]).date() == day,
+            "清单版本或日期不匹配")
     items = batch["items"]
     require(isinstance(items, list) and len(items) <= 20, "每期最多 20 条")
     ids = set()
     projects = set()
     media = {}
     for entry in items:
-        require(isinstance(entry, dict) and set(entry) == {
-            "id", "title", "scope", "topic", "url", "body", "score", "original", "media"
-        }, "稿件字段不匹配")
+        fields = {"id", "title", "scope", "topic", "url", "body", "score", "original", "media"}
+        if version == 2:
+            fields.add("sources")
+        require(isinstance(entry, dict) and set(entry) == fields, "稿件字段不匹配")
         event = entry["id"]
         require(isinstance(event, str) and bool(EVENT.fullmatch(event)) and event not in ids, "看点标识无效或重复")
         ids.add(event)
@@ -91,6 +95,18 @@ def validate_manifest(batch):
                 projects.add(url)
         else:
             require(url == "" and entry["original"], f"{event} 缺少官方直达地址")
+        if version == 2:
+            sources = entry["sources"]
+            require(isinstance(sources, list) and 1 <= len(sources) <= 8, f"{event} 缺可打开的来源")
+            source_urls = set()
+            for link in sources:
+                require(isinstance(link, dict) and set(link) == {"kind", "label", "url"}, f"{event} 的来源字段不匹配")
+                require(link["kind"] in SOURCE_TYPES and https(link["url"]) and link["url"] not in source_urls
+                        and isinstance(link["label"], str) and 0 < len(link["label"].strip()) <= 100,
+                        f"{event} 的来源无效或重复")
+                source_urls.add(link["url"])
+            if url:
+                require(sources[0]["url"] == url and sources[0]["kind"] == "official", f"{event} 需先列主来源")
         asset = entry["media"]
         if asset is None:
             continue
@@ -135,10 +151,28 @@ def validate_archive(path, site=None):
     return batch
 
 
-def read_selection(file, workspace, skill):
+def collect_sources(source, candidate):
+    links = {}
+    def add(kind, label, url):
+        if https(url) and url not in links:
+            links[url] = {"kind": kind, "label": label, "url": url}
+    primary = candidate["url"]
+    original = candidate.get("content_kind") == "original_summary"
+    add("official", "主参考资料" if original else "官方来源", primary)
+    for link in source.get("sources", []):
+        require(isinstance(link, dict) and set(link) == {"kind", "label", "url"}
+                and link["kind"] in SOURCE_TYPES and https(link["url"]), "选题来源须为已核对的公开 HTTPS 地址")
+        add(link["kind"], link["label"], link["url"])
+    add("discovery", "X 代表帖", candidate.get("post"))
+    add("discovery", "发现出处", candidate.get("discovered_from"))
+    return list(links.values())
+
+
+def read_selection(file, workspace, skill, rules=None):
     sys.path.insert(0, str(skill / "scripts"))
     import noon
     import pool
+    from feedback_rules import WINDOW, priority
 
     spec = json.loads(file.read_text(encoding="utf-8-sig"))
     require(set(spec) == {"date", "updated_at", "items"}, "输入须提供日期、更新时间和指定稿件")
@@ -146,6 +180,8 @@ def read_selection(file, workspace, skill):
     day = date.fromisoformat(spec["date"])
     updated = timestamp(spec["updated_at"])
     require(day == now.date() == updated.date() and updated <= now, "只导出北京时间当天已备好的选题")
+    if rules and now - timestamp(rules["as_of"]) > WINDOW:
+        rules = None
     selected = spec["items"]
     require(isinstance(selected, list) and len(selected) <= 20, "每期最多 20 条")
     paths = {}
@@ -155,6 +191,8 @@ def read_selection(file, workspace, skill):
         db.row_factory = sqlite3.Row
         for source in selected:
             event = source["event"]
+            if rules and event in rules["excluded"]:
+                continue
             row = pool.latest(db, event)
             require(row is not None, f"{event} 未登记候选池")
             reason = pool.blocked(db, row, now, now)
@@ -181,9 +219,13 @@ def read_selection(file, workspace, skill):
                 require(candidate.get("media_kind") == "text_only", f"{event} 缺少候选池指定的附件")
             items.append({"id": event, "title": source["title"], "scope": candidate["scope"],
                           "topic": candidate["topic"], "body": body, "url": url, "score": pool.score(candidate)[1],
-                          "original": candidate.get("content_kind") == pool.ORIGINAL_KIND, "media": media})
-    batch = {"version": 1, "date": day.isoformat(), "updated_at": spec["updated_at"],
-             "items": sorted(items, key=lambda entry: -entry["score"])}
+                          "original": candidate.get("content_kind") == pool.ORIGINAL_KIND, "media": media,
+                          "sources": collect_sources(source, candidate)})
+    def ranking(entry):
+        return priority(entry, rules) if rules else entry["score"]
+
+    batch = {"version": 2, "date": day.isoformat(), "updated_at": spec["updated_at"],
+             "items": sorted(items, key=ranking, reverse=True)}
     validate_manifest(batch)
     return batch, paths
 
@@ -213,6 +255,7 @@ def main():
     build = commands.add_parser("build")
     build.add_argument("selection", type=Path)
     build.add_argument("output", type=Path)
+    build.add_argument("--rules", type=Path, help="本期从站主反馈生成的排序规则")
     build.add_argument("--workspace", type=Path, default=Path(__file__).resolve().parents[2])
     build.add_argument("--skill", type=Path, default=Path.home() / ".codex/skills/lcl-x-dev-picks")
     verify = commands.add_parser("verify")
@@ -221,7 +264,8 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "build":
-            batch, media = read_selection(args.selection, args.workspace.resolve(), args.skill.resolve())
+            rules = json.loads(args.rules.read_text(encoding="utf-8")) if args.rules else None
+            batch, media = read_selection(args.selection, args.workspace.resolve(), args.skill.resolve(), rules)
             create_archive(args.output, batch, media)
         else:
             batch = validate_archive(args.archive, args.site)
