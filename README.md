@@ -14,6 +14,10 @@
 
 当前一期的数据由 `scripts/batch.py` 从指定的本地候选导出，由 `scripts/publish_pages.py` 交给 Pages 工作流。公开压缩包仅包含本站清单与关联附件。
 
+卡片标题供选题时浏览，复制和发帖使用独立的中文正文。游戏可以只讲一条值得试的规则，视觉作品可补一个画面里看不出的制作选择，AI 对比须交代输入和可见差异。正文按意思分段，段间空一行，作品官网优先放在末行。读者可在「选题来源」查看其余证据。
+
+发布前在生成选题的 Windows 电脑上运行 `python "$env:USERPROFILE\.codex\skills\lcl-x-dev-picks\scripts\check_copy.py" 选题包.zip`，用 X 的官方字符计数库检查每条实际发出的正文、换行和末行链接。超长时改原稿，并重新导出。
+
 动效选题先核对作者原帖中实际播放的作品名、动作和官方作品页。原帖与发帖配图可一起预览。若原视频低于发帖画质要求，在选题清单的图片 `media` 中填写 `preview_video`，用原视频代表帧作配图。已达标的视频附件可在 `media` 中填写 `poster`。两种预览素材都提供本地 `file`、`sha256` 和与附件一致的来源页 `source`。
 
 每天北京时间 07:20 启动选题，目标在 08:00 前发布同一期 20 条。先读线上 `data/publication.json` 的 `removed` 与当期反馈中的 `excluded`，按稳定事件 ID 排除。用 `python scripts/merge_selection.py 主清单.json 补稿.json --exclude-file 排除ID数组.json` 按差额续补；合并后核对导出条数。构建前逐条审定公开入选理由，在本地条目用 `public_reason` 填写公开版 `difference` 和 `takeaway`，或用 `true` 确认候选记录中的这两句可直接公开。视频与封面成对提供时在 `media.frame_seconds` 标注取帧秒数；导出会从原片解码该时刻，核验画幅和画面。
