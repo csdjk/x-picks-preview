@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from batch import collect_sources, previous_items, project_repository, validate_repository
+from batch import collect_sources, preferred_project_link, previous_items, project_repository, validate_repository
 from visual_review import discovery_links, rank, reviewed_showcase, validate_showcase
 
 
@@ -59,6 +59,22 @@ class VisualReviewTests(unittest.TestCase):
         self.assertIsNone(project_repository(game))
         with self.assertRaises(ValueError):
             project_repository({**game, "github_repo": "https://github.com/topics/shader"})
+
+    def test_reviewed_website_leads_draft_and_source_list(self):
+        repo = "https://github.com/studio/demo"
+        site = "https://studio.github.io/demo/"
+        candidate = {"scope": "github", "url": repo, "post": self.candidate["post"]}
+        draft = f"项目开源了。\n\n{repo}"
+        self.assertEqual(preferred_project_link({}, candidate, draft), (candidate, draft))
+        source = {"official_website": site, "work_match": {"work_url": site}}
+        reviewed, body = preferred_project_link(source, candidate, draft)
+        sources = collect_sources(source, reviewed, project_repository(candidate))
+        self.assertEqual((reviewed["url"], body), (site, f"项目开源了。\n\n{site}"))
+        self.assertEqual([s["url"] for s in sources], [site, repo, candidate["post"]])
+        for changed, text in (({**source, "work_match": {"work_url": repo}}, draft),
+                              (source, "正文\n\nhttps://example.com/unrelated")):
+            with self.subTest(changed=changed, text=text), self.assertRaises(ValueError):
+                preferred_project_link(changed, candidate, text)
 
     def test_repo_refresh_preserves_original_view_sample(self):
         self.candidate.update(views_post=self.candidate["post"], views_observed="2026-12-08T08:00:00+08:00")

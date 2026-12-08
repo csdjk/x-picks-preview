@@ -20,6 +20,8 @@ let listScroll = 0;
 let flags = {};
 let batchLoaded = false;
 let batchDate;
+let batchEdition;
+let shareRequest;
 let detailRequested = false;
 const searchIndex = new Map();
 const statusTitles = {all: '全部状态', todo: '待看', saved: '收藏', skipped: '已跳过', posted: '已发'};
@@ -117,9 +119,23 @@ function sourcesFor(entry) {
   return entry.sources?.length ? entry.sources : (entry.url ? [{label: entry.original ? '主参考资料' : '官方来源', url: entry.url}] : []);
 }
 
+function projectPageLink(link, entry, includeRepository = false) {
+  if (!entry.repository || !entry.url || entry.original) return;
+  const host = new URL(entry.url).hostname.replace(/^www\./, '');
+  if (['x.com', 'twitter.com'].includes(host)) return;
+  const isRepository = host === 'github.com';
+  if (isRepository && !includeRepository) return;
+  const labels = {'github.com': 'GitHub 仓库', 'huggingface.co': '项目页', 'arxiv.org': '论文页'};
+  const label = labels[host] || '项目官网';
+  link.href = entry.url;
+  link.textContent = label + ' ↗';
+  link.title = entry.url;
+  link.hidden = false;
+}
+
 function formatLabel(asset) {
   if (asset?.original_figure) return '图片 · 原创实测图';
-  return asset?.preview_video ? '图片 · 原帖视频' : mediaLabels[asset?.type || 'text'];
+  return asset?.preview_video ? '原帖视频' : mediaLabels[asset?.type || 'text'];
 }
 
 function showcaseSource(item) {
@@ -173,6 +189,7 @@ function card(entry) {
     source.title = sourceText && Number.isSafeInteger(entry.showcase.views)
       ? entry.showcase.views.toLocaleString('zh-CN') + ' 次帖子浏览 · ' + dayKey(new Date(entry.showcase.observed_at)) + ' 采集'
       : new URL(source.href).hostname;
+    projectPageLink(sourceText ? node.querySelector('.card-project') : source, entry, true);
   } else {
     source.hidden = true;
   }
@@ -238,6 +255,7 @@ function showPreview() {
   get('workbench').classList.toggle('show-detail', mobile.matches && detailRequested);
   // A hidden mobile detail must not request a video or a full-size image.
   if (mobile.matches && !detailRequested) {
+    shareRequest?.abort();
     if (shownId) get('preview').replaceChildren();
     shownId = undefined;
     return;
@@ -345,9 +363,99 @@ function showReason(detail, entry, sources) {
   }
 }
 
+function postAttachment(entry) {
+  const media = entry.media;
+  if (!media) return null;
+  const path = media.preview_video || media.path;
+  const filename = media.preview_video ? entry.id + '-原帖.mp4' : media.filename;
+  const extension = path.split('.').pop().toLowerCase();
+  const mimeTypes = {mp4: 'video/mp4', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif'};
+  return {path, filename, mime: mimeTypes[extension], video: extension === 'mp4'};
+}
+
+function configureCompose(detail, entry, attachment) {
+  const compose = detail.querySelector('.compose');
+  const web = detail.querySelector('.compose-web');
+  const hint = detail.querySelector('.handoff');
+  const webUrl = 'https://x.com/intent/tweet?' + new URLSearchParams({text: entry.body});
+  compose.href = webUrl;
+  if (!attachment) {
+    hint.textContent = '打开 X 后可编辑文案，再由你发布。';
+    return;
+  }
+  web.href = webUrl;
+  const downloadLabel = attachment.video ? '下载原片' : '下载附件';
+  const webHint = '网页编辑器会预填文案。点「' + downloadLabel + '」可取得需要手动添加的文件。';
+  if (/^Win/i.test(navigator.userAgentData?.platform || navigator.platform)) {
+    compose.href = 'xpicks-draft://compose/' + encodeURIComponent(batchDate) + '/' + encodeURIComponent(entry.id)
+      + '?edition=' + encodeURIComponent(batchEdition);
+    compose.removeAttribute('target');
+    web.hidden = false;
+    hint.textContent = '本机助手会打开 X 并添加' + (attachment.video ? '原片' : '附件') + '。如果没有打开，可使用「X 网页版」。';
+    return;
+  }
+
+  const share = detail.querySelector('.share-file');
+  const accepts = (file) => navigator.canShare?.({files: [file], text: entry.body});
+  if (!attachment.mime || !navigator.share || typeof File === 'undefined' ||
+      !accepts(new File([], attachment.filename, {type: attachment.mime}))) {
+    compose.textContent = '去 X 网页版 ↗';
+    hint.textContent = webHint;
+    return;
+  }
+  compose.hidden = true;
+  web.hidden = false;
+  share.hidden = false;
+  const initialHint = '在系统分享面板选择 X，可将文案与附件交给 X。';
+  hint.textContent = initialHint;
+  let file;
+  share.addEventListener('click', async () => {
+    if (share.disabled) return;
+    share.disabled = true;
+    try {
+      if (!file) {
+        hint.textContent = attachment.video ? '正在准备视频…' : '正在准备附件…';
+        shareRequest = new AbortController();
+        const response = await fetch(attachment.path, {signal: shareRequest.signal});
+        if (!response.ok) throw new Error('fetch');
+        const blob = await response.blob();
+        if (!share.isConnected) return;
+        if (!blob.size) throw new Error('empty');
+        file = new File([blob], attachment.filename, {type: attachment.mime});
+        if (!accepts(file)) {
+          file = undefined;
+          share.hidden = true;
+          web.hidden = true;
+          compose.textContent = '去 X 网页版 ↗';
+          compose.hidden = false;
+          hint.textContent = '此设备无法分享该附件。' + webHint;
+          return;
+        }
+        if (!navigator.userActivation?.isActive) {
+          share.textContent = '打开分享面板';
+          hint.textContent = '附件已就绪。点「打开分享面板」后选择 X。';
+          return;
+        }
+      }
+      await navigator.share({files: [file], text: entry.body});
+      if (share.isConnected) hint.textContent = '请在 X 中确认文案和附件后发布。';
+    } catch (error) {
+      if (!share.isConnected) return;
+      if (error.name === 'AbortError') {
+        hint.textContent = initialHint;
+      } else {
+        hint.textContent = '无法打开分享面板，可重试或使用「X 网页版」。' + webHint;
+      }
+    } finally {
+      share.disabled = false;
+    }
+  });
+}
+
 function renderPreview(entry) {
   const area = get('preview');
   if (!entry) {
+    shareRequest?.abort();
     area.replaceChildren(empty('选择一条选题查看详情。'));
     shownId = undefined;
     return;
@@ -356,6 +464,7 @@ function renderPreview(entry) {
     updateActions(area, entry);
     return;
   }
+  shareRequest?.abort();
   shownId = entry.id;
   const detail = get('detail-template').content.firstElementChild.cloneNode(true);
   const query = (selector) => detail.querySelector(selector);
@@ -365,6 +474,7 @@ function renderPreview(entry) {
   query('.detail-title').textContent = entry.title;
   query('.detail-topic').textContent = entry.topic;
   query('.detail-format').textContent = formatLabel(entry.media);
+  projectPageLink(query('.project-page'), entry);
   if (entry.repository) {
     const {url, stars} = entry.repository;
     const link = query('.repository-link');
@@ -408,8 +518,8 @@ function renderPreview(entry) {
       query('.details-sources ul').append(item);
     }
   }
-  const compose = query('.compose');
-  compose.href = 'https://x.com/intent/tweet?' + new URLSearchParams({text: entry.body});
+  const postFile = postAttachment(entry);
+  configureCompose(detail, entry, postFile);
   if (entry.media) {
     const attachment = entry.media;
     const view = query('.media-view');
@@ -457,32 +567,21 @@ function renderPreview(entry) {
     }
     view.hidden = false;
     const download = query('.download');
-    download.href = attachment.path;
-    download.download = attachment.filename;
+    download.href = postFile.path;
+    download.download = postFile.filename;
+    download.textContent = postFile.video ? '下载原片 ↓' : '下载附件 ↓';
     const mediaSource = query('.media-source');
     mediaSource.href = attachment.source;
     if (attachment.original_figure) mediaSource.textContent = '实测参考资料 ↗';
     if (attachment.preview_video) {
       mediaSource.textContent = '看作者原帖 ↗';
-      const downloadVideo = query('.download-preview');
-      downloadVideo.href = attachment.preview_video;
-      downloadVideo.download = entry.id + '-原帖.mp4';
-      downloadVideo.hidden = false;
-      download.textContent = '下载配图 ↓';
+      const coverLink = query('.download-cover');
+      coverLink.href = attachment.path;
+      coverLink.download = attachment.filename;
+      coverLink.hidden = false;
     }
     query('.media-actions').hidden = false;
-    compose.addEventListener('click', () => {
-      download.click();
-      inform(attachment.preview_video ? '已请求下载配图。若浏览器拦截，可点「下载配图」。' : '已请求下载附件。若浏览器拦截，可点「下载原附件」。');
-    });
   }
-  let handoff = '正文将预填到 X，由你检查并手动发布。';
-  if (entry.media?.preview_video) {
-    handoff = '上方播放作者原帖视频。去 X 时会预填正文并下载配图，你可以选择是否附图发布。';
-  } else if (entry.media) {
-    handoff = '正文将预填到 X。请把下载的附件添加到编辑器，再手动发布。';
-  }
-  query('.handoff').textContent = handoff;
   query('.copy').addEventListener('click', async () => {
     if (await copyBody(entry.body)) {
       inform('已复制完整文案');
@@ -598,6 +697,7 @@ async function load() {
     readRoute();
     batchLoaded = true;
     batchDate = batch.date;
+    batchEdition = batch.updated_at;
     render();
   } catch {
     get('update').textContent = '暂时无法读取选题。';

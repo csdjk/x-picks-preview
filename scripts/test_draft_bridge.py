@@ -1,0 +1,72 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.parse import quote
+from zipfile import ZipFile
+
+from batch import MANIFEST
+from draft_bridge import parse_link, prepare_request
+
+
+DAY = "2026-12-08"
+EDITION = DAY + "T11:19:30+08:00"
+LINK = f"xpicks-draft://compose/{DAY}/sample?edition={quote(EDITION, safe='')}"
+HOME = "https://example.org/sample/"
+BODY = "样片\n" + HOME
+
+
+class DraftBridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.cache = self.root / "cache"
+
+    def export(self, with_video=True, damage=False, text_only=False):
+        cover, video = b"image bytes", b"video bytes"
+        cover_hash = hashlib.sha256(cover).hexdigest()
+        cover_name = f"media/{cover_hash}.jpg"
+        video_name = f"media/{hashlib.sha256(video).hexdigest()}.mp4"
+        media = {"path": cover_name, "sha256": cover_hash, "type": "image", "filename": "sample.jpg", "source": HOME}
+        if with_video:
+            media["preview_video"] = video_name
+        item = {"id": "sample", "title": "样片", "topic": "游戏", "scope": "game", "url": HOME, "body": BODY,
+                "score": 88, "original": False, "media": None if text_only else media,
+                "sources": [{"kind": "official", "label": "官网", "url": HOME}]}
+        with ZipFile(self.root / f"x-picks-{DAY}-test.zip", "w") as archive:
+            archive.writestr(MANIFEST, json.dumps({"version": 3, "items": [item], "date": DAY, "updated_at": EDITION}))
+            if not text_only:
+                archive.writestr(cover_name, cover)
+                if with_video:
+                    archive.writestr(video_name, b"wrong bytes" if damage else video)
+
+    def test_cover_with_original_clip_uses_verified_video(self):
+        self.export()
+        job = prepare_request(LINK, self.root, self.cache)
+        self.assertEqual((job["text"], job["mime"], Path(job["media_file"]).read_bytes()), (BODY, "video/mp4", b"video bytes"))
+
+    def test_static_picture_and_text(self):
+        self.export(with_video=False)
+        job = prepare_request(LINK, self.root, self.cache)
+        self.assertEqual((job["mime"], Path(job["media_file"]).read_bytes()), ("image/jpeg", b"image bytes"))
+        self.export(text_only=True)
+        self.assertEqual(prepare_request(LINK, self.root, self.cache), {"text": BODY, "media_file": None, "mime": None})
+
+    def test_mismatches(self):
+        self.export(damage=True)
+        for link in [LINK, LINK.replace("sample", "different"), LINK.replace("T11", "T10")]:
+            with self.subTest(link=link), self.assertRaises(ValueError):
+                prepare_request(link, self.root, self.cache)
+
+    def test_handler_only_accepts_one_edition_and_an_event(self):
+        self.assertEqual(parse_link(LINK), (DAY, "sample", EDITION))
+        for link in [LINK + "&path=elsewhere", LINK.replace("/sample?", "/../sample?"),
+                     LINK.replace("compose", "untrusted"), LINK.replace("sample", "%2e%2e"), LINK + "#extra"]:
+            with self.subTest(link=link), self.assertRaises(ValueError):
+                parse_link(link)
+
+
+if __name__ == "__main__":
+    unittest.main()

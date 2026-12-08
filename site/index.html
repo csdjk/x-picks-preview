@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#202622">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=9">
-  <script type="module" src="app.js?v=9"></script>
+  <link rel="stylesheet" href="style.css?v=10">
+  <script type="module" src="app.js?v=10"></script>
 </head>
 <body>
   <header class="masthead">
@@ -70,6 +70,7 @@
       </span>
       </button>
       <div class="card-tools">
+        <a class="card-project" target="_blank" rel="noopener noreferrer" hidden></a>
         <a class="card-source" target="_blank" rel="noopener noreferrer"></a>
         <div class="votes" role="group" aria-label="选题反馈">
           <a class="vote" data-value="1" target="_blank" rel="noopener noreferrer" aria-label="喜欢这个选题">👍</a>
@@ -91,6 +92,7 @@
       <div class="detail-top">
         <div class="marks">
           <span class="detail-topic badge"></span><span class="detail-format badge light"></span>
+          <a class="project-page badge" target="_blank" rel="noopener noreferrer" hidden></a>
           <a class="repository-link badge light" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
         <button class="star secondary" aria-pressed="false" type="button">☆ 收藏</button>
@@ -99,8 +101,8 @@
       <div class="media-view" hidden></div>
       <div class="media-actions" hidden>
         <a class="media-source" target="_blank" rel="noopener noreferrer">素材来源 ↗</a>
-        <a class="download-preview" hidden>下载原帖视频 ↓</a>
-        <a class="download">下载原附件 ↓</a>
+        <a class="download">下载附件 ↓</a>
+        <a class="download-cover" hidden>下载封面 ↓</a>
       </div>
       <div class="body-head"><h3>发帖文案</h3><button class="copy secondary" type="button">复制文案</button></div>
       <p class="body-text"></p>
@@ -117,10 +119,12 @@
       </section>
       <div class="detail-actions">
         <a class="compose primary" target="_blank" rel="noopener noreferrer">去 X 发帖 ↗</a>
+        <button class="share-file primary" type="button" hidden>去 X 发帖 ↗</button>
+        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 ↗</a>
         <button class="skip secondary" type="button">跳过</button>
         <button class="post-state secondary" type="button">标记已发</button>
       </div>
-      <p class="handoff"></p>
+      <p class="handoff" role="status"></p>
       <details class="owner-tools">
         <summary>站主管理</summary>
         <p>移除请求将作为公开的 GitHub 管理单提交。只有站主提交才会生效，本站更新后会移除该选题。关闭对应管理单可撤销。</p>

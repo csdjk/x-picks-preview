@@ -53,7 +53,8 @@ select { padding: 0 9px; min-height: 38px; font-size: 13px; }
 .card:has(.card-open[aria-current=true]) { border-color: #72946d; background: #edf3e8; box-shadow: inset 3px 0 #648861; }
 .card-open { width: 100%; display: flex; align-items: center; min-width: 0; text-align: left; gap: 12px; padding: 12px 12px 7px; border: 0; border-radius: 10px; color: inherit; background: transparent; }
 .card-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px 8px 14px; }
-.card-source { color: var(--accent); font-size: 12px; text-underline-offset: 3px; }
+.card-project, .card-source { color: var(--accent); font-size: 12px; text-underline-offset: 3px; }
+.card-project { flex-shrink: 0; }
 .votes { display: flex; gap: 5px; margin-left: auto; }
 .vote { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; color: inherit; border: 1px solid var(--line); background: var(--surface); border-radius: 6px; padding: 0 8px; min-width: 34px; min-height: 33px; }
 .vote:hover { background: var(--soft); border-color: #72946d; }

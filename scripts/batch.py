@@ -138,6 +138,22 @@ def project_repository(candidate):
     return {"url": url, "domain": domain, "stars": candidate.get("stars")}
 
 
+def preferred_project_link(source, candidate, body):
+    """Use the reviewed project website in both the published entry and its draft."""
+    website = source.get("official_website") or candidate.get("official_website")
+    if not website:
+        return candidate, body
+    require(https(website) and urlsplit(website).hostname.removeprefix("www.") not in
+            {"github.com", "x.com", "twitter.com"}, "official_website 须指向已核实的具体项目官网")
+    match = source.get("work_match", candidate.get("work_match"))
+    require(isinstance(match, dict) and match.get("work_url") == website,
+            "请在 work_match 中核对与该代表帖一致的项目官网")
+    old_url = candidate["url"]
+    text, separator, last_line = body.rpartition("\n")
+    require(separator and last_line in (old_url, website), "正文末行须单列已核实的旧入口或项目官网")
+    return {**candidate, "url": website}, text + separator + website
+
+
 def validate_repository(entry):
     repo = entry["repository"]
     if repo is None:
@@ -414,8 +430,10 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
             reason = pool.blocked(db, row, now, now)
             require(not reason, f"{event} 暂不可入选：{reason}")
             candidate = json.loads(row["data"])
-            check_source_match(candidate, source)
+            repository = project_repository(candidate)
             body = inside(workspace, source["text"]).read_text(encoding="utf-8-sig").strip()
+            candidate, body = preferred_project_link(source, candidate, body)
+            check_source_match(candidate, source)
             url = candidate["url"]
             media = None
             if "media" in source:
@@ -452,7 +470,6 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
                 add_companion(workspace, review, media, paths)
             else:
                 require(candidate.get("media_kind") == "text_only", f"{event} 缺少候选池指定的附件")
-            repository = project_repository(candidate)
             entry = {"id": event, "title": source["title"], "scope": candidate["scope"],
                      "topic": candidate["topic"], "body": body, "url": url, "score": pool.score(candidate)[1],
                      "original": candidate.get("content_kind") == pool.ORIGINAL_KIND, "media": media,
