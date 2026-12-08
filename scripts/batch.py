@@ -105,7 +105,7 @@ def validate_manifest(batch):
     require(isinstance(batch["date"], str), "清单日期须使用 YYYY-MM-DD 格式")
     day = date.fromisoformat(batch["date"])
     version = batch["version"]
-    require(type(version) is int and version in {1, 2, 3, 4} and timestamp(batch["updated_at"]).date() == day,
+    require(type(version) is int and version in {1, 2, 3, 4, 5} and timestamp(batch["updated_at"]).date() == day,
             "清单版本或日期不匹配")
     items = batch["items"]
     require(isinstance(items, list) and len(items) <= 20, "每期最多 20 条")
@@ -118,6 +118,8 @@ def validate_manifest(batch):
             fields.add("sources")
         if version >= 4:
             fields.add("public_reason")
+        if version >= 5:
+            fields.add("showcase")
         require(isinstance(entry, dict) and set(entry) == fields, "稿件字段不匹配")
         if version >= 4:
             validate_public_reason(entry["public_reason"])
@@ -153,6 +155,19 @@ def validate_manifest(batch):
             if url:
                 require(sources[0]["url"] == url and sources[0]["kind"] == "official", f"{event} 需先列主来源")
         asset = entry["media"]
+        if version >= 5:
+            from visual_review import validate_showcase
+            validate_showcase(entry["showcase"], asset, entry["original"])
+            if entry["showcase"]["observed_at"]:
+                require(timestamp(entry["showcase"]["observed_at"]) <= timestamp(batch["updated_at"]),
+                        "原帖浏览数观测晚于本期更新时间")
+            if entry["showcase"]["kind"] != "analysis":
+                validate_public_reason({"difference": entry["showcase"]["hook"], "takeaway": entry["public_reason"]["takeaway"]})
+            post = entry["showcase"]["post"]
+            if post:
+                from media_identity import post_id
+                require(any(post_id(source["url"]) == post_id(post) for source in entry["sources"]),
+                        "原帖观测与公开来源不一致")
         if asset is None:
             continue
         require(isinstance(asset, dict), f"{event} 的附件无效")
@@ -281,12 +296,32 @@ def add_companion(workspace, review, media, paths):
     paths[name] = path
 
 
-def read_selection(file, workspace, skill, rules=None):
+def previous_items(archive, day):
+    """Only the same-day, actually deployed release can supply unchanged carry-overs."""
+    if archive is None:
+        return {}
+    from moderation import PUBLIC
+    from urllib.request import Request, urlopen
+    import time
+
+    prior = validate_archive(archive)
+    require(prior["date"] == day.isoformat(), "沿用稿件须来自当天已上线的同一期")
+    request = Request(PUBLIC + "data/publication.json?verify=" + str(time.time_ns()),
+                      headers={"Cache-Control": "no-cache", "User-Agent": "x-picks-visual-review"})
+    with urlopen(request, timeout=25) as response:
+        publication = json.load(response)
+    require(publication.get("sha256") == digest(archive) and isinstance(publication.get("removed"), list),
+            "沿用来源包与线上发布指纹不符，请先回读当天最近一次发布")
+    return {item["id"]: item for item in prior["items"] if item["id"] not in publication["removed"]}
+
+
+def read_selection(file, workspace, skill, rules=None, previous_archive=None):
     sys.path.insert(0, str(skill / "scripts"))
     import noon
     import pool
     from feedback_rules import WINDOW, priority
     from media_identity import check_source_match
+    from visual_review import reviewed_showcase, rank
 
     spec = json.loads(file.read_text(encoding="utf-8-sig"))
     require(set(spec) == {"date", "updated_at", "items"}, "输入须提供日期、更新时间和指定稿件")
@@ -298,6 +333,7 @@ def read_selection(file, workspace, skill, rules=None):
         rules = None
     selected = spec["items"]
     require(isinstance(selected, list) and len(selected) <= 20, "每期最多 20 条")
+    previous = previous_items(previous_archive, day)
     paths = {}
     items = []
     db_path = workspace / "发布记录.sqlite3"
@@ -350,14 +386,18 @@ def read_selection(file, workspace, skill, rules=None):
                 add_companion(workspace, review, media, paths)
             else:
                 require(candidate.get("media_kind") == "text_only", f"{event} 缺少候选池指定的附件")
-            items.append({"id": event, "title": source["title"], "scope": candidate["scope"],
-                          "topic": candidate["topic"], "body": body, "url": url, "score": pool.score(candidate)[1],
-                          "original": candidate.get("content_kind") == pool.ORIGINAL_KIND, "media": media,
-                          "sources": collect_sources(source, candidate), "public_reason": reviewed_reason(source, candidate)})
+            entry = {"id": event, "title": source["title"], "scope": candidate["scope"],
+                     "topic": candidate["topic"], "body": body, "url": url, "score": pool.score(candidate)[1],
+                     "original": candidate.get("content_kind") == pool.ORIGINAL_KIND, "media": media,
+                     "sources": collect_sources(source, candidate), "public_reason": reviewed_reason(source, candidate)}
+            entry["showcase"] = reviewed_showcase(source, candidate, entry, paths, previous.get(event))
+            items.append(entry)
     def ranking(entry):
-        return priority(entry, rules) if rules else entry["score"]
+        return rank(entry, priority(entry, rules) if rules else entry["score"])
 
-    batch = {"version": 4, "date": day.isoformat(), "updated_at": spec["updated_at"],
+    require(not items or any(item["showcase"]["kind"] != "analysis" for item in items),
+            "本期尚无通过视觉核验的作品")
+    batch = {"version": 5, "date": day.isoformat(), "updated_at": spec["updated_at"],
              "items": sorted(items, key=ranking, reverse=True)}
     validate_manifest(batch)
     return batch, paths
@@ -389,6 +429,7 @@ def main():
     build.add_argument("selection", type=Path)
     build.add_argument("output", type=Path)
     build.add_argument("--rules", type=Path, help="本期从站主反馈生成的排序规则")
+    build.add_argument("--previous-archive", type=Path, help="同日替换时沿用未改稿件；须与线上发布 SHA 一致")
     build.add_argument("--workspace", type=Path, default=Path(__file__).resolve().parents[2])
     build.add_argument("--skill", type=Path, default=Path.home() / ".codex/skills/lcl-x-dev-picks")
     verify = commands.add_parser("verify")
@@ -398,7 +439,7 @@ def main():
     try:
         if args.command == "build":
             rules = json.loads(args.rules.read_text(encoding="utf-8")) if args.rules else None
-            batch, media = read_selection(args.selection, args.workspace.resolve(), args.skill.resolve(), rules)
+            batch, media = read_selection(args.selection, args.workspace.resolve(), args.skill.resolve(), rules, args.previous_archive)
             create_archive(args.output, batch, media)
         else:
             batch = validate_archive(args.archive, args.site)

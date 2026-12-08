@@ -1,0 +1,107 @@
+"""Exercise new selection gates without contacting X or publishing anything."""
+import copy
+import io
+import json
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+from batch import previous_items
+from visual_review import discovery_links, rank, reviewed_showcase, validate_showcase
+
+
+class VisualReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.file = Path(self.tmp.name) / "cover.png"
+        frame = Image.new("RGB", (12, 9))
+        frame.putpixel((6, 4), (185, 93, 50))
+        frame.save(self.file)
+        self.paths = {"cover": self.file}
+        self.source = {"event": "demo", "media": {}, "visual_review": {
+            "kind": "artwork", "hook": "树冠随风摆动，橙色树叶散落在水面。"}}
+        self.item = {"id": "demo", "original": False, "media": {"type": "image", "path": "cover"},
+                     "public_reason": {"difference": "完整的作品画面。", "takeaway": "细看飘落的树叶。"}}
+        self.candidate = {"post": "https://x.com/studio/status/1234?s=20", "views": 172000,
+                          "observed": "2026-12-08T10:00:00+08:00"}
+
+    def build(self):
+        return reviewed_showcase(self.source, self.candidate, self.item, self.paths, None)
+
+    def test_observed_views_follow_candidate_and_missing_stays_unknown(self):
+        self.source["visual_review"]["views"] = 10000000
+        check = self.build()
+        self.assertEqual((check["post"], check["views"], check["observed_at"]),
+                         ("https://x.com/studio/status/1234", 172000, self.candidate["observed"]))
+        self.candidate["views"] = None
+        self.assertEqual((self.build()["views"], self.build()["observed_at"]), (None, None))
+        self.candidate.update(post="https://x.com/not-a-status", views=10)
+        with self.assertRaises(ValueError):
+            self.build()
+
+    def test_only_identical_published_content_can_be_carried(self):
+        baseline = copy.deepcopy(self.item)
+        self.source.pop("visual_review")
+        result = reviewed_showcase(self.source, self.candidate, self.item, self.paths, baseline)
+        self.assertEqual(result["kind"], "analysis")
+        self.assertGreater(rank({"showcase": {**result, "kind": "artwork"}}, 80), rank({"showcase": result}, 100))
+        self.item["title"] = "renamed"
+        with self.assertRaises(ValueError):
+            reviewed_showcase(self.source, self.candidate, self.item, self.paths, baseline)
+
+    def test_original_proof_and_blank_image(self):
+        self.item["original"] = True
+        with self.assertRaises(ValueError):
+            self.build()
+        self.source["visual_review"]["proof"] = "运行游戏时可以看到树叶经过水面。"
+        self.assertIsNone(self.build()["post"])
+        Image.new("RGB", (200, 120), (150, 150, 150)).save(self.file)
+        with self.assertRaises(ValueError):
+            self.build()
+
+    @patch("visual_review.duration", return_value=8.0)
+    def test_video_requires_compared_frames_and_a_valid_choice(self, _):
+        self.item["media"]["preview_video"] = "movie"
+        self.paths["movie"] = self.file
+        self.source["media"]["frame_seconds"] = 3.5
+        for times in ([0, 0, 3.5], [1, 2, 4], [0, 3.5, 8], None):
+            self.source["visual_review"]["frames"] = times
+            with self.assertRaises(ValueError):
+                self.build()
+        self.source["visual_review"]["frames"] = [1, 3.5, 6]
+        self.assertEqual(self.build()["kind"], "artwork")
+
+    def test_public_field_rejects_tracking_or_unbound_view_counts(self):
+        proof = self.build()
+        for change in ({"post": self.candidate["post"]}, {"views": -1}, {"views": True}, {"observed_at": None}):
+            with self.assertRaises(ValueError):
+                validate_showcase({**proof, **change}, self.item["media"], False)
+
+    @patch("batch.digest", return_value="verified-sha")
+    @patch("batch.validate_archive")
+    @patch("urllib.request.urlopen")
+    def test_previous_requires_deployed_sha_and_same_date_excludes_removed(self, fetch, archive, _):
+        archive.return_value = {"date": "2026-12-08", "items": [{"id": "shown"}, {"id": "removed"}]}
+        def metadata(sha):
+            return io.BytesIO(json.dumps({"sha256": sha, "removed": ["removed"]}).encode())
+        fetch.return_value = metadata("verified-sha")
+        self.assertEqual(set(previous_items(self.file, date(2026, 12, 8))), {"shown"})
+        fetch.return_value = metadata("different")
+        with self.assertRaises(ValueError):
+            previous_items(self.file, date(2026, 12, 8))
+        with self.assertRaises(ValueError):
+            previous_items(self.file, date(2026, 12, 9))
+
+    def test_search_separates_recent_posts_and_historical_references(self):
+        from urllib.parse import parse_qs, urlsplit
+        links = {k: parse_qs(urlsplit(v).query)["q"][0] for k, v in discovery_links(date(2026, 12, 8)).items()}
+        self.assertIn("since:2026-12-06", links["近期 @akella"])
+        self.assertNotIn("since:", links["风格参考 @double_burger_2"])
+        self.assertTrue(any("AI" in k for k in links))
+
+if __name__ == "__main__":
+    unittest.main()

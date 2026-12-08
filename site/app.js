@@ -113,20 +113,38 @@ function formatLabel(asset) {
   return asset?.preview_video ? '图片 · 原帖视频' : mediaLabels[asset?.type || 'text'];
 }
 
+function showcaseSource(item) {
+  const review = item.showcase;
+  if (!review?.post || review.kind === 'analysis') return '';
+  const handle = new URL(review.post).pathname.split('/')[1];
+  const author = handle && handle !== 'i' ? '@' + handle : 'X 原帖';
+  if (!Number.isSafeInteger(review.views)) return author;
+  const views = review.views >= 10000
+    ? (review.views / 10000).toLocaleString('zh-CN', {maximumFractionDigits: 1}) + ' 万'
+    : review.views.toLocaleString('zh-CN');
+  return author + ' · ' + views + ' 次浏览';
+}
+
 function card(entry) {
   const node = get('card-template').content.firstElementChild.cloneNode(true);
   const marker = node.querySelector('.card-icon');
   const labels = flagFor(entry.id);
   const asset = entry.media;
   const type = asset?.type || 'text';
+  const showcase = entry.showcase && entry.showcase.kind !== 'analysis';
+  if (showcase && asset) node.classList.add('showcase-card');
   marker.textContent = mediaLabels[type];
-  const thumbnail = type === 'image' ? asset.path : asset?.poster;
+  const thumbnail = type === 'image' || type === 'gif' ? asset.path : asset?.poster;
   if (thumbnail) {
     const thumb = document.createElement('img');
     thumb.alt = '';
     thumb.loading = 'lazy';
     thumb.decoding = 'async';
+    if (showcase) thumb.addEventListener('load', () => {
+      marker.classList.toggle('portrait', thumb.naturalHeight > thumb.naturalWidth);
+    }, {once: true});
     thumb.addEventListener('error', () => {
+      node.classList.remove('showcase-card');
       marker.classList.remove('video-thumb');
       marker.textContent = mediaLabels[type];
     }, {once: true});
@@ -140,8 +158,12 @@ function card(entry) {
   const source = node.querySelector('.card-source');
   if (primary) {
     source.href = primary.url;
-    source.textContent = primary.label + ' ↗';
-    source.title = new URL(primary.url).hostname;
+    const sourceText = showcaseSource(entry);
+    if (sourceText) source.href = entry.showcase.post;
+    source.textContent = (sourceText || primary.label) + ' ↗';
+    source.title = sourceText && Number.isSafeInteger(entry.showcase.views)
+      ? entry.showcase.views.toLocaleString('zh-CN') + ' 次帖子浏览 · ' + dayKey(new Date(entry.showcase.observed_at)) + ' 采集'
+      : new URL(source.href).hostname;
   } else {
     source.hidden = true;
   }
@@ -153,7 +175,7 @@ function card(entry) {
   node.querySelector('.topic').textContent = scopeLabels[entry.scope] + ' · ' + formatLabel(asset);
   node.querySelector('.card-state').textContent = [labels.saved ? '已收藏' : '', stateLabels[labels.status] || ''].filter(Boolean).join(' · ');
   node.querySelector('.card-title').textContent = entry.title;
-  node.querySelector('.card-desc').textContent = shortBody(entry).split('\n')[0];
+  node.querySelector('.card-desc').textContent = (showcase && entry.showcase.hook) || shortBody(entry).split('\n')[0];
   opener.addEventListener('click', () => openEntry(entry.id));
   return node;
 }
@@ -287,6 +309,14 @@ function showReason(detail, entry, sources) {
   panel.querySelector('.reason-kind').textContent = entry.original ? '原创选题' : '外部作品';
   panel.querySelector('.reason-difference').textContent = reason.difference;
   panel.querySelector('.reason-takeaway').textContent = reason.takeaway;
+  const observed = entry.showcase;
+  if (Number.isSafeInteger(observed?.views) && observed.observed_at) {
+    const metric = panel.querySelector('.reason-metrics');
+    const at = new Date(observed.observed_at);
+    metric.textContent = 'X 原帖 ' + observed.views.toLocaleString('zh-CN') + ' 次浏览，'
+      + dateFormatter.format(at) + ' ' + clockFormatter.format(at) + '（北京时间）采集。';
+    metric.hidden = false;
+  }
   if (entry.original) return;
   const links = panel.querySelector('.reason-links');
   const discovery = sources.find(source => source.kind === 'discovery' && source.label.includes('发现'))
@@ -534,7 +564,7 @@ async function load() {
     const response = await fetch('data/latest.json', {cache: 'no-cache'});
     if (!response.ok) throw new Error('选题数据不可用');
     const batch = await response.json();
-    if (![1, 2, 3, 4].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
+    if (![1, 2, 3, 4, 5].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
     const updated = new Date(batch.updated_at);
     const isToday = batch.date === dayKey(new Date());
     get('title').textContent = isToday ? '今日精选' : '最近一期精选';

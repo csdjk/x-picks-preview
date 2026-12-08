@@ -73,6 +73,20 @@ select { padding: 0 9px; min-height: 38px; font-size: 13px; }
 .card-icon.video-thumb { position: relative; flex-basis: 76px; background: #232c24; }
 .video-thumb img { object-fit: contain; }
 .video-thumb::after { content: '▶'; position: absolute; right: 3px; bottom: 3px; padding: 1px 4px; border-radius: 3px; background: #172019d9; color: white; font-size: 9px; line-height: 13px; }
+/* A work preview uses the actual frame. Keep signatures and wide compositions in view. */
+.showcase-card .card-open { display: grid; gap: 0; padding: 0; overflow: hidden; }
+.showcase-card .card-icon { width: 100%; height: clamp(126px, 15vw, 205px); border-radius: 9px 9px 0 0; background: #171d1b; }
+.showcase-card .card-icon.portrait { height: clamp(240px, 21vw, 310px); }
+.showcase-card .card-icon img { object-fit: contain; }
+.showcase-card .card-summary { padding: 11px 13px 5px; gap: 5px; }
+.showcase-card .card-title { font-size: 16px; }
+.showcase-card .card-tools { padding-top: 3px; }
+.showcase-card .card-source { overflow-wrap: anywhere; line-height: 1.5; }
+.showcase-card .video-thumb::after { right: 8px; bottom: 8px; padding: 3px 8px; font-size: 12px; border-radius: 5px; }
+@media (max-width: 640px) {
+  .showcase-card .card-icon { height: clamp(150px, 49vw, 244px); }
+  .showcase-card .card-icon.portrait { height: clamp(255px, 85vw, 375px); }
+}
 .card-summary { display: grid; gap: 4px; width: 100%; min-width: 0; }
 .card-meta { display: flex; flex-wrap: wrap; gap: 4px 7px; color: #46624a; font-size: 11px; font-weight: 650; }
 .card-state { color: #5c6457; }
