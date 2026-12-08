@@ -1,4 +1,4 @@
-import {feedbackURL} from "./feedback.js";
+import {feedbackURL, removeURL} from "./feedback.js?v=5";
 
 const scopeLabels = {game: '游戏与开发', ai: 'AI', github: 'GitHub'};
 const mediaLabels = {image: '图片', video: '视频', gif: 'GIF', text: '纯文本'};
@@ -20,9 +20,16 @@ let listScroll = 0;
 let flags = {};
 let batchLoaded = false;
 let batchDate;
-try {
-  flags = JSON.parse(localStorage.getItem(storageKey)) || {};
-} catch {}
+let detailRequested = false;
+const searchIndex = new Map();
+const statusTitles = {all: '全部状态', todo: '待看', saved: '收藏', skipped: '已跳过', posted: '已发'};
+
+function readFlags() {
+  const value = JSON.parse(localStorage.getItem(storageKey) || '{}');
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+try { flags = readFlags(); } catch {}
 
 function dayKey(date) {
   const parts = dateFormatter.formatToParts(date);
@@ -37,10 +44,12 @@ function inform(message) {
 }
 
 function flagFor(id) {
-  return Object.hasOwn(flags, id) ? flags[id] : {};
+  const value = Object.hasOwn(flags, id) && flags[id];
+  return value && typeof value === 'object' ? value : {};
 }
 
 function saveFlag(id, patch) {
+  try { flags = {...flags, ...readFlags()}; } catch {}
   flags = {...flags, [id]: {...flagFor(id), ...patch}};
   try {
     localStorage.setItem(storageKey, JSON.stringify(flags));
@@ -73,13 +82,11 @@ function clearFilters() {
   get('media-filter').value = 'all';
   get('state-filter').value = 'all';
   changeScope('all');
+  get('query').focus({preventScroll: true});
 }
 
 function changeScope(nextScope) {
   scope = nextScope;
-  for (const option of get('scopes').querySelectorAll('button')) {
-    option.setAttribute('aria-pressed', String(option.dataset.scope === scope));
-  }
   render();
 }
 
@@ -98,21 +105,34 @@ function shortBody(entry) {
 }
 
 function sourcesFor(entry) {
-  return entry.sources || (entry.url ? [{label: entry.original ? '主参考资料' : '官方来源', url: entry.url}] : []);
+  return entry.sources?.length ? entry.sources : (entry.url ? [{label: entry.original ? '主参考资料' : '官方来源', url: entry.url}] : []);
+}
+
+function formatLabel(asset) {
+  if (asset?.original_figure) return '图片 · 原创实测图';
+  return asset?.preview_video ? '图片 · 原帖视频' : mediaLabels[asset?.type || 'text'];
 }
 
 function card(entry) {
   const node = get('card-template').content.firstElementChild.cloneNode(true);
   const marker = node.querySelector('.card-icon');
   const labels = flagFor(entry.id);
-  marker.textContent = mediaLabels[entry.media?.type || 'text'];
-  if (entry.media?.type === 'image') {
+  const asset = entry.media;
+  const type = asset?.type || 'text';
+  marker.textContent = mediaLabels[type];
+  const thumbnail = type === 'image' ? asset.path : asset?.poster;
+  if (thumbnail) {
     const thumb = document.createElement('img');
-    thumb.src = entry.media.path;
     thumb.alt = '';
     thumb.loading = 'lazy';
+    thumb.decoding = 'async';
+    thumb.addEventListener('error', () => {
+      marker.classList.remove('video-thumb');
+      marker.textContent = mediaLabels[type];
+    }, {once: true});
+    if (type === 'video' || asset.preview_video) marker.classList.add('video-thumb');
+    thumb.src = thumbnail;
     marker.replaceChildren(thumb);
-    thumb.addEventListener('error', () => { marker.textContent = '图片'; }, {once: true});
   }
   node.dataset.entry = entry.id;
   const opener = node.querySelector('.card-open');
@@ -130,35 +150,111 @@ function card(entry) {
     vote.title = vote.getAttribute('aria-label') + '，在 GitHub 确认';
   }
   opener.setAttribute('aria-current', String(entry.id === selectedId));
-  node.querySelector('.topic').textContent = scopeLabels[entry.scope] + ' · ' + mediaLabels[entry.media?.type || 'text'];
+  node.querySelector('.topic').textContent = scopeLabels[entry.scope] + ' · ' + formatLabel(asset);
   node.querySelector('.card-state').textContent = [labels.saved ? '已收藏' : '', stateLabels[labels.status] || ''].filter(Boolean).join(' · ');
   node.querySelector('.card-title').textContent = entry.title;
   node.querySelector('.card-desc').textContent = shortBody(entry).split('\n')[0];
-  opener.addEventListener('click', () => {
-    selectedId = entry.id;
-    if (mobile.matches) {
-      listScroll = window.scrollY;
-      get('workbench').classList.add('show-detail');
-    }
-    render();
-    if (mobile.matches) {
-      requestAnimationFrame(() => {
-        get('preview').querySelector('h2')?.focus({preventScroll: true});
-        window.scrollTo(0, 0);
-      });
-    }
-  });
+  opener.addEventListener('click', () => openEntry(entry.id));
   return node;
 }
 
-function restoreList(restoreFocus = true) {
-  get('workbench').classList.remove('show-detail');
-  if (restoreFocus && mobile.matches) {
-    requestAnimationFrame(() => {
-      const match = [...get('list').querySelectorAll('[data-entry]')].find((node) => node.dataset.entry === selectedId)?.querySelector('.card-open');
-      (match || get('query')).focus({preventScroll: true});
-      window.scrollTo(0, listScroll);
-    });
+function writeRoute(push = false) {
+  const url = new URL(location.href);
+  const values = {scope, media: get('media-filter').value, state: get('state-filter').value,
+    q: get('query').value, pick: detailRequested ? selectedId : ''};
+  for (const [key, value] of Object.entries(values)) {
+    const isFilter = ['scope', 'media', 'state'].includes(key);
+    if (!value || (isFilter && value === 'all')) url.searchParams.delete(key);
+    else url.searchParams.set(key, value);
+  }
+  if (push) history.pushState({picksFromList: true}, '', url);
+  else if (url.href !== location.href) history.replaceState(history.state, '', url);
+}
+
+function readRoute() {
+  const params = new URLSearchParams(location.search);
+  scope = Object.hasOwn(scopeLabels, params.get('scope')) ? params.get('scope') : 'all';
+  for (const [id, key] of [['media-filter', 'media'], ['state-filter', 'state']]) {
+    const select = get(id);
+    select.value = params.get(key) || 'all';
+    if (select.selectedIndex < 0) select.value = 'all';
+  }
+  get('query').value = params.get('q') || '';
+  selectedId = params.get('pick') || history.state?.picksFocus;
+  detailRequested = Boolean(params.get('pick'));
+}
+
+function focusList(id, scroll) {
+  requestAnimationFrame(() => {
+    if (!mobile.matches || detailRequested) return;
+    const card = [...get('list').children].find(node => node.dataset.entry === id);
+    (card?.querySelector('.card-open') || get('query')).focus({preventScroll: true});
+    window.scrollTo(0, scroll);
+  });
+}
+
+function closeDetail() {
+  if (history.state?.picksFromList) {
+    history.back();
+    return;
+  }
+  detailRequested = false;
+  render();
+  focusList(selectedId, listScroll);
+}
+
+function showPreview() {
+  get('workbench').classList.toggle('show-detail', mobile.matches && detailRequested);
+  // A hidden mobile detail must not request a video or a full-size image.
+  if (mobile.matches && !detailRequested) {
+    if (shownId) get('preview').replaceChildren();
+    shownId = undefined;
+    return;
+  }
+  renderPreview(visible.find(entry => entry.id === selectedId));
+}
+
+function openEntry(id) {
+  const fromList = mobile.matches && !detailRequested;
+  if (fromList) {
+    listScroll = window.scrollY;
+    history.replaceState({...history.state, picksFocus: id, picksScroll: listScroll}, '');
+  }
+  selectedId = id;
+  detailRequested = true;
+  writeRoute(fromList);
+  for (const node of get('list').querySelectorAll('[data-entry]')) {
+    node.querySelector('.card-open').setAttribute('aria-current', String(node.dataset.entry === id));
+  }
+  showPreview();
+  const heading = get('preview').querySelector('h2');
+  if (mobile.matches) {
+    heading?.focus({preventScroll: true});
+    window.scrollTo(0, 0);
+  } else if (heading) {
+    const bounds = heading.getBoundingClientRect();
+    if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
+      get('preview').scrollIntoView({block: 'start'});
+    }
+    const list = get('list');
+    const current = list.querySelector('[aria-current=true]')?.closest('.card');
+    if (current) {
+      const panel = list.getBoundingClientRect();
+      const card = current.getBoundingClientRect();
+      if (card.top < panel.top) list.scrollTop += card.top - panel.top;
+      else if (card.bottom > panel.bottom) list.scrollTop += card.bottom - panel.bottom;
+    }
+  }
+}
+
+function moveSelection(step) {
+  const index = visible.findIndex(entry => entry.id === selectedId);
+  const next = visible[index + step];
+  if (!next) return;
+  openEntry(next.id);
+  if (!mobile.matches) {
+    const control = get('preview').querySelector(step > 0 ? '.next' : '.previous');
+    (control.disabled ? get('preview').querySelector('h2') : control).focus({preventScroll: true});
   }
 }
 
@@ -183,6 +279,33 @@ async function copyBody(body) {
   }
 }
 
+function showReason(detail, entry, sources) {
+  const reason = entry.public_reason;
+  if (!reason || typeof reason.difference !== 'string' || typeof reason.takeaway !== 'string') return;
+  const panel = detail.querySelector('.selection-reason');
+  panel.hidden = false;
+  panel.querySelector('.reason-kind').textContent = entry.original ? '原创选题' : '外部作品';
+  panel.querySelector('.reason-difference').textContent = reason.difference;
+  panel.querySelector('.reason-takeaway').textContent = reason.takeaway;
+  if (entry.original) return;
+  const links = panel.querySelector('.reason-links');
+  const discovery = sources.find(source => source.kind === 'discovery' && source.label.includes('发现'))
+    || sources.find(source => source.kind === 'discovery');
+  const official = sources.find(source => source.kind === 'official' && source.url === entry.url);
+  for (const [reference, label] of [[discovery, discovery?.label === 'X 代表帖' ? 'X 代表帖' : '发现线索'], [official, '作品核验']]) {
+    if (!reference) continue;
+    const anchor = document.createElement('a');
+    anchor.href = reference.url;
+    anchor.rel = 'noopener noreferrer';
+    anchor.target = '_blank';
+    const url = new URL(reference.url);
+    const account = /^(?:www\.)?(?:x|twitter)\.com$/.test(url.hostname) && url.pathname.match(/^\/(\w+)\/status\//);
+    anchor.textContent = label + ' · ' + (account ? '@' + account[1] + ' 原帖' : url.hostname) + ' ↗';
+    links.append(anchor);
+    links.hidden = false;
+  }
+}
+
 function renderPreview(entry) {
   const area = get('preview');
   if (!entry) {
@@ -197,11 +320,21 @@ function renderPreview(entry) {
   shownId = entry.id;
   const detail = get('detail-template').content.firstElementChild.cloneNode(true);
   const query = (selector) => detail.querySelector(selector);
-  query('.back').addEventListener('click', () => restoreList());
+  query('.back').addEventListener('click', closeDetail);
+  query('.previous').addEventListener('click', () => moveSelection(-1));
+  query('.next').addEventListener('click', () => moveSelection(1));
   query('.detail-title').textContent = entry.title;
   query('.detail-topic').textContent = entry.topic;
-  query('.detail-format').textContent = mediaLabels[entry.media?.type || 'text'];
+  query('.detail-format').textContent = formatLabel(entry.media);
   query('.body-text').textContent = shortBody(entry);
+  const removal = query('.remove-pick');
+  const refresh = query('.refresh-picks');
+  removal.href = removeURL(entry, batchDate);
+  removal.addEventListener('click', () => {
+    refresh.hidden = false;
+    inform('在 GitHub 提交请求，站点更新后可点「刷新选题」查看结果。');
+  });
+  refresh.addEventListener('click', () => location.reload());
   if (entry.url) {
     const official = query('.official');
     official.href = entry.url;
@@ -210,6 +343,7 @@ function renderPreview(entry) {
     query('.official').hidden = true;
   }
   const references = sourcesFor(entry);
+  showReason(detail, entry, references);
   if (!references.length) {
     query('.details-sources').hidden = true;
   } else {
@@ -229,10 +363,20 @@ function renderPreview(entry) {
   if (entry.media) {
     const attachment = entry.media;
     const view = query('.media-view');
-    const media = document.createElement(attachment.type === 'video' ? 'video' : 'img');
-    if (attachment.type === 'video') {
-      media.controls = true;
-      media.preload = 'metadata';
+    const videoPath = attachment.preview_video || (attachment.type === 'video' ? attachment.path : '');
+    const poster = attachment.preview_video ? attachment.path : attachment.poster;
+    const media = document.createElement(videoPath ? 'video' : 'img');
+    if (videoPath) {
+      media.controls = !poster;
+      if (poster) {
+        media.poster = poster;
+        const cover = new Image();
+        cover.onload = () => {
+          if (cover.naturalHeight) media.style.aspectRatio = cover.naturalWidth + ' / ' + cover.naturalHeight;
+        };
+        cover.src = poster;
+      }
+      media.preload = poster ? 'none' : 'metadata';
       media.playsInline = true;
       media.setAttribute('aria-label', entry.title + '的视频预览');
     } else {
@@ -240,25 +384,55 @@ function renderPreview(entry) {
     }
     media.addEventListener('error', () => {
       const caption = document.createElement('p');
-      caption.textContent = '素材暂时无法预览，可尝试下载原附件。';
+      caption.textContent = attachment.preview_video ? '视频暂时无法播放，可打开作者原帖。' : '素材暂时无法预览，可尝试下载原附件。';
       view.replaceChildren(caption);
     });
-    media.src = attachment.path;
     view.append(media);
+    if (videoPath && poster) {
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.className = 'play-preview';
+      play.setAttribute('aria-label', '播放视频：' + entry.title);
+      play.addEventListener('click', () => {
+        media.src = videoPath;
+        media.controls = true;
+        play.remove();
+        media.tabIndex = 0;
+        media.focus({preventScroll: true});
+        media.play().catch(() => { /* Native controls allow another attempt. */ });
+      }, {once: true});
+      view.append(play);
+    } else {
+      media.src = videoPath || attachment.path;
+    }
     view.hidden = false;
     const download = query('.download');
     download.href = attachment.path;
     download.download = attachment.filename;
-    query('.media-source').href = attachment.source;
+    const mediaSource = query('.media-source');
+    mediaSource.href = attachment.source;
+    if (attachment.original_figure) mediaSource.textContent = '实测参考资料 ↗';
+    if (attachment.preview_video) {
+      mediaSource.textContent = '看作者原帖 ↗';
+      const downloadVideo = query('.download-preview');
+      downloadVideo.href = attachment.preview_video;
+      downloadVideo.download = entry.id + '-原帖.mp4';
+      downloadVideo.hidden = false;
+      download.textContent = '下载配图 ↓';
+    }
     query('.media-actions').hidden = false;
     compose.addEventListener('click', () => {
       download.click();
-      inform('已请求下载附件。若浏览器拦截，可点「下载原附件」。');
+      inform(attachment.preview_video ? '已请求下载配图。若浏览器拦截，可点「下载配图」。' : '已请求下载附件。若浏览器拦截，可点「下载原附件」。');
     });
   }
-  query('.handoff').textContent = entry.media
-    ? '正文将预填到 X。请把下载的附件添加到编辑器，再手动发布。'
-    : '正文将预填到 X，由你检查并手动发布。';
+  let handoff = '正文将预填到 X，由你检查并手动发布。';
+  if (entry.media?.preview_video) {
+    handoff = '上方播放作者原帖视频。去 X 时会预填正文并下载配图，你可以选择是否附图发布。';
+  } else if (entry.media) {
+    handoff = '正文将预填到 X。请把下载的附件添加到编辑器，再手动发布。';
+  }
+  query('.handoff').textContent = handoff;
   query('.copy').addEventListener('click', async () => {
     if (await copyBody(entry.body)) {
       inform('已复制完整文案');
@@ -283,6 +457,10 @@ function renderPreview(entry) {
 }
 
 function updateActions(root, entry) {
+  const index = visible.findIndex(item => item.id === entry.id);
+  root.querySelector('.position').textContent = (index + 1) + ' / ' + visible.length;
+  root.querySelector('.previous').disabled = index <= 0;
+  root.querySelector('.next').disabled = index >= visible.length - 1;
   const {saved, status} = flagFor(entry.id);
   const star = root.querySelector('.star');
   star.textContent = saved ? '★ 已收藏' : '☆ 收藏';
@@ -295,30 +473,60 @@ function updateActions(root, entry) {
   mark.setAttribute('aria-pressed', String(status === 'posted'));
 }
 
+function searchableText(entry) {
+  const references = sourcesFor(entry).flatMap(source => [source.label, source.url]);
+  return [entry.title, entry.topic, entry.body, scopeLabels[entry.scope], formatLabel(entry.media),
+    entry.url, entry.media?.source, ...references].filter(Boolean).join('\n').normalize('NFKC').toLowerCase();
+}
+
 function render() {
   if (!batchLoaded) return;
-  const search = get('query').value.trim().toLowerCase();
+  const terms = get('query').value.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean);
   const media = get('media-filter').value;
   const state = get('state-filter').value;
-  visible = entries.filter((entry) => {
-    const haystack = [entry.title, entry.topic, entry.body].join('\n').toLowerCase();
-    return (scope === 'all' || entry.scope === scope)
-      && (media === 'all' || (entry.media?.type || 'text') === media)
-      && matchesState(entry, state) && (!search || haystack.includes(search));
-  });
-  if (!visible.some((entry) => entry.id === selectedId)) {
-    selectedId = visible[0]?.id;
-    restoreList();
+  const previous = visible;
+  const previousId = selectedId;
+  const mobileDetail = mobile.matches && detailRequested && get('workbench').classList.contains('show-detail');
+  const focusInDetail = get('preview').contains(document.activeElement);
+  const candidates = entries.filter(entry =>
+    (scope === 'all' || entry.scope === scope)
+      && (media === 'all' || (entry.media?.type || 'text') === media || (media === 'video' && entry.media?.preview_video))
+      && terms.every(term => searchIndex.get(entry.id).includes(term)));
+  visible = candidates.filter(entry => matchesState(entry, state));
+  if (mobileDetail && !visible.length && history.state?.picksFromList) {
+    history.back();
+    return;
   }
-  get('count').textContent = visible.length + ' 条';
+  for (const option of get('state-filter').options) {
+    option.textContent = statusTitles[option.value] + ' · ' + candidates.filter(entry => matchesState(entry, option.value)).length;
+  }
+  for (const button of get('scopes').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.scope === scope));
+  }
+  if (!visible.some(entry => entry.id === selectedId)) {
+    const oldIndex = previous.findIndex(entry => entry.id === selectedId);
+    const activeIds = new Set(visible.map(entry => entry.id));
+    const nearby = oldIndex < 0 ? [] : [...previous.slice(oldIndex + 1), ...previous.slice(0, oldIndex).reverse()];
+    selectedId = (nearby.find(entry => activeIds.has(entry.id)) || visible[0])?.id;
+    if (!selectedId || oldIndex < 0) detailRequested = false;
+  }
+  const filtered = Boolean(terms.length || scope !== 'all' || media !== 'all' || state !== 'all');
+  get('clear-filters').hidden = !filtered;
+  get('count').textContent = (filtered ? visible.length + ' / ' + entries.length : entries.length) + ' 条';
   if (visible.length) {
     get('list').replaceChildren(...visible.map(card));
   } else if (entries.length) {
-    get('list').replaceChildren(empty('当前筛选没有匹配的选题。', '清除筛选', clearFilters));
+    get('list').replaceChildren(empty('当前筛选没有匹配的选题。'));
   } else {
     get('list').replaceChildren(empty('这期暂时没有达标选题。'));
   }
-  renderPreview(visible.find((entry) => entry.id === selectedId));
+  writeRoute();
+  showPreview();
+  if (previousId !== selectedId && (mobileDetail || focusInDetail)) {
+    const target = selectedId ? get('preview').querySelector('h2') : get('clear-filters');
+    target?.focus({preventScroll: true});
+    if (mobileDetail) window.scrollTo(0, 0);
+  }
 }
 
 async function load() {
@@ -326,7 +534,7 @@ async function load() {
     const response = await fetch('data/latest.json', {cache: 'no-cache'});
     if (!response.ok) throw new Error('选题数据不可用');
     const batch = await response.json();
-    if (![1, 2].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
+    if (![1, 2, 3, 4].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
     const updated = new Date(batch.updated_at);
     const isToday = batch.date === dayKey(new Date());
     get('title').textContent = isToday ? '今日精选' : '最近一期精选';
@@ -335,6 +543,9 @@ async function load() {
     get('update').textContent = '北京时间 ' + clockFormatter.format(updated) + ' 更新'
       + (isToday ? '' : ' · 今日尚无新一期');
     entries = batch.items;
+    searchIndex.clear();
+    for (const entry of entries) searchIndex.set(entry.id, searchableText(entry));
+    readRoute();
     batchLoaded = true;
     batchDate = batch.date;
     render();
@@ -351,5 +562,19 @@ get('scopes').addEventListener('click', (event) => {
 get('query').addEventListener('input', render);
 get('media-filter').addEventListener('change', render);
 get('state-filter').addEventListener('change', render);
-mobile.addEventListener('change', () => restoreList(false));
+get('clear-filters').addEventListener('click', clearFilters);
+mobile.addEventListener('change', showPreview);
+window.addEventListener('popstate', () => {
+  const leaving = detailRequested;
+  readRoute();
+  render();
+  if (mobile.matches && leaving && !detailRequested) {
+    focusList(history.state?.picksFocus || selectedId, history.state?.picksScroll || 0);
+  }
+});
+window.addEventListener('storage', event => {
+  if (event.key !== storageKey && event.key !== null) return;
+  try { flags = readFlags(); } catch { return; }
+  render();
+});
 load();

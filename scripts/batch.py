@@ -9,12 +9,14 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
+from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
-from zipfile import ZIP_STORED, ZipFile, ZipInfo
+from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 BEIJING = timezone(timedelta(hours=8))
 MAX_SITE_BYTES = 900 * 1024 ** 2
@@ -32,6 +34,7 @@ def require(condition, message):
 
 
 def timestamp(value):
+    require(isinstance(value, str), "时间必须是包含时区的日期时间字符串")
     parsed = datetime.fromisoformat(value)
     require(parsed.utcoffset() is not None, "时间必须包含时区")
     return parsed.astimezone(BEIJING)
@@ -59,12 +62,50 @@ def score_valid(value):
     return type(value) in (int, float) and math.isfinite(value) and 80 <= value <= 100
 
 
+def validate_public_reason(reason):
+    require(isinstance(reason, dict) and set(reason) == {"difference", "takeaway"},
+            "入选理由须提供已审定的 difference 和 takeaway 两句公开文案")
+    for value in reason.values():
+        require(isinstance(value, str) and value.isprintable() and value == value.strip() and 4 <= len(value) <= 180,
+                "每句公开入选理由须为 4 至 180 个字符")
+        require(not re.search(r"[\\<>]|://|(?:^|[\s（(])(?:/|\.\.?/|~/)|[a-z]:/|"
+                              r"/(?:home|users|mnt|tmp|var|private|workspace|etc)/|[\w.-]+\.(?:sqlite3?|jsonl)\b|"
+                              r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|[A-Za-z0-9_+/=-]{32,}|"
+                              r"(?:token|password|secret|api[_-]?key|密钥|口令)\s*[:=：]|"
+                              r"gh[pousr]_|github_pat_|sk-[\w-]+|候选池|内部记录|质检记录|发布记录\.sqlite3",
+                              value, re.IGNORECASE), "入选理由含非公开信息，请改写为简短公开文案")
+    return reason
+
+
+def reviewed_reason(source, candidate):
+    quality = candidate.get("quality") or {}
+    fields = ("difference", "takeaway")
+    require(all(isinstance(quality.get(key), str) and quality[key].strip() for key in fields),
+            f"{source['event']} 缺少评选依据")
+    approved = source.get("public_reason")
+    if approved is True:
+        approved = {key: quality[key] for key in fields}
+    return validate_public_reason(approved)
+
+
+def companion_field(media_type):
+    return {"video": "poster", "image": "preview_video"}.get(media_type)
+
+
+def companion_fingerprint(name, field):
+    extension = r"(?:jpg|jpeg|png)" if field == "poster" else "mp4"
+    match = re.fullmatch(rf"media/([a-f0-9]{{64}})\.{extension}", name) if isinstance(name, str) else None
+    require(match is not None, "预览视频或封面路径与格式不符")
+    return match[1]
+
+
 def validate_manifest(batch):
     require(isinstance(batch, dict) and set(batch) == {"version", "date", "updated_at", "items"},
             "公开清单字段不匹配")
+    require(isinstance(batch["date"], str), "清单日期须使用 YYYY-MM-DD 格式")
     day = date.fromisoformat(batch["date"])
     version = batch["version"]
-    require(type(version) is int and version in {1, 2} and timestamp(batch["updated_at"]).date() == day,
+    require(type(version) is int and version in {1, 2, 3, 4} and timestamp(batch["updated_at"]).date() == day,
             "清单版本或日期不匹配")
     items = batch["items"]
     require(isinstance(items, list) and len(items) <= 20, "每期最多 20 条")
@@ -73,9 +114,13 @@ def validate_manifest(batch):
     media = {}
     for entry in items:
         fields = {"id", "title", "scope", "topic", "url", "body", "score", "original", "media"}
-        if version == 2:
+        if version >= 2:
             fields.add("sources")
+        if version >= 4:
+            fields.add("public_reason")
         require(isinstance(entry, dict) and set(entry) == fields, "稿件字段不匹配")
+        if version >= 4:
+            validate_public_reason(entry["public_reason"])
         event = entry["id"]
         require(isinstance(event, str) and bool(EVENT.fullmatch(event)) and event not in ids, "看点标识无效或重复")
         ids.add(event)
@@ -95,7 +140,7 @@ def validate_manifest(batch):
                 projects.add(url)
         else:
             require(url == "" and entry["original"], f"{event} 缺少官方直达地址")
-        if version == 2:
+        if version >= 2:
             sources = entry["sources"]
             require(isinstance(sources, list) and 1 <= len(sources) <= 8, f"{event} 缺可打开的来源")
             source_urls = set()
@@ -110,8 +155,15 @@ def validate_manifest(batch):
         asset = entry["media"]
         if asset is None:
             continue
-        require(isinstance(asset, dict) and set(asset) == {"type", "path", "filename", "source", "sha256"},
-                f"{event} 的附件字段不匹配")
+        require(isinstance(asset, dict), f"{event} 的附件无效")
+        required = {"type", "path", "filename", "source", "sha256"}
+        field = companion_field(asset.get("type"))
+        optional = {field} if field and version >= 3 else set()
+        if version >= 3 and entry["original"] and asset.get("type") == "image":
+            optional.add("original_figure")
+        if "original_figure" in asset:
+            require(asset["original_figure"] is True, f"{event} 的原创配图标记无效")
+        require(required <= set(asset) <= required | optional, f"{event} 的附件字段不匹配")
         sha = asset["sha256"]
         require(isinstance(sha, str) and bool(re.fullmatch(r"[a-f0-9]{64}", sha)) and https(asset["source"]),
                 f"{event} 缺附件指纹或来源")
@@ -123,13 +175,27 @@ def validate_manifest(batch):
         require(ext in FORMAT and asset["type"] == FORMAT[ext] and asset["path"] == expected_path,
                 f"{event} 的附件地址或格式不符")
         media[expected_path] = sha
+        if field and field in asset:
+            media[asset[field]] = companion_fingerprint(asset[field], field)
     return media
+
+
+def verify_attachments(archive, media, staging):
+    for name, expected in media.items():
+        target = (staging / Path(name).name).open("wb") if staging else nullcontext()
+        fingerprint = hashlib.sha256()
+        with target as output, archive.open(name) as source:
+            while chunk := source.read(1024 * 1024):
+                fingerprint.update(chunk)
+                if output is not None:
+                    output.write(chunk)
+        require(fingerprint.hexdigest() == expected, "附件和提交指纹不一致")
 
 
 def validate_archive(path, site=None):
     with ZipFile(path) as archive:
         members = archive.infolist()
-        require(len(members) <= 21 and sum(info.file_size for info in members) <= MAX_SITE_BYTES, "超出单期站点容量")
+        require(len(members) <= 41 and sum(info.file_size for info in members) <= MAX_SITE_BYTES, "超出单期站点容量")
         names = {info.filename for info in members}
         require(len(names) == len(members) and MANIFEST in names, "压缩包缺少唯一清单")
         require(archive.getinfo(MANIFEST).file_size <= MAX_MANIFEST_BYTES, "清单超出大小限制")
@@ -139,15 +205,22 @@ def validate_archive(path, site=None):
         batch = json.loads(raw)
         media = validate_manifest(batch)
         require(names == {MANIFEST, *media}, "压缩包包含清单之外的文件，或缺少附件")
-        for name, expected in media.items():
-            with archive.open(name) as stream:
-                require(hashlib.file_digest(stream, "sha256").hexdigest() == expected, "附件和提交指纹不一致")
-        if site:
-            for name in names:
-                dest = site / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(name) as source, dest.open("wb") as output:
-                    shutil.copyfileobj(source, output)
+        if site is None:
+            verify_attachments(archive, media, None)
+        else:
+            site.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=site) as temporary:
+                staging = Path(temporary)
+                verify_attachments(archive, media, staging)
+                pending_manifest = staging / "latest.json"
+                pending_manifest.write_bytes(raw)
+                if media:
+                    (site / "media").mkdir(exist_ok=True)
+                for name in media:
+                    os.replace(staging / Path(name).name, site / name)
+                manifest_path = site / MANIFEST
+                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(pending_manifest, manifest_path)
     return batch
 
 
@@ -163,9 +236,49 @@ def collect_sources(source, candidate):
         require(isinstance(link, dict) and set(link) == {"kind", "label", "url"}
                 and link["kind"] in SOURCE_TYPES and https(link["url"]), "选题来源须为已核对的公开 HTTPS 地址")
         add(link["kind"], link["label"], link["url"])
-    add("discovery", "X 代表帖", candidate.get("post"))
+    post = candidate.get("post")
+    add("discovery", "X 原帖（发现线索）" if post and post == candidate.get("discovered_from") else "X 代表帖", post)
     add("discovery", "发现出处", candidate.get("discovered_from"))
     return list(links.values())
+
+
+def add_companion(workspace, review, media, paths):
+    """Package the reviewed poster or original demo alongside the posting attachment."""
+    field = companion_field(media["type"])
+    for key in ("preview_video", "poster"):
+        require(key == field or key not in review, "该附件类型不支持指定的预览素材")
+    if not field or field not in review:
+        return
+    extra = review[field]
+    require(isinstance(extra, dict) and set(extra) == {"file", "sha256", "source"}
+            and extra["source"] == media["source"], "预览素材须有文件、指纹和相同的已核对来源")
+    path = inside(workspace, extra["file"])
+    sha = digest(path)
+    name = f"media/{sha}{path.suffix.lower()}"
+    require(sha == extra["sha256"] == companion_fingerprint(name, field), "预览素材与核验指纹不符")
+    if field == "preview_video":
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+             "stream=codec_name,width,height,nb_read_frames:format=format_name", "-of", "json", str(path)],
+            check=True, capture_output=True, timeout=120)
+        info = json.loads(result.stdout)
+        streams = info.get("streams") or []
+        require(not result.stderr.strip() and streams and streams[0].get("codec_name") == "h264"
+                and "mp4" in info["format"]["format_name"].split(",")
+                and str(streams[0].get("nb_read_frames", "")).isdigit()
+                and int(streams[0]["nb_read_frames"]) > 1, "原帖预览须为可解码的多帧 H.264 MP4")
+    else:
+        from PIL import Image
+        with Image.open(path) as poster:
+            require(poster.format == ("PNG" if path.suffix.lower() == ".png" else "JPEG")
+                    and getattr(poster, "n_frames", 1) == 1, "视频封面须为单帧 PNG 或 JPEG")
+            poster.verify()
+    from media_identity import verify_poster_frame
+    primary = paths[media["path"]]
+    video, picture = (path, primary) if field == "preview_video" else (primary, path)
+    verify_poster_frame(video, picture, review.get("frame_seconds"))
+    media[field] = name
+    paths[name] = path
 
 
 def read_selection(file, workspace, skill, rules=None):
@@ -173,6 +286,7 @@ def read_selection(file, workspace, skill, rules=None):
     import noon
     import pool
     from feedback_rules import WINDOW, priority
+    from media_identity import check_source_match
 
     spec = json.loads(file.read_text(encoding="utf-8-sig"))
     require(set(spec) == {"date", "updated_at", "items"}, "输入须提供日期、更新时间和指定稿件")
@@ -187,7 +301,7 @@ def read_selection(file, workspace, skill, rules=None):
     paths = {}
     items = []
     db_path = workspace / "发布记录.sqlite3"
-    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         for source in selected:
             event = source["event"]
@@ -198,6 +312,7 @@ def read_selection(file, workspace, skill, rules=None):
             reason = pool.blocked(db, row, now, now)
             require(not reason, f"{event} 暂不可入选：{reason}")
             candidate = json.loads(row["data"])
+            check_source_match(candidate, source)
             body = inside(workspace, source["text"]).read_text(encoding="utf-8-sig").strip()
             url = candidate["url"]
             media = None
@@ -210,21 +325,39 @@ def read_selection(file, workspace, skill, rules=None):
                         and actual == candidate.get("sha256")
                         and review["media_url"] == candidate.get("media_url"),
                         f"{event} 的附件与最新候选池状态不一致")
-                noon.check_media(asset, review)
+                own_figure = review["media_kind"] == "original_figure"
+                if own_figure:
+                    from PIL import Image
+                    require(candidate.get("content_kind") == pool.ORIGINAL_KIND and asset.suffix.lower() in
+                            (".png", ".jpg", ".jpeg"), f"{event} 的原创实测图须来自原创稿")
+                    with Image.open(asset) as figure:
+                        require(figure.format == ("PNG" if asset.suffix.lower() == ".png" else "JPEG")
+                                and getattr(figure, "n_frames", 1) == 1, "实测配图须为单帧 PNG 或 JPEG")
+                        figure.verify()
+                else:
+                    noon.check_media(asset, review)
                 name = f"media/{actual}{asset.suffix.lower()}"
                 paths[name] = asset
                 media = {"type": FORMAT[asset.suffix.lower()], "path": name, "filename": asset.name,
                          "source": review["media_url"], "sha256": actual}
+                if own_figure:
+                    media["original_figure"] = True
+                companion = companion_field(media["type"])
+                if companion and candidate.get(companion) is not None:
+                    require(review.get(companion, candidate[companion]) == candidate[companion],
+                            f"{event} 的预览素材与候选记录不一致")
+                    review = {**review, companion: candidate[companion]}
+                add_companion(workspace, review, media, paths)
             else:
                 require(candidate.get("media_kind") == "text_only", f"{event} 缺少候选池指定的附件")
             items.append({"id": event, "title": source["title"], "scope": candidate["scope"],
                           "topic": candidate["topic"], "body": body, "url": url, "score": pool.score(candidate)[1],
                           "original": candidate.get("content_kind") == pool.ORIGINAL_KIND, "media": media,
-                          "sources": collect_sources(source, candidate)})
+                          "sources": collect_sources(source, candidate), "public_reason": reviewed_reason(source, candidate)})
     def ranking(entry):
         return priority(entry, rules) if rules else entry["score"]
 
-    batch = {"version": 2, "date": day.isoformat(), "updated_at": spec["updated_at"],
+    batch = {"version": 4, "date": day.isoformat(), "updated_at": spec["updated_at"],
              "items": sorted(items, key=ranking, reverse=True)}
     validate_manifest(batch)
     return batch, paths
@@ -270,7 +403,7 @@ def main():
         else:
             batch = validate_archive(args.archive, args.site)
         print(json.dumps({"date": batch["date"], "updated_at": batch["updated_at"], "items": len(batch["items"])}))
-    except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+    except (BadZipFile, KeyError, OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
 
 

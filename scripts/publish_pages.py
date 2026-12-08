@@ -6,10 +6,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from zipfile import BadZipFile
 
 import requests
 
-from batch import digest, require, validate_archive
+from batch import digest, require, validate_archive, validate_manifest
+from moderation import project_batch
 
 REPO = "csdjk/x-picks-preview"
 API = f"https://api.github.com/repos/{REPO}"
@@ -80,32 +82,46 @@ def latest_run(client, tag):
     return next((run for run in response.json()["workflow_runs"] if run["display_title"] == title), None)
 
 
-def matching_site(batch):
+def matching_site(batch, source_sha=None):
     try:
         response = requests.get(PAGES + "data/latest.json", params={"verify": time.time_ns()}, timeout=12)
         if not response.ok:
             return False
         visible = response.json()
-        if visible != batch:
-            return False
-        for entry in visible["items"]:
-            if entry["media"]:
-                asset = requests.head(PAGES + entry["media"]["path"], allow_redirects=True, timeout=12)
-                if not asset.ok:
+        expected = batch
+        if source_sha:
+            publication = requests.get(PAGES + "data/publication.json", params={"verify": time.time_ns()}, timeout=12)
+            if publication.ok:
+                metadata = publication.json()
+                if metadata["sha256"] != source_sha or not isinstance(metadata["removed"], list):
                     return False
+                expected = project_batch(batch, metadata["removed"])
+            elif publication.status_code != 404:
+                return False
+        if visible != expected:
+            return False
+        for path in validate_manifest(visible):
+            asset = requests.head(PAGES + path, allow_redirects=True, timeout=12)
+            if not asset.ok:
+                return False
         return True
     except (requests.RequestException, ValueError, KeyError):
         return False
 
 
-def deploy(archive, wait):
+def deploy(archive, wait, expected_count=20):
     batch = validate_archive(archive)
+    require(0 <= expected_count <= 20 and len(batch["items"]) == expected_count,
+            f"本次要求 {expected_count} 条，导出包实际 {len(batch['items'])} 条。请补齐后发布。")
     sha = digest(archive)
     tag = f"picks-{batch['date']}-{sha[:12]}"
     client = session()
     prepare_release(client, tag, archive, sha)
     run = latest_run(client, tag)
-    if run is None or (run["status"] == "completed" and run["conclusion"] != "success"):
+    previous_run_id = None
+    if run is None or (run["status"] == "completed"
+                       and (run["conclusion"] != "success" or not matching_site(batch, sha))):
+        previous_run_id = run["id"] if run else None
         request(client, "POST", f"{API}/actions/workflows/{WORKFLOW}/dispatches",
                 json={"ref": "main", "inputs": {"tag": tag, "sha256": sha}})
         run = None
@@ -115,12 +131,15 @@ def deploy(archive, wait):
         if run:
             run = request(client, "GET", f"{API}/actions/runs/{run['id']}").json()
         else:
-            run = latest_run(client, tag)
+            candidate = latest_run(client, tag)
+            if candidate and candidate["id"] != previous_run_id:
+                run = candidate
         if run and run["status"] == "completed":
-            require(run["conclusion"] == "success", f"部署失败 · {run['html_url']}")
-            if matching_site(batch):
-                print(f"已回读上线 · {PAGES} · {len(batch['items'])} 条", flush=True)
+            if matching_site(batch, sha):
+                print(f"已回读上线 · {PAGES}", flush=True)
                 return
+            # Another build can supersede the queued Pages job and publish the same source.
+            require(run["conclusion"] in {"success", "cancelled"}, f"部署失败 · {run['html_url']}")
         time.sleep(5)
     if wait:
         raise RuntimeError(f"未能核实公开站点已更新 · {run['html_url'] if run else tag}")
@@ -130,10 +149,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--wait-seconds", type=int, default=300)
+    parser.add_argument("--expected-count", type=int, choices=range(21), default=20, metavar="0..20",
+                        help="每日一期默认须有 20 条；手工重放历史包可指定原件数")
     args = parser.parse_args()
     try:
-        deploy(args.archive, args.wait_seconds)
-    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, requests.RequestException) as error:
+        deploy(args.archive, args.wait_seconds, args.expected_count)
+    except (BadZipFile, ValueError, RuntimeError, OSError, subprocess.SubprocessError, requests.RequestException) as error:
         sys.exit(str(error))
 
 

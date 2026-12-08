@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#202622">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=2">
-  <script type="module" src="app.js?v=2"></script>
+  <link rel="stylesheet" href="style.css?v=6">
+  <script type="module" src="app.js?v=6"></script>
 </head>
 <body>
   <header class="masthead">
@@ -49,7 +49,10 @@
 
     <div class="workbench" id="workbench">
       <section class="results" aria-labelledby="result-label">
-        <div class="list-head"><h2 id="result-label">选题</h2><span id="count" aria-live="polite"></span></div>
+        <div class="list-head">
+          <h2 id="result-label">选题 <span id="count" aria-live="polite"></span></h2>
+          <button id="clear-filters" type="button" hidden>清除筛选</button>
+        </div>
         <div id="list"></div>
       </section>
       <section class="preview" id="preview" aria-label="选题预览"></section>
@@ -77,7 +80,14 @@
   </template>
   <template id="detail-template">
     <article class="detail">
-      <button class="back secondary" type="button">← 返回选题</button>
+      <nav class="review-nav" aria-label="浏览筛选结果">
+        <button class="back secondary" type="button">← 返回选题</button>
+        <div class="neighbors">
+          <button class="previous secondary" type="button" aria-label="上一条选题">上一条</button>
+          <span class="position"></span>
+          <button class="next secondary" type="button" aria-label="下一条选题">下一条</button>
+        </div>
+      </nav>
       <div class="detail-top">
         <div class="marks"><span class="detail-topic badge"></span><span class="detail-format badge light"></span></div>
         <button class="star secondary" aria-pressed="false" type="button">☆ 收藏</button>
@@ -86,11 +96,18 @@
       <div class="media-view" hidden></div>
       <div class="media-actions" hidden>
         <a class="media-source" target="_blank" rel="noopener noreferrer">素材来源 ↗</a>
+        <a class="download-preview" hidden>下载原帖视频 ↓</a>
         <a class="download">下载原附件 ↓</a>
       </div>
       <div class="body-head"><h3>发帖文案</h3><button class="copy secondary" type="button">复制文案</button></div>
       <p class="body-text"></p>
       <a class="official" target="_blank" rel="noopener noreferrer"></a>
+      <details class="selection-reason" hidden>
+        <summary>为什么入选 <span class="reason-kind"></span></summary>
+        <p class="reason-difference"></p>
+        <p class="reason-takeaway"></p>
+        <p class="reason-links" hidden></p>
+      </details>
       <section class="details-sources" aria-label="选题来源">
         <h3>选题来源</h3><ul></ul>
       </section>
@@ -100,6 +117,14 @@
         <button class="post-state secondary" type="button">标记已发</button>
       </div>
       <p class="handoff"></p>
+      <details class="owner-tools">
+        <summary>站主管理</summary>
+        <p>移除请求将作为公开的 GitHub 管理单提交。只有站主提交才会生效，本站更新后会移除该选题。关闭对应管理单可撤销。</p>
+        <div class="owner-actions">
+          <a class="remove-pick secondary" target="_blank" rel="noopener noreferrer">移除选题 ↗</a>
+          <button type="button" class="refresh-picks secondary" hidden>刷新选题</button>
+        </div>
+      </details>
     </article>
   </template>
 </body>

@@ -7,7 +7,7 @@ import re
 import sqlite3
 import tempfile
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from batch import BEIJING, EVENT, require, timestamp
@@ -70,10 +70,11 @@ def priority(item, rules):
 
 def parse_issue(issue):
     body = issue.get("body")
-    if not body or "pull_request" in issue or issue.get("user", {}).get("login") != "csdjk":
+    author = issue.get("user") or {}
+    if not isinstance(body, str) or "pull_request" in issue or author.get("login") != "csdjk":
         return None
-    metadata = body.splitlines()[0].strip()
-    if not metadata.startswith(MARKER) or not metadata.endswith(" -->") or len(metadata) > 400:
+    metadata = body.partition("\n")[0].strip()
+    if not metadata.startswith(MARKER) or not metadata.endswith(" -->") or len(metadata) > 1200:
         return None
     try:
         data = json.loads(metadata[len(MARKER):-4])
@@ -82,8 +83,43 @@ def parse_issue(issue):
     if (not isinstance(data, dict) or not isinstance(data.get("id"), str) or not EVENT.fullmatch(data["id"])
             or type(data.get("value")) is not int or data["value"] not in {-1, 1}):
         return None
-    return {"id": data["id"], "value": data["value"] if issue["state"] == "open" else 0,
-            "date": data.get("date"), "updated_at": issue["created_at"], "number": issue["number"]}
+    created_day = timestamp(issue["created_at"]).date()
+    edition = data.get("date", created_day.isoformat())
+    try:
+        day = date.fromisoformat(edition)
+        if day.isoformat() != edition or day > created_day:
+            return None
+    except (TypeError, ValueError):
+        return None
+    record = {"id": data["id"], "value": data["value"] if issue["state"] == "open" else 0,
+              "date": edition, "updated_at": issue["created_at"], "number": issue["number"]}
+    if "scope" in data or "topic" in data:
+        scope, topic = data.get("scope"), data.get("topic")
+        if (not isinstance(scope, str) or scope not in SCOPES
+                or not isinstance(topic, str) or not 0 < len(topic) <= 110):
+            return None
+        record.update(scope=scope, topic=topic)
+    return record
+
+
+def observed_vote(connection, record):
+    # Old forms contain only the edition date. Never attribute them to a later observation.
+    edition = datetime.fromisoformat(record["date"]).replace(tzinfo=BEIJING)
+    end = (edition + timedelta(days=1)).isoformat()
+    current = connection.execute("""
+        SELECT json_extract(data, '$.scope'), json_extract(data, '$.topic')
+        FROM pick_observations
+        WHERE event = :id AND julianday(observed) < julianday(:end)
+          AND julianday(observed) <= julianday(:updated_at)
+          AND json_extract(data, '$.scope') IN ('game', 'ai', 'github')
+          AND json_type(data, '$.topic') = 'text' AND length(json_extract(data, '$.topic')) BETWEEN 1 AND 110
+          AND (:topic IS NULL OR (json_extract(data, '$.scope') = :scope AND json_extract(data, '$.topic') = :topic))
+        ORDER BY julianday(observed) DESC, id DESC LIMIT 1
+    """, {"topic": None, "scope": None, **record, "end": end}).fetchone()
+    if current:
+        scope, topic = current
+        return {**record, "scope": scope, "topic": topic}
+    return None
 
 
 def fetch_records(workspace, now):
@@ -104,14 +140,9 @@ def fetch_records(workspace, now):
                 record = parse_issue(issue)
                 if not record:
                     continue
-                current = connection.execute(
-                    "SELECT data FROM pick_observations WHERE event=? ORDER BY id DESC LIMIT 1",
-                    (record["id"],)
-                ).fetchone()
-                if current:
-                    candidate = json.loads(current[0])
-                    if candidate.get("scope") in SCOPES and candidate.get("topic"):
-                        result.append({**record, "scope": candidate["scope"], "topic": candidate["topic"]})
+                vote = observed_vote(connection, record)
+                if vote:
+                    result.append(vote)
             if "next" not in response.links:
                 return result
     raise ValueError("反馈数量超出本次读取窗口")
