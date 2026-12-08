@@ -75,9 +75,9 @@ select { padding: 0 9px; min-height: 38px; font-size: 13px; }
 .video-thumb::after { content: '▶'; position: absolute; right: 3px; bottom: 3px; padding: 1px 4px; border-radius: 3px; background: #172019d9; color: white; font-size: 9px; line-height: 13px; }
 /* A work preview uses the actual frame. Keep signatures and wide compositions in view. */
 .showcase-card .card-open { display: grid; gap: 0; padding: 0; overflow: hidden; }
-.showcase-card .card-icon { width: 100%; height: clamp(126px, 15vw, 205px); border-radius: 9px 9px 0 0; background: #171d1b; }
+.showcase-card .card-icon { width: 100%; height: clamp(126px, 15vw, 205px); grid-template: minmax(0, 1fr) / minmax(0, 1fr); border-radius: 9px 9px 0 0; background: #171d1b; }
 .showcase-card .card-icon.portrait { height: clamp(240px, 21vw, 310px); }
-.showcase-card .card-icon img { object-fit: contain; }
+.showcase-card .card-icon img { min-width: 0; min-height: 0; object-fit: contain; }
 .showcase-card .card-summary { padding: 11px 13px 5px; gap: 5px; }
 .showcase-card .card-title { font-size: 16px; }
 .showcase-card .card-tools { padding-top: 3px; }
