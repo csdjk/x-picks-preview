@@ -90,6 +90,15 @@ function changeScope(nextScope) {
   render();
 }
 
+function categoryLabel(entry) {
+  const repo = entry.repository;
+  if (!repo) return scopeLabels[entry.scope];
+  if (entry.scope === 'github') {
+    return repo.domain ? 'GitHub 专题 · ' + scopeLabels[repo.domain] : 'GitHub 专题';
+  }
+  return scopeLabels[entry.scope] + ' · GitHub 项目仓库';
+}
+
 function matchesState(entry, value) {
   const flags = flagFor(entry.id);
   if (value === 'all') return true;
@@ -172,7 +181,7 @@ function card(entry) {
     vote.title = vote.getAttribute('aria-label') + '，在 GitHub 确认';
   }
   opener.setAttribute('aria-current', String(entry.id === selectedId));
-  node.querySelector('.topic').textContent = scopeLabels[entry.scope] + ' · ' + formatLabel(asset);
+  node.querySelector('.topic').textContent = categoryLabel(entry) + ' · ' + formatLabel(asset);
   node.querySelector('.card-state').textContent = [labels.saved ? '已收藏' : '', stateLabels[labels.status] || ''].filter(Boolean).join(' · ');
   node.querySelector('.card-title').textContent = entry.title;
   node.querySelector('.card-desc').textContent = (showcase && entry.showcase.hook) || shortBody(entry).split('\n')[0];
@@ -356,6 +365,17 @@ function renderPreview(entry) {
   query('.detail-title').textContent = entry.title;
   query('.detail-topic').textContent = entry.topic;
   query('.detail-format').textContent = formatLabel(entry.media);
+  if (entry.repository) {
+    const {url, stars} = entry.repository;
+    const link = query('.repository-link');
+    const name = new URL(url).pathname.slice(1);
+    const label = entry.scope === 'github' ? 'GitHub 专题仓库' : 'GitHub 项目仓库';
+    link.href = url;
+    link.textContent = label + ' ↗';
+    link.title = name + (Number.isSafeInteger(stars) ? ' · 采集时 ' + stars.toLocaleString('zh-CN') + ' Star' : '');
+    link.setAttribute('aria-label', label + ' ' + link.title);
+    link.hidden = false;
+  }
   query('.body-text').textContent = shortBody(entry);
   const removal = query('.remove-pick');
   const refresh = query('.refresh-picks');
@@ -505,8 +525,8 @@ function updateActions(root, entry) {
 
 function searchableText(entry) {
   const references = sourcesFor(entry).flatMap(source => [source.label, source.url]);
-  return [entry.title, entry.topic, entry.body, scopeLabels[entry.scope], formatLabel(entry.media),
-    entry.url, entry.media?.source, ...references].filter(Boolean).join('\n').normalize('NFKC').toLowerCase();
+  return [entry.title, entry.topic, entry.body, categoryLabel(entry), formatLabel(entry.media),
+    entry.url, entry.repository?.url, entry.media?.source, ...references].filter(Boolean).join('\n').normalize('NFKC').toLowerCase();
 }
 
 function render() {
@@ -519,7 +539,7 @@ function render() {
   const mobileDetail = mobile.matches && detailRequested && get('workbench').classList.contains('show-detail');
   const focusInDetail = get('preview').contains(document.activeElement);
   const candidates = entries.filter(entry =>
-    (scope === 'all' || entry.scope === scope)
+    (scope === 'all' || entry.scope === scope || entry.repository?.domain === scope || (scope === 'github' && entry.repository))
       && (media === 'all' || (entry.media?.type || 'text') === media || (media === 'video' && entry.media?.preview_video))
       && terms.every(term => searchIndex.get(entry.id).includes(term)));
   visible = candidates.filter(entry => matchesState(entry, state));
@@ -564,7 +584,7 @@ async function load() {
     const response = await fetch('data/latest.json', {cache: 'no-cache'});
     if (!response.ok) throw new Error('选题数据不可用');
     const batch = await response.json();
-    if (![1, 2, 3, 4, 5].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
+    if (![1, 2, 3, 4, 5, 6].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
     const updated = new Date(batch.updated_at);
     const isToday = batch.date === dayKey(new Date());
     get('title').textContent = isToday ? '今日精选' : '最近一期精选';

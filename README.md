@@ -20,9 +20,13 @@
 
 卡片上的赞踩会打开站主的私有 GitHub 反馈表单。每日任务用 `scripts/feedback_rules.py` 读取已确认记录，更新下一期的主题核查顺序。关闭最新一条记录可撤销。
 
+## GitHub 项目
+
+GitHub 页签同时收录以仓库为主角的专题和提供同一作品上游仓库的游戏、AI 选题。专题沿用 1,000 Star 或近七天官方 Trending 的门槛，入选时至少 100 Star。各页签可交叉显示，首页按事件 ID 计数一次。添加关联仓库时在候选记录填写核实的 `github_repo` 或 `stars_url`。GitHub 专题兼属 AI 或游戏时填写 `github_domain` 为 `ai` 或 `game`。v6 将上游直链和采集时的 Star 数带入详情。普通参考资料、依赖库和 Pages 托管地址不足以证明作品归属。
+
 ## 选题和封面
 
-运行 `python scripts/visual_review.py discover` 可取得当前游戏与 AI 话题的 X 热门搜索和 @double_burger_2、@akella 的作品入口。打开作者原帖，在本地采集记录中保存发布时间、实际浏览量和观测时间。旧作可用来比较镜头、玩法呈现或技术新意。浏览量未知时留空。
+运行 `python scripts/visual_review.py discover` 可取得游戏与 AI 的 X 热门搜索、GitHub 项目发布与实机搜索、官方 Trending 日榜和周榜，以及 @double_burger_2、@akella 的作品入口。打开作者原帖，在本地采集记录中保存发布时间、实际浏览量和观测时间。旧作可用来比较镜头、玩法呈现或技术新意。浏览量未知时留空。
 
 `python scripts/visual_review.py sheet 原片.mp4 -o 联系表.jpg` 生成五个带时间码的画面，供编辑挑选。选中的帧可以位于其他时刻。核对原片与手机尺寸的封面后，在选稿中记录具体看点。例如，实看 2 秒、25 秒与 69 秒并选用 25 秒的镜头时，可填写：
 

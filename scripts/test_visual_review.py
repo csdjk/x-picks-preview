@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from batch import previous_items
+from batch import collect_sources, previous_items, project_repository, validate_repository
 from visual_review import discovery_links, rank, reviewed_showcase, validate_showcase
 
 
@@ -42,6 +42,31 @@ class VisualReviewTests(unittest.TestCase):
         self.candidate.update(post="https://x.com/not-a-status", views=10)
         with self.assertRaises(ValueError):
             self.build()
+
+    def test_repository_tracks_reviewed_upstream_and_domain(self):
+        project = {"scope": "github", "url": "https://example.org/demo", "github_domain": "ai",
+                   "github_repo": "https://github.com/studio/demo/releases/tag/v2", "stars": 1200}
+        repo = project_repository(project)
+        self.assertEqual(repo, {"url": "https://github.com/studio/demo", "stars": 1200, "domain": "ai"})
+        sources = collect_sources({}, project, repo)
+        validate_repository({"scope": "github", "repository": repo, "sources": sources})
+        with self.assertRaises(ValueError):
+            validate_repository({"scope": "github", "repository": repo, "sources": sources[:1]})
+        game = {"scope": "game", "url": "https://studio.github.io/demo/", "stars_url": repo["url"] + "/stargazers",
+                "stars": 125}
+        self.assertEqual(project_repository(game)["domain"], "game")
+        del game["stars_url"]
+        self.assertIsNone(project_repository(game))
+        with self.assertRaises(ValueError):
+            project_repository({**game, "github_repo": "https://github.com/topics/shader"})
+
+    def test_repo_refresh_preserves_original_view_sample(self):
+        self.candidate.update(views_post=self.candidate["post"], views_observed="2026-12-08T08:00:00+08:00")
+        self.assertEqual(self.build()["observed_at"], self.candidate["views_observed"])
+        for changed in ({"views_post": "https://x.com/different/status/42"},
+                        {"views_observed": "2026-12-06T08:00:00+08:00"}):
+            with self.subTest(changed=changed), patch.dict(self.candidate, changed), self.assertRaises(ValueError):
+                self.build()
 
     def test_only_identical_published_content_can_be_carried(self):
         baseline = copy.deepcopy(self.item)
@@ -98,10 +123,18 @@ class VisualReviewTests(unittest.TestCase):
 
     def test_search_separates_recent_posts_and_historical_references(self):
         from urllib.parse import parse_qs, urlsplit
-        links = {k: parse_qs(urlsplit(v).query)["q"][0] for k, v in discovery_links(date(2026, 12, 8)).items()}
-        self.assertIn("since:2026-12-06", links["近期 @akella"])
-        self.assertNotIn("since:", links["风格参考 @double_burger_2"])
-        self.assertTrue(any("AI" in k for k in links))
+        links = discovery_links(date(2026, 12, 8))
+        queries = {k: parse_qs(urlsplit(v).query)["q"][0] for k, v in links.items() if urlsplit(v).hostname == "x.com"}
+        self.assertIn("since:2026-12-06", queries["近期 @akella"])
+        self.assertNotIn("since:", queries["风格参考 @double_burger_2"])
+        self.assertTrue(any("AI" in k for k in queries))
+        for name in ("GitHub 项目发布与源码", "开源作者实机演示"):
+            self.assertIn("since:2026-12-06", queries[name])
+            self.assertIn("filter:media", queries[name])
+        self.assertIn("url:github.com", queries["GitHub 项目发布与源码"])
+        self.assertIn("demo", queries["开源作者实机演示"])
+        self.assertEqual(links["GitHub Trending 日榜"], "https://github.com/trending?since=daily")
+        self.assertEqual(links["GitHub Trending 周榜"], "https://github.com/trending?since=weekly")
 
 if __name__ == "__main__":
     unittest.main()

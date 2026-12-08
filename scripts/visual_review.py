@@ -53,9 +53,21 @@ def reviewed_showcase(source, candidate, entry, paths, previous):
         raise ValueError("新稿须填 visual_review，无法将未发布或已改写内容当作沿用稿")
     check(isinstance(review, dict) and review.get("kind") in KINDS, "请选择作品画面或技术演示的展示类型")
     candidate_views = None if entry["original"] else candidate.get("views")
+    measured = candidate.get("observed") if candidate_views is not None else None
+    if candidate_views is not None and "views_observed" in candidate:
+        measured = candidate["views_observed"]
+        check(post_id(candidate.get("views_post")) and
+              post_id(candidate["views_post"]) == post_id(candidate.get("post")),
+              "单列的浏览采样须属于同一条 X 原帖")
+        snapshot_time = datetime.fromisoformat(candidate["observed"])
+        check(isinstance(measured, str), "浏览采样时间须带时区")
+        view_time = datetime.fromisoformat(measured)
+        check(view_time.utcoffset() is not None and snapshot_time.utcoffset() is not None
+              and timedelta() <= snapshot_time - view_time <= timedelta(hours=24),
+              "独立浏览采样须是该快照之前24小时内的实测")
     showcase = dict(kind=review["kind"], hook=review.get("hook"),
                     post=None if entry["original"] else clean_post(candidate.get("post")),
-                    views=candidate_views, observed_at=candidate.get("observed") if candidate_views is not None else None)
+                    views=candidate_views, observed_at=measured)
     media = entry["media"]
     validate_showcase(showcase, media, entry["original"])
     from batch import validate_public_reason
@@ -119,20 +131,25 @@ def contact_sheet(video, output):
 
 
 def discovery_links(day):
-    """X Top results are leads. Open the actual status to read measured views and inspect its media."""
+    """Find repositories on GitHub and demonstrations on X. Verify each lead at its source."""
     fresh = (day - timedelta(days=2)).isoformat()
     sources = {
         "游戏作品": "(#gamedev OR #indiedev OR #screenshotsaturday) filter:media",
         "游戏图形": "(shader OR Houdini OR UnrealEngine OR ゲーム制作) filter:media",
         "AI 生成成片": '("AI video" OR "video model" OR "生成動画" OR "AI动画") filter:media',
         "AI 交互与技术": '("world model" OR "real-time AI" OR "generative 3D" OR "interactive video") filter:media',
+        "GitHub 项目发布与源码": 'url:github.com (release OR released OR "source code" OR 开源 OR 发布) filter:media',
+        "开源作者实机演示": '("open source" OR GitHub OR 开源 OR OSS) (demo OR gameplay OR 实机 OR 演示 OR デモ) filter:media',
     }
     searches = {label: query + " since:" + fresh for label, query in sources.items()}
     for account in ("double_burger_2", "akella"):
         searches["近期 @" + account] = f"from:{account} filter:media since:{fresh}"
         searches["风格参考 @" + account] = f"from:{account} filter:media"
-    return {name: "https://x.com/search?" + urlencode({"q": query, "src": "typed_query"})
-            for name, query in searches.items()}
+    links = {name: "https://x.com/search?" + urlencode({"q": query, "src": "typed_query"})
+             for name, query in searches.items()}
+    links["GitHub Trending 日榜"] = "https://github.com/trending?since=daily"
+    links["GitHub Trending 周榜"] = "https://github.com/trending?since=weekly"
+    return links
 
 
 def main():

@@ -99,13 +99,67 @@ def companion_fingerprint(name, field):
     return match[1]
 
 
+GITHUB_ROUTE = re.compile(r"/([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38}))/([a-zA-Z0-9_.-]+)/?")
+GITHUB_RESERVED = {"orgs", "users", "teams", "settings", "topics", "collections", "marketplace",
+                   "trending", "apps", "features", "sponsors", "enterprise", "about", "resources"}
+
+
+def repository_url(value, *, allow_resource=False):
+    if not https(value):
+        return None
+    url = urlsplit(value)
+    if url.netloc.lower() not in {"github.com", "www.github.com"}:
+        return None
+    if not allow_resource and (url.query or url.fragment):
+        return None
+    parts = url.path.strip("/").split("/")
+    if allow_resource and len(parts) > 2 and parts[2] in {"stargazers", "releases", "tree", "blob", "commit", "tags"}:
+        parts = parts[:2]
+    path = "/" + "/".join(parts)
+    match = GITHUB_ROUTE.fullmatch(path)
+    if not match or match[1].lower() in GITHUB_RESERVED or match[2] in {".", ".."}:
+        return None
+    return f"https://github.com/{match[1]}/{match[2]}"
+
+
+def project_repository(candidate):
+    # Only the upstream used in the candidate review can make a work a repository pick.
+    raw = candidate.get("github_repo") or candidate.get("stars_url")
+    if raw:
+        url = repository_url(raw, allow_resource=True)
+        require(url, "上游仓库须填写经核实的 GitHub 仓库根地址")
+    else:
+        reviewed_primary = candidate["scope"] == "github" or type(candidate.get("stars")) is int
+        url = repository_url(candidate["url"], allow_resource=True) if reviewed_primary else None
+    if not url:
+        require(candidate["scope"] != "github", "GitHub 专题须核实上游并填 github_repo")
+        return None
+    domain = candidate.get("github_domain") if candidate["scope"] == "github" else candidate["scope"]
+    return {"url": url, "domain": domain, "stars": candidate.get("stars")}
+
+
+def validate_repository(entry):
+    repo = entry["repository"]
+    if repo is None:
+        require(entry["scope"] != "github", "GitHub 专题缺少上游仓库")
+        return
+    require(isinstance(repo, dict) and set(repo) == {"url", "domain", "stars"}, "上游仓库字段不符")
+    url = repo["url"]
+    require(isinstance(url, str) and repository_url(url) == url, "上游仓库地址无效")
+    require(repo["domain"] in (None, "game", "ai") and
+            (entry["scope"] == "github" or repo["domain"] == entry["scope"]), "仓库关联领域无效")
+    require(repo["stars"] is None or (type(repo["stars"]) is int and repo["stars"] >= 0), "仓库 Star 读数无效")
+    require(any(link["kind"] in {"official", "evidence"} and link["url"].lower() == url.lower()
+                for link in entry["sources"]), "所列上游仓库缺少对应的公开来源")
+
+
 def validate_manifest(batch):
     require(isinstance(batch, dict) and set(batch) == {"version", "date", "updated_at", "items"},
             "公开清单字段不匹配")
     require(isinstance(batch["date"], str), "清单日期须使用 YYYY-MM-DD 格式")
     day = date.fromisoformat(batch["date"])
     version = batch["version"]
-    require(type(version) is int and version in {1, 2, 3, 4, 5} and timestamp(batch["updated_at"]).date() == day,
+    require(type(version) is int and version in {1, 2, 3, 4, 5, 6} and timestamp(batch["updated_at"]).date() == day,
             "清单版本或日期不匹配")
     items = batch["items"]
     require(isinstance(items, list) and len(items) <= 20, "每期最多 20 条")
@@ -120,6 +174,8 @@ def validate_manifest(batch):
             fields.add("public_reason")
         if version >= 5:
             fields.add("showcase")
+        if version >= 6:
+            fields.add("repository")
         require(isinstance(entry, dict) and set(entry) == fields, "稿件字段不匹配")
         if version >= 4:
             validate_public_reason(entry["public_reason"])
@@ -154,6 +210,8 @@ def validate_manifest(batch):
                 source_urls.add(link["url"])
             if url:
                 require(sources[0]["url"] == url and sources[0]["kind"] == "official", f"{event} 需先列主来源")
+        if version >= 6:
+            validate_repository(entry)
         asset = entry["media"]
         if version >= 5:
             from visual_review import validate_showcase
@@ -239,7 +297,7 @@ def validate_archive(path, site=None):
     return batch
 
 
-def collect_sources(source, candidate):
+def collect_sources(source, candidate, repository=None):
     links = {}
     def add(kind, label, url):
         if https(url) and url not in links:
@@ -251,6 +309,14 @@ def collect_sources(source, candidate):
         require(isinstance(link, dict) and set(link) == {"kind", "label", "url"}
                 and link["kind"] in SOURCE_TYPES and https(link["url"]), "选题来源须为已核对的公开 HTTPS 地址")
         add(link["kind"], link["label"], link["url"])
+    if repository and not any(link["url"].lower() == repository["url"].lower()
+                              and link["kind"] in {"official", "evidence"} for link in links.values()):
+        existing = next((u for u in links if u.lower() == repository["url"].lower()), None)
+        if existing:
+            links[existing]["kind"] = "evidence"
+            links[existing]["label"] = "项目仓库"
+        else:
+            add("evidence", "项目仓库", repository["url"])
     post = candidate.get("post")
     add("discovery", "X 原帖（发现线索）" if post and post == candidate.get("discovered_from") else "X 代表帖", post)
     add("discovery", "发现出处", candidate.get("discovered_from"))
@@ -386,18 +452,23 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
                 add_companion(workspace, review, media, paths)
             else:
                 require(candidate.get("media_kind") == "text_only", f"{event} 缺少候选池指定的附件")
+            repository = project_repository(candidate)
             entry = {"id": event, "title": source["title"], "scope": candidate["scope"],
                      "topic": candidate["topic"], "body": body, "url": url, "score": pool.score(candidate)[1],
                      "original": candidate.get("content_kind") == pool.ORIGINAL_KIND, "media": media,
-                     "sources": collect_sources(source, candidate), "public_reason": reviewed_reason(source, candidate)}
-            entry["showcase"] = reviewed_showcase(source, candidate, entry, paths, previous.get(event))
+                     "sources": collect_sources(source, candidate, repository), "public_reason": reviewed_reason(source, candidate)}
+            entry["repository"] = repository
+            prior = previous.get(event)
+            if prior and "repository" not in prior:
+                prior = {**prior, "repository": repository}
+            entry["showcase"] = reviewed_showcase(source, candidate, entry, paths, prior)
             items.append(entry)
     def ranking(entry):
         return rank(entry, priority(entry, rules) if rules else entry["score"])
 
     require(not items or any(item["showcase"]["kind"] != "analysis" for item in items),
             "本期尚无通过视觉核验的作品")
-    batch = {"version": 5, "date": day.isoformat(), "updated_at": spec["updated_at"],
+    batch = {"version": 6, "date": day.isoformat(), "updated_at": spec["updated_at"],
              "items": sorted(items, key=ranking, reverse=True)}
     validate_manifest(batch)
     return batch, paths
