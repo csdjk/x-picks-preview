@@ -52,6 +52,7 @@ jobs:
       group: x-picks-pages
       cancel-in-progress: false
     permissions:
+      actions: read
       contents: read
       pages: write
       id-token: write
@@ -67,9 +68,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/moderation.py render --site site
-      - uses: actions/upload-pages-artifact@v4
+      - id: upload
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
+      - name: 等待本次上传的站点文件可供部署
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_ID: ${{ steps.upload.outputs.artifact_id }}
+        run: |
+          for attempt in {1..20}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+              --jq '.artifacts[] | select(.name == "github-pages" and .expired == false) | .id' \
+              | grep -Fxq "$EXPECTED_ID"; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
       - name: 更新预览站
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
