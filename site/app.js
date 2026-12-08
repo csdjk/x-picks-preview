@@ -198,6 +198,15 @@ function categoryLabel(entry) {
   return scopeLabels[entry.scope] + ' · GitHub 项目仓库';
 }
 
+const broadTopics = new Set(['github', 'ai', '游戏', '游戏与开发', '游戏设计', '游戏开发', '游戏图形', '游戏美术', '独立游戏']);
+
+function detailTopic(topic) {
+  // A spaced slash separates categories. Keep terms such as I/O or AI/ML intact.
+  const parts = (topic || '').trim().split(/\s+[/／](?:\s+|$)/u);
+  while (parts.length && broadTopics.has(parts[0].toLowerCase())) parts.shift();
+  return parts.join(' / ').trim();
+}
+
 function matchesState(entry, value) {
   const flags = flagFor(entry.id);
   if (value === 'all') return true;
@@ -281,9 +290,7 @@ function card(entry) {
   node.dataset.entry = entry.id;
   const opener = node.querySelector('.card-open');
   opener.setAttribute('aria-controls', 'preview');
-  const topic = entry.scope === 'github' ? 'GitHub' : scopeLabels[entry.scope];
-  const format = entry.media?.preview_video ? '视频' : mediaLabels[entry.media?.type || 'text'];
-  node.querySelector('.topic').textContent = topic + ' · ' + format;
+  opener.setAttribute('aria-description', formatLabel(entry.media));
   node.querySelector('.card-title').textContent = entry.title;
   opener.addEventListener('click', () => openEntry(entry.id));
   return node;
@@ -511,12 +518,18 @@ async function copyBody(body) {
 
 function showReason(detail, entry, sources) {
   const reason = entry.public_reason;
-  if (!reason || typeof reason.difference !== 'string' || typeof reason.takeaway !== 'string') return;
+  const difference = reason?.difference?.trim();
+  const takeaway = reason?.takeaway?.trim();
   const panel = detail.querySelector('.selection-reason');
-  panel.hidden = false;
-  panel.querySelector('.reason-kind').textContent = entry.original ? '原创选题' : '外部作品';
-  panel.querySelector('.reason-difference').textContent = reason.difference;
-  panel.querySelector('.reason-takeaway').textContent = reason.takeaway;
+  panel.hidden = !difference && !takeaway && !sources.length;
+  if (panel.hidden) return;
+
+  const explanation = panel.querySelector('.reason-difference');
+  explanation.hidden = !difference;
+  if (difference) explanation.textContent = (entry.original ? '原创选题。' : '') + difference;
+  const takeawayLine = panel.querySelector('.reason-takeaway');
+  takeawayLine.hidden = !takeaway;
+  if (takeaway) takeawayLine.textContent = takeaway;
   const observed = entry.showcase;
   if (Number.isSafeInteger(observed?.views) && observed.observed_at) {
     const metric = panel.querySelector('.reason-metrics');
@@ -525,22 +538,25 @@ function showReason(detail, entry, sources) {
       + dateFormatter.format(at) + ' ' + clockFormatter.format(at) + '（北京时间）采集。';
     metric.hidden = false;
   }
-  if (entry.original) return;
-  const links = panel.querySelector('.reason-links');
-  const discovery = sources.find(source => source.kind === 'discovery' && source.label.includes('发现'))
-    || sources.find(source => source.kind === 'discovery');
-  const official = sources.find(source => source.kind === 'official' && source.url === entry.url);
-  for (const [reference, label] of [[discovery, discovery?.label === 'X 代表帖' ? 'X 代表帖' : '发现线索'], [official, '作品核验']]) {
-    if (!reference) continue;
-    const anchor = document.createElement('a');
-    anchor.href = reference.url;
-    anchor.rel = 'noopener noreferrer';
-    anchor.target = '_blank';
-    const url = new URL(reference.url);
-    const account = /^(?:www\.)?(?:x|twitter)\.com$/.test(url.hostname) && url.pathname.match(/^\/(\w+)\/status\//);
-    anchor.textContent = label + ' · ' + (account ? '@' + account[1] + ' 原帖' : url.hostname) + ' ↗';
-    links.append(anchor);
-    links.hidden = false;
+
+  const references = panel.querySelector('.details-sources');
+  references.hidden = !sources.length;
+  const byUrl = new Map();
+  for (const source of sources) {
+    const url = new URL(source.url).href;
+    if (!byUrl.has(url)) byUrl.set(url, new Set());
+    if (source.label) byUrl.get(url).add(source.label);
+  }
+  const list = references.querySelector('ul');
+  for (const [url, labels] of byUrl) {
+    const item = document.createElement('li');
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = [...labels, new URL(url).hostname].join(' · ') + ' ↗';
+    item.append(link);
+    list.append(item);
   }
 }
 
@@ -598,8 +614,6 @@ function configureCompose(detail, entry, attachment) {
     return;
   }
   web.href = webUrl;
-  const downloadLabel = attachment.video ? '下载原片' : '下载附件';
-  const webHint = '网页编辑器会预填文案。点「' + downloadLabel + '」可取得需要手动添加的文件。';
   if (/^Win/i.test(navigator.userAgentData?.platform || navigator.platform)) {
     const nativeUrl = 'xpicks-draft://compose/' + encodeURIComponent(batchDate) + '/' + encodeURIComponent(entry.id)
       + '?edition=' + encodeURIComponent(batchEdition);
@@ -622,7 +636,6 @@ function configureCompose(detail, entry, attachment) {
         compose.target = '_blank';
       }, 0);
       web.hidden = false;
-      hint.textContent = '正在此 Space 的 X 标签中打开草稿…';
       compose.dataset.opening = 'true';
       compose.setAttribute('aria-busy', 'true');
       composeLabel.textContent = '正在打开…';
@@ -632,7 +645,6 @@ function configureCompose(detail, entry, attachment) {
         delete compose.dataset.opening;
         compose.removeAttribute('aria-busy');
         composeLabel.textContent = idleLabel;
-        hint.textContent = '如果草稿没有打开，可使用「X 网页版」。';
       }, 1600);
     });
     return;
@@ -645,13 +657,11 @@ function configureCompose(detail, entry, attachment) {
   if (!attachment.mime || !navigator.share || typeof File === 'undefined' ||
       !accepts(new File([], attachment.filename, {type: attachment.mime}))) {
     composeLabel.textContent = '去 X 网页版';
-    hint.textContent = webHint;
+    hint.textContent = '网页版需手动添加附件。';
     return;
   }
   compose.hidden = true;
   share.hidden = false;
-  const initialHint = '在系统分享面板选择 X，可将文案与附件交给 X。';
-  hint.textContent = initialHint;
   const cancel = detail.querySelector('.cancel-share');
   cancel.addEventListener('click', () => {
     shareRequest?.abort();
@@ -661,12 +671,12 @@ function configureCompose(detail, entry, attachment) {
   share.addEventListener('click', async () => {
     if (share.disabled) return;
     web.hidden = false;
+    hint.textContent = '';
     share.disabled = true;
     share.setAttribute('aria-busy', 'true');
     try {
       if (!file) {
-        shareLabel.textContent = '准备附件…';
-        hint.textContent = attachment.video ? '正在准备视频…' : '正在准备附件…';
+        shareLabel.textContent = attachment.video ? '准备视频…' : '准备附件…';
         shareRequest = new AbortController();
         cancel.hidden = false;
         const response = await fetch(attachment.path, {signal: shareRequest.signal});
@@ -682,24 +692,16 @@ function configureCompose(detail, entry, attachment) {
           web.hidden = true;
           composeLabel.textContent = '去 X 网页版';
           compose.hidden = false;
-          hint.textContent = '此设备无法分享该附件。' + webHint;
+          hint.textContent = '附件无法分享，请下载后添加到网页草稿。';
           return;
         }
-        if (!navigator.userActivation?.isActive) {
-          hint.textContent = '附件已就绪。点「打开分享面板」后选择 X。';
-          return;
-        }
+        if (!navigator.userActivation?.isActive) return;
       }
       shareLabel.textContent = '正在分享…';
       await navigator.share({files: [file], text: entry.body});
-      if (share.isConnected) hint.textContent = '请在 X 中确认文案和附件后发布。';
     } catch (error) {
       if (!share.isConnected) return;
-      if (error.name === 'AbortError') {
-        hint.textContent = initialHint;
-      } else {
-        hint.textContent = '无法打开分享面板，可重试或使用「X 网页版」。' + webHint;
-      }
+      if (error.name !== 'AbortError') hint.textContent = '分享失败，可重试或改用网页版。';
     } finally {
       share.disabled = false;
       share.removeAttribute('aria-busy');
@@ -735,8 +737,9 @@ function renderPreview(entry, direction = 0) {
   query('.previous').addEventListener('click', () => moveSelection(-1));
   query('.next').addEventListener('click', () => moveSelection(1));
   query('.detail-title').textContent = entry.title;
-  query('.detail-topic').textContent = entry.topic;
-  query('.detail-format').textContent = formatLabel(entry.media);
+  const topic = query('.detail-topic');
+  topic.textContent = detailTopic(entry.topic);
+  topic.hidden = !topic.textContent;
   const source = query('.detail-source');
   const sourceText = showcaseSource(entry);
   const references = sourcesFor(entry);
@@ -784,20 +787,6 @@ function renderPreview(entry, direction = 0) {
     query('.official').hidden = true;
   }
   showReason(detail, entry, references);
-  if (!references.length) {
-    query('.details-sources').hidden = true;
-  } else {
-    for (const reference of references) {
-      const item = document.createElement('li');
-      const link = document.createElement('a');
-      link.href = reference.url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      link.textContent = reference.label + ' · ' + new URL(reference.url).hostname + ' ↗';
-      item.append(link);
-      query('.details-sources ul').append(item);
-    }
-  }
   const postFile = postAttachment(entry);
   configureCompose(detail, entry, postFile);
   if (entry.media) {
@@ -886,6 +875,7 @@ function renderPreview(entry, direction = 0) {
     download.textContent = postFile.video ? '下载原片 ↓' : '下载附件 ↓';
     const mediaSource = query('.media-source');
     mediaSource.href = attachment.source;
+    mediaSource.hidden = Boolean(sourceUrl && mediaSource.href === source.href);
     if (attachment.original_figure) mediaSource.textContent = '实测参考资料 ↗';
     if (attachment.preview_video) {
       mediaSource.textContent = '看作者原帖 ↗';
@@ -982,6 +972,7 @@ function updateActions(root, entry) {
   root.querySelector('.next').disabled = index >= visible.length - 1;
   const {saved, status} = flagFor(entry.id);
   const star = root.querySelector('.star');
+  star.title = saved ? '取消收藏' : '收藏选题';
   const glyph = star.querySelector('.star-glyph');
   const toggled = star.getAttribute('aria-pressed') !== String(Boolean(saved));
   if (toggled) {
@@ -991,10 +982,12 @@ function updateActions(root, entry) {
     if (star.isConnected) reveal(glyph, -2, 'press');
   }
   const skip = root.querySelector('.skip');
-  skip.textContent = status === 'skipped' ? '撤销跳过' : '跳过';
+  skip.textContent = status === 'skipped' ? '已跳过' : '跳过';
+  skip.title = status === 'skipped' ? '撤销跳过' : '跳过这条选题';
   skip.setAttribute('aria-pressed', String(status === 'skipped'));
   const mark = root.querySelector('.post-state');
-  mark.textContent = status === 'posted' ? '撤销已发标记' : '标记已发';
+  mark.textContent = status === 'posted' ? '已发' : '标记已发';
+  mark.title = status === 'posted' ? '撤销已发标记' : '标记选题为已发';
   mark.setAttribute('aria-pressed', String(status === 'posted'));
 }
 
@@ -1005,14 +998,14 @@ function searchableText(entry) {
 }
 
 function updateStateCounts() {
-  const counts = {all: stateCandidates.length, todo: 0, saved: 0, skipped: 0, posted: 0};
+  const counts = {todo: 0, saved: 0, skipped: 0, posted: 0};
   for (const entry of stateCandidates) {
     const flag = flagFor(entry.id);
     if (flag.saved) counts.saved++;
     counts[stateLabels[flag.status] ? flag.status : 'todo']++;
   }
   for (const option of get('state-filter').options) {
-    const label = statusTitles[option.value] + ' · ' + counts[option.value];
+    const label = option.value === 'all' ? statusTitles.all : statusTitles[option.value] + ' · ' + counts[option.value];
     if (option.textContent !== label) option.textContent = label;
   }
 }

@@ -6,9 +6,9 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=14">
+  <link rel="stylesheet" href="style.css?v=15">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=14"></script>
+  <script type="module" src="app.js?v=15"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
@@ -62,7 +62,7 @@
     <div class="workspace workbench" id="workbench">
       <aside class="queue results" aria-labelledby="result-label">
         <div class="queue-head list-head">
-          <h2 id="result-label">选题列表 <span id="count" aria-live="polite"></span></h2>
+          <h2 id="result-label"><span class="sr-only">选题列表</span><span id="count" aria-live="polite"></span></h2>
           <button id="clear-filters" type="button" hidden>清除筛选</button>
         </div>
         <div id="list" aria-busy="true"></div>
@@ -76,27 +76,26 @@
       <button class="card-open" type="button">
         <span class="card-icon" aria-hidden="true"></span>
         <span class="card-info card-summary">
-          <span class="card-meta"><span class="topic"></span><span class="card-state"></span></span>
           <strong class="card-title"></strong>
+          <span class="card-state"></span>
         </span>
       </button>
     </article>
   </template>
   <template id="detail-template">
     <article class="detail">
-      <nav class="review-nav" aria-label="浏览筛选结果">
-        <button class="back secondary" type="button"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-prev"></use></svg>返回列表</button>
-        <span class="preview-label">选题预览</span>
-        <div class="review-pager neighbors">
-          <button class="previous secondary" type="button" aria-label="上一条选题" title="上一条"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-prev"></use></svg></button>
-          <span class="position"></span>
-          <button class="next secondary" type="button" aria-label="下一条选题" title="下一条"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></button>
-        </div>
-      </nav>
       <div class="detail-heading">
         <div class="detail-top">
-          <div class="marks"><span class="detail-topic badge"></span><span class="detail-format badge light"></span></div>
-          <button class="star secondary" aria-pressed="false" type="button"><span class="star-glyph" aria-hidden="true">☆</span><span class="star-label">收藏</span></button>
+          <div class="marks"><span class="detail-topic badge"></span></div>
+          <nav class="review-nav" aria-label="浏览筛选结果">
+            <button class="back secondary" type="button" aria-label="返回选题列表"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-prev"></use></svg>返回</button>
+            <div class="review-pager neighbors">
+              <button class="previous secondary" type="button" aria-label="上一条选题" title="上一条"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-prev"></use></svg></button>
+              <span class="position"></span>
+              <button class="next secondary" type="button" aria-label="下一条选题" title="下一条"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></button>
+            </div>
+          </nav>
+          <button class="star secondary" aria-pressed="false" type="button" title="收藏选题"><span class="star-glyph" aria-hidden="true">☆</span><span class="star-label sr-only">收藏</span></button>
         </div>
         <h2 class="detail-title" tabindex="-1"></h2>
       </div>
@@ -133,16 +132,15 @@
               <a class="repository-link" target="_blank" rel="noopener noreferrer" hidden></a>
             </div>
             <details class="selection-reason" hidden>
-              <summary>为什么入选 <span class="reason-kind"></span></summary>
+              <summary>依据与来源</summary>
               <p class="reason-metrics" hidden></p>
               <p class="reason-difference"></p>
               <p class="reason-takeaway"></p>
-              <p class="reason-links" hidden></p>
+              <div class="details-sources" hidden><ul></ul></div>
             </details>
-            <details class="details-sources"><summary>选题来源</summary><ul></ul></details>
             <div class="votes" role="group" aria-label="选题反馈">
-              <a class="vote" data-value="1" target="_blank" rel="noopener noreferrer" aria-label="喜欢这个选题，在 GitHub 提交反馈"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-up"></use></svg>喜欢</a>
-              <a class="vote" data-value="-1" target="_blank" rel="noopener noreferrer" aria-label="不喜欢这个选题，在 GitHub 提交反馈"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-down"></use></svg>不喜欢</a>
+              <a class="vote" data-value="1" target="_blank" rel="noopener noreferrer" aria-label="喜欢这个选题，在 GitHub 提交反馈" title="喜欢"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-up"></use></svg></a>
+              <a class="vote" data-value="-1" target="_blank" rel="noopener noreferrer" aria-label="不喜欢这个选题，在 GitHub 提交反馈" title="不喜欢"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-down"></use></svg></a>
             </div>
             <details class="owner-tools">
               <summary>站主管理</summary>
