@@ -6,9 +6,10 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=15">
+  <link rel="stylesheet" href="style.css?v=16">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=15"></script>
+  <script type="module" src="app.js?v=16"></script>
+  <script type="module" src="regenerate.js?v=1"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
@@ -34,8 +35,15 @@
   <main class="wrap" id="workspace">
     <div class="desk-heading">
       <div class="intro heading">
-        <h1 id="title">今日精选</h1>
+        <div class="edition-title">
+          <h1 id="title">今日精选</h1>
+          <button type="button" class="regenerate" id="regenerate" hidden>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 8a8.5 8.5 0 0 0-15-2L3 9m0-5v5h5M4 16a8.5 8.5 0 0 0 15 2l2-3m0 5v-5h-5"/></svg>
+            <span class="regenerate-label">换一批</span>
+          </button>
+        </div>
         <p id="update" aria-live="polite">正在读取选题…</p>
+        <p class="regenerate-status"><span id="regenerate-status" role="status" aria-live="polite" aria-atomic="true"></span> <a id="regenerate-local" href="http://127.0.0.1:18741/#regenerate" hidden>打开本机预览</a></p>
       </div>
       <section class="toolbar filters" hidden aria-label="筛选选题">
         <div class="tabs" id="scopes" role="group" aria-label="选题频道">

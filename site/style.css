@@ -84,7 +84,16 @@ select { max-width: 100%; min-width: 0; min-height: 38px; font-size: 13px; paddi
 .vote { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 32px; padding: 0 8px; border: 1px solid var(--line); border-radius: 7px; text-decoration: none; background: var(--control); }
 
 .desk-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 18px 30px; padding: clamp(17px, 1.5vw, 25px) 0; border-bottom: 1px solid var(--line); }
-.intro { flex: 0 0 auto; }
+.intro { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.edition-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.regenerate { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 31px; padding: 0 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--muted); font-size: 12px; font-weight: 560; }
+.regenerate svg { width: 14px; height: 14px; }
+.regenerate[aria-disabled=true] { cursor: progress; }
+.regenerate[data-state=ready] { background: var(--accent-wash); color: var(--accent); border-color: var(--accent-line); }
+.regenerate-status:not(:has(#regenerate-status:not(:empty), a:not([hidden]))) { display: none; }
+.regenerate-status a { color: var(--accent); white-space: nowrap; }
+.intro .regenerate-status { max-width: 32em; color: var(--muted); }
+.intro .regenerate-status[data-error] { color: var(--danger); }
 .intro p { margin-top: 5px; color: var(--quiet); font-size: 12px; line-height: 1.5; }
 .toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; min-width: 0; }
 .filter-tools { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
@@ -205,6 +214,7 @@ button svg, a svg, summary svg, .section-title svg, .body-head svg { display: bl
   .desk-heading { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 21px 0 15px; }
   .intro { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; }
   .intro p { margin: 0; }
+  .intro .regenerate-status { flex-basis: 100%; }
   .toolbar { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 10px; width: 100%; }
   .tabs button { min-height: 37px; }
   .filter-tools { width: 100%; }
@@ -253,11 +263,12 @@ button svg, a svg, summary svg, .section-title svg, .body-head svg { display: bl
   .detail-top { gap: 5px; }
 }
 @media (pointer: coarse) {
-  .feedback-access, .primary, .secondary, .vote, .toast-undo, .media-actions a, .detail details summary, .review-nav .secondary, #clear-filters { min-height: 44px; }
+  .feedback-access, .regenerate, .primary, .secondary, .vote, .toast-undo, .media-actions a, .detail details summary, .review-nav .secondary, #clear-filters { min-height: 44px; }
   .review-nav .previous, .review-nav .next, .detail-top .star, .vote { min-width: 44px; min-height: 44px; }
   .tabs button { min-height: 42px; }
 }
 @media (hover: hover) and (pointer: fine) {
+  .regenerate:not([aria-disabled=true]):hover { background: var(--hover); color: var(--ink); border-color: var(--line-strong); }
   .tabs button:not([aria-pressed=true]):hover { color: var(--ink); background: #242429; }
   .card:not(:has(.card-open[aria-current=true])):hover { background: #161619; border-color: var(--line); }
   .secondary:not(:disabled):hover, .vote:hover, select:hover { background-color: var(--hover); border-color: var(--line-strong); }
@@ -273,6 +284,7 @@ button svg, a svg, summary svg, .section-title svg, .body-head svg { display: bl
 @media (prefers-reduced-motion: no-preference) {
   :is(button, .primary, .secondary, .vote, .search, select, .card) { transition: background-color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), translate var(--motion-press) var(--ease-out); }
   :is(.secondary, .primary, .tabs button, .vote, .toast-undo, #clear-filters):not(:disabled):active { translate: 0 1px; }
+  .regenerate:not([aria-disabled=true]):active { translate: 0 1px; }
   .scope-indicator { transition: transform var(--motion-view) var(--ease-out), width var(--motion-view) var(--ease-out); }
   .detail details summary::before, .play-preview::before { transition: transform var(--motion-fast) var(--ease-out), background-color var(--motion-fast) var(--ease-out); }
   .play-preview:active::before { transform: scale(.96); }

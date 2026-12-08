@@ -1,12 +1,16 @@
 """Preview a verified daily selection on this computer."""
 
 import argparse
+import json
+import os
+import sys
+from datetime import datetime
 import re
 import shutil
 import tempfile
-from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 from zipfile import BadZipFile
 
 from batch import validate_archive, validate_manifest
@@ -28,15 +32,141 @@ def latest_archive(directory):
     return max(candidates)[2]
 
 
+class PreviewSite:
+    """Activate complete editions atomically. Open tabs keep access to their old media."""
+
+    def __init__(self, directory):
+        self.root = directory
+        self.media = directory / "media"
+        self.media.mkdir()
+        self.active = None
+
+    def activate(self, archive):
+        stage = Path(tempfile.mkdtemp(prefix="edition-", dir=self.root))
+        try:
+            batch = validate_archive(archive, stage)
+            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js"):
+                shutil.copyfile(PROJECT / "site" / asset, stage / asset)
+            embed_media_sizes(stage, validate_manifest(batch))
+            # Media names contain their SHA-256, so editions can safely share them.
+            for asset in (stage / "media").glob("*"):
+                target = self.media / asset.name
+                if target.exists():
+                    asset.unlink()
+                else:
+                    os.replace(asset, target)
+            self.active = stage
+            return batch
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+
+
 class PreviewHandler(SimpleHTTPRequestHandler):
+    def translate_path(self, path):
+        site = getattr(self.server, "preview_site", None)
+        if site is None:
+            return super().translate_path(path)
+        self.directory = str(site.active)
+        local = Path(super().translate_path(path))
+        relative = local.relative_to(self.directory)
+        if relative.parts[:1] == ("media",):
+            return str(site.root / relative)
+        return str(local)
+
+    def _api(self):
+        return urlsplit(self.path).path == "/api/regenerate"
+
+    def _authorize(self, write=False):
+        # Check Host as well as Origin before touching the local worker.
+        port = self.server.server_address[1]
+        hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        origins = {"https://csdjk.github.io", *(f"http://{host}" for host in hosts)}
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host", "").lower() not in hosts or (origin not in origins and (origin or write)):
+            self._json(403, {"message": "此来源无法使用本机选题服务。"})
+            return False
+        self.api_origin = origin
+        return True
+
+    def _json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        if not self._api():
+            self.send_error(404)
+            return
+        if not self._authorize(write=True):
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-X-Picks-Action")
+        if self.headers.get("Access-Control-Request-Private-Network") == "true":
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        if not self._api():
+            super().do_GET()
+            return
+        if self._authorize():
+            try:
+                state = self.server.regenerator.status()
+            except (OSError, RuntimeError):
+                self._json(503, {"message": "暂时无法读取本机任务。"})
+                return
+            self._json(200, state)
+
+    def do_POST(self):
+        if not self._api():
+            self.send_error(404)
+            return
+        if not self._authorize(write=True):
+            return
+        if self.headers.get("X-X-Picks-Action") != "regenerate":
+            self._json(403, {"message": "请从选题页点击换一批。"})
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._json(415, {"message": "选题请求格式错误。"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 512 or "Transfer-Encoding" in self.headers:
+                raise ValueError
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict) or set(payload) != {"edition"}:
+                raise ValueError
+            edition = payload["edition"]
+            if not isinstance(edition, str) or len(edition) > 50 or datetime.fromisoformat(edition.replace("Z", "+00:00")).tzinfo is None:
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            self._json(400, {"message": "当前批次无效，请刷新后重试。"})
+            return
+        try:
+            state = self.server.regenerator.start(edition)
+        except (ValueError, OSError, RuntimeError):
+            self._json(503, {"message": "本机选题服务暂时无法启动，请重试。"})
+            return
+        self._json(202 if state["state"] in {"queued", "running"} else 200, state)
+
     def list_directory(self, path):
         self.send_error(404)
         return None
 
     def end_headers(self):
+        if getattr(self, "api_origin", None):
+            self.send_header("Access-Control-Allow-Origin", self.api_origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("X-Frame-Options", "DENY")
         if getattr(self, "is_video", False):
             self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store" if self._api() else "no-cache")
         super().end_headers()
 
     def send_head(self):
@@ -85,23 +215,44 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             self.remaining -= len(chunk)
 
 
+def install_startup():
+    """Start only the local preview service at Windows sign-in. Generation requires a click."""
+    import subprocess
+    import winreg
+
+    interpreter = Path(sys.executable).with_name("pythonw.exe")
+    if not interpreter.is_file():
+        raise ValueError("请使用带 pythonw.exe 的 Windows Python 安装")
+    command = subprocess.list2cmdline([str(interpreter), "-B", str(Path(__file__).resolve())])
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+        winreg.SetValueEx(key, "LcLXPicksPreview", 0, winreg.REG_SZ, command)
+
+
 def main():
     parser = argparse.ArgumentParser(description="预览最近生成的 X 选题包")
     parser.add_argument("archive", type=Path, nargs="?", help="指定要预览的 ZIP")
     parser.add_argument("--port", type=int, default=18741, help="本机端口，默认 18741")
+    parser.add_argument("--install-startup", action="store_true", help="Windows 登录时启动本机选题服务")
     args = parser.parse_args()
+    if args.install_startup:
+        try:
+            install_startup()
+        except (ImportError, OSError, ValueError) as error:
+            parser.exit(1, f"无法注册本机启动项：{error}\n")
+        print("已注册当前用户的选题服务启动项。")
+        return
     if not 0 <= args.port <= 65535:
         parser.error("端口应在 0 至 65535 之间")
     try:
         archive = args.archive or latest_archive(PROJECT.parent / "Temp")
         with tempfile.TemporaryDirectory(prefix="x-picks-preview-") as scratch:
-            root = Path(scratch)
-            batch = validate_archive(archive, root)
-            for asset in ("index.html", "style.css", "app.js", "feedback.js"):
-                shutil.copyfile(PROJECT / "site" / asset, root / asset)
-            embed_media_sizes(root, validate_manifest(batch))
-            handler = partial(PreviewHandler, directory=str(root))
-            with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
+            from regenerate import Regenerator
+
+            site = PreviewSite(Path(scratch))
+            batch = site.activate(archive)
+            with ThreadingHTTPServer(("127.0.0.1", args.port), PreviewHandler) as server:
+                server.preview_site = site
+                server.regenerator = Regenerator(PROJECT.parent / "Temp" / "x-picks-regeneration", site.activate)
                 print(f"{batch['date']} · {len(batch['items'])} 条 · {archive.name}", flush=True)
                 print(f"http://127.0.0.1:{server.server_port}/", flush=True)
                 server.serve_forever()
@@ -112,4 +263,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.stderr is None:  # pythonw at Windows sign-in has no console.
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = sys.stderr
     main()

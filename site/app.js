@@ -1116,6 +1116,8 @@ async function load(refresh = false, automatic = false) {
     batchLoaded = true;
     batchDate = batch.date;
     batchEdition = batch.updated_at;
+    get('workspace').dataset.edition = batchEdition;
+    document.dispatchEvent(new Event('picks:edition'));
     get('workspace').querySelector('.filters').hidden = !entries.length;
     list.toggleAttribute('data-long', entries.length > 40);
     if (watchedRemoval && !byId.has(watchedRemoval.id)) {
