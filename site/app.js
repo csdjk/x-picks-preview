@@ -739,7 +739,8 @@ function renderPreview(entry, direction = 0) {
     link.setAttribute('aria-label', label + ' ' + link.title);
     link.hidden = false;
   }
-  query('.body-text').textContent = shortBody(entry);
+  const bodyText = shortBody(entry);
+  query('.body-text').textContent = bodyText;
   const removal = query('.remove-pick');
   const refresh = query('.refresh-picks');
   removal.href = removeURL(entry, batchDate);
@@ -752,6 +753,7 @@ function renderPreview(entry, direction = 0) {
   refresh.addEventListener('click', () => load(true));
   if (entry.url) {
     const official = query('.official');
+    official.before(entry.body.slice(bodyText.length, -entry.url.length));
     official.href = entry.url;
     official.textContent = entry.url;
   } else {

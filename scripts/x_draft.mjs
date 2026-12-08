@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const editorSelector = '[role="dialog"] [contenteditable="true"][data-testid="tweetTextarea_0"]';
+const editorSelector = '[role="dialog"] :is([contenteditable="true"], textarea)[data-testid="tweetTextarea_0"]';
 const fileSelector = '[role="dialog"] input[type="file"][data-testid="fileInput"]';
 
 function plainText(value) {
-  return value.replace(/[\u200b\ufeff]/g, '').replace(/\s+/gu, ' ').trim();
+  return value.replace(/\r\n?/g, '\n').replace(/[\u200b\ufeff]/g, '').replace(/\u00a0/g, ' ');
 }
 
 async function readRequest(filename) {
@@ -33,6 +33,31 @@ function composerState({ editorSelector, fileSelector, bindToken }) {
   const editors = [...document.querySelectorAll(editorSelector)].filter(el => el.getBoundingClientRect().width > 0);
   if (editors.length !== 1) return { available: false };
   const editor = editors[0];
+  // Chromium's innerText adds a line for both a blank block and its placeholder <br>.
+  // Read logical edit blocks, so soft wrapping and placeholder nodes do not change the draft.
+  function readText(node) {
+    if (node.tagName === 'TEXTAREA') return node.value;
+    if (node.nodeType === 3) return node.nodeValue;
+    if (node.nodeName === 'BR') return '\n';
+    if (node.nodeName === 'IMG') return node.alt || '';
+    const lines = [];
+    let inline = '';
+    for (const child of node.childNodes) {
+      if (child.nodeName === 'DIV' || child.nodeName === 'P') {
+        if (inline) lines.push(inline);
+        inline = '';
+        lines.push(readText(child));
+      } else {
+        inline += readText(child);
+      }
+    }
+    if (!lines.length && inline === '\n' && (node === editor || node.matches?.('div,p,[data-block="true"]'))
+        && node.querySelector('br')) return '';
+    if (inline || !lines.length) lines.push(inline);
+    return lines.join('\n');
+  }
+  const blocks = editor.querySelectorAll('[data-block="true"]');
+  const text = blocks.length ? Array.from(blocks, readText).join('\n') : readText(editor);
   const dialog = editor.closest('[role="dialog"]');
   const visible = element => element && element.getBoundingClientRect().width > 0
     && element.getBoundingClientRect().height > 0 && getComputedStyle(element).visibility !== 'hidden';
@@ -47,11 +72,11 @@ function composerState({ editorSelector, fileSelector, bindToken }) {
   const anyMedia = media.length > 0 || remove || video || pendingFiles > 0;
   // A single X tab can post, dismiss and open another composer. Bind only the blank editor
   // we created. The DOM token disappears with that editor, even if the tab ID stays the same.
-  if (bindToken && !editor.dataset.xPicksEditor && !editor.innerText.replace(/[\u200b\ufeff]/g, '').trim() && !anyMedia) {
+  if (bindToken && !editor.dataset.xPicksEditor && !text.replace(/[\u200b\ufeff]/g, '') && !anyMedia) {
     editor.dataset.xPicksEditor = bindToken;
   }
   return {
-    available: true, token: editor.dataset.xPicksEditor, text: editor.innerText,
+    available: true, token: editor.dataset.xPicksEditor, text,
     inputs: dialog.querySelectorAll(fileSelector).length, anyMedia, video, image, remove, busy,
     canPost: Boolean(button && !button.disabled && button.getAttribute('aria-disabled') !== 'true'),
     rejected: /上传失败|无法上传|不支持.{0,12}(视频|图片)|媒体.{0,12}(错误|失败)|failed to upload|could not be uploaded|media.*(?:failed|error)/i.test(errors)

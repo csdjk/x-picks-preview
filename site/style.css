@@ -197,8 +197,8 @@ select { padding: 0 9px; min-height: 38px; font-size: 13px; }
 .media-actions a { white-space: nowrap; color: var(--accent); text-decoration-color: #8da18d; text-underline-offset: 3px; padding: 4px 0; }
 .body-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-top: 1px solid var(--line); padding-top: 14px; margin-bottom: 10px; }
 .body-head h3 { font-size: 14px; font-weight: 750; white-space: nowrap; }
-.body-text { font-size: 15px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
-.official { display: block; margin-top: 11px; width: fit-content; font-size: 13px; color: var(--accent); overflow-wrap: anywhere; text-underline-offset: 3px; }
+.post-copy { font-size: 15px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.official { color: var(--accent); text-underline-offset: 3px; }
 .detail-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
 .primary, .secondary { border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 39px; padding: 0 13px; text-decoration: none; font-size: 13px; font-weight: 680; white-space: nowrap; text-align: center; }
 .primary { color: var(--primary-ink); background: var(--primary); border: 1px solid transparent; }

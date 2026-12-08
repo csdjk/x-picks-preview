@@ -46,7 +46,7 @@ function installBrowser(t) {
             anyMedia: this.video, video: this.video, canPost: this.video };
         }
       };
-      page.keyboard = { async paste({text}) { page.body = text; } };
+      page.keyboard = { async paste({text}) { page.body = options.afterPaste?.(text) ?? text; } };
       space.pages.push(page);
       return page;
     }
@@ -166,6 +166,34 @@ test('same source Space on every click, existing edits and other tabs stay intac
   assert.deepEqual(saved.drafts, oldRecord.drafts);
   assert.deepEqual(Object.keys(saved.sourceSpaces).sort(), [String(home.id), String(other.id)].sort());
   assert.notEqual(saved.sourceSpaces[home.id].drafts[next.draft_key].target, saved.sourceSpaces[other.id].drafts[next.draft_key].target);
+});
+
+test('paste preserves short lines and stops if only blank lines change', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Space', 'user');
+  const text = '钢球撞上杯壁。\n\n裂纹从撞点往外延伸。\n\nhttps://example.org/demo';
+  const draft = key => buildDraft(browser.data(home, file, key, { text }));
+  const collapsed = text.replaceAll('\n\n', '\n');
+  browser.options.afterPaste = pasted => {
+    assert.equal(pasted, text);
+    return pasted.replaceAll('\n', '\r\n');
+  };
+  assert.equal(await draft('original-lines'), 'DRAFT_READY');
+  assert.deepEqual(browser.uploads, ['original-lines.mp4']);
+
+  browser.options.afterPaste = () => collapsed;
+  assert.equal(await draft('lost-blank-line'), 'DRAFT_USER_EDITING');
+  assert.equal(home.pages.at(-1).body, collapsed);
+  assert.deepEqual(browser.uploads, ['original-lines.mp4']);
+
+  delete browser.options.afterPaste;
+  await assert.rejects(draft('interrupted'), /添加媒体/);
+  const edited = home.pages.at(-1);
+  edited.body = collapsed;
+  assert.equal(await draft('interrupted'), 'DRAFT_REOPENED');
+  assert.equal(edited.body, collapsed);
+  assert.deepEqual(browser.uploads, ['original-lines.mp4', 'interrupted.mp4']);
 });
 
 test('20 drafts retain 20 tabs without exhausting the managed page budget', async t => {
