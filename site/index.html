@@ -3,61 +3,70 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafbf6">
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171c19">
+  <meta name="theme-color" content="#000000">
+  <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=13">
+  <link rel="stylesheet" href="style.css?v=14">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=13"></script>
+  <script type="module" src="app.js?v=14"></script>
 </head>
 <body>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M7 17 17 7M7 7h10v10"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M7 10h-4v10h4m0-10 5-7c2 0 3 1.5 2.4 3.5L13.5 10H19a2 2 0 0 1 2 2.4l-1.2 6a2 2 0 0 1-2 1.6H11l-4-1z"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M7 14H3V4h4m0 10 5 7c2 0 3-1.5 2.4-3.5l-.9-3.5H19a2 2 0 0 0 2-2.4l-1.2-6a2 2 0 0 0-2-1.6H11L7 5z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.7 4.7"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M7.5 3v4M16.5 3v4M3.5 10h17"/></symbol>
+    <symbol id="i-feedback" viewBox="0 0 24 24"><path d="M20.5 11.5a8.5 8.5 0 0 1-8.5 8.5H5l-3 2 1.8-5.2A8.5 8.5 0 1 1 20.5 11.5Z"/><path d="M8 10h8M8 14h5"/></symbol>
+  </svg>
   <header class="masthead">
     <div class="wrap masthead-inner">
-      <a class="brand" href="./" aria-label="X 每日选题首页"><span aria-hidden="true">X</span> 每日选题</a>
+      <a class="brand" href="./" aria-label="X 每日选题首页"><span class="brand-mark" aria-hidden="true">𝕏</span>每日选题</a>
       <div class="masthead-actions">
-        <a class="feedback-access" href="https://github.com/csdjk/x-picks-feedback/issues" target="_blank" rel="noopener noreferrer">我的反馈 ↗</a>
-        <time id="edition-date" class="edition" aria-label="本期日期"></time>
+        <span class="edition-wrap"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-calendar"></use></svg><time id="edition-date" class="edition" aria-label="本期日期"></time></span>
+        <a class="feedback-access" href="https://github.com/csdjk/x-picks-feedback/issues" target="_blank" rel="noopener noreferrer"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-feedback"></use></svg> 我的反馈 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
       </div>
     </div>
   </header>
   <main class="wrap" id="workspace">
-    <section class="heading" aria-labelledby="title">
-      <div>
+    <div class="desk-heading">
+      <div class="intro heading">
         <h1 id="title">今日精选</h1>
         <p id="update" aria-live="polite">正在读取选题…</p>
       </div>
-    </section>
-
-    <section class="filters" hidden aria-label="筛选选题">
-      <div class="tabs" id="scopes">
-        <span class="scope-indicator" aria-hidden="true"></span>
-        <button type="button" data-scope="all" aria-pressed="true">全部</button>
-        <button type="button" data-scope="game" aria-pressed="false">游戏与开发</button>
-        <button type="button" data-scope="ai" aria-pressed="false">AI</button>
-        <button type="button" data-scope="github" aria-pressed="false">GitHub</button>
-      </div>
-      <div class="filter-actions">
-        <label class="search">
-          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.4"/><path d="m13 13 4 4"/></svg>
-          <input id="query" type="search" placeholder="搜索标题、文案或来源" aria-label="搜索选题">
-        </label>
-        <select id="media-filter" aria-label="素材类型">
-          <option value="all">全部素材</option><option value="image">图片</option><option value="video">视频</option><option value="gif">GIF</option><option value="text">纯文本</option>
-        </select>
-        <select id="state-filter" aria-label="处理状态">
-          <option value="all">全部状态</option><option value="todo">待看</option><option value="saved">收藏</option><option value="skipped">已跳过</option><option value="posted">已发</option>
-        </select>
-      </div>
-    </section>
-
-    <div class="workbench" id="workbench">
-      <section class="results" aria-labelledby="result-label">
-        <div class="list-head">
-          <h2 id="result-label">选题 <span id="count" aria-live="polite"></span></h2>
+      <section class="toolbar filters" hidden aria-label="筛选选题">
+        <div class="tabs" id="scopes" role="group" aria-label="选题频道">
+          <span class="scope-indicator" aria-hidden="true"></span>
+          <button type="button" data-scope="all" aria-pressed="true">全部</button>
+          <button type="button" data-scope="game" aria-pressed="false">游戏与开发</button>
+          <button type="button" data-scope="ai" aria-pressed="false">AI</button>
+          <button type="button" data-scope="github" aria-pressed="false">GitHub</button>
+        </div>
+        <div class="filter-tools filter-actions">
+          <label class="search">
+            <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
+            <input id="query" type="search" placeholder="搜索选题" aria-label="搜索标题、文案或来源">
+          </label>
+          <select id="media-filter" aria-label="素材类型">
+            <option value="all">全部素材</option><option value="image">图片</option><option value="video">视频</option><option value="gif">GIF</option><option value="text">纯文本</option>
+          </select>
+          <select id="state-filter" aria-label="处理状态">
+            <option value="all">全部状态</option><option value="todo">待看</option><option value="saved">收藏</option><option value="skipped">已跳过</option><option value="posted">已发</option>
+          </select>
+        </div>
+      </section>
+    </div>
+    <div class="workspace workbench" id="workbench">
+      <aside class="queue results" aria-labelledby="result-label">
+        <div class="queue-head list-head">
+          <h2 id="result-label">选题列表 <span id="count" aria-live="polite"></span></h2>
           <button id="clear-filters" type="button" hidden>清除筛选</button>
         </div>
         <div id="list" aria-busy="true"></div>
-      </section>
+      </aside>
       <section class="preview" id="preview" aria-label="选题预览"></section>
     </div>
     <div id="toast" class="toast" hidden><span class="toast-message" role="status"></span><button class="toast-undo" hidden type="button">撤销</button></div>
@@ -65,77 +74,87 @@
   <template id="card-template">
     <article class="card">
       <button class="card-open" type="button">
-      <span class="card-icon" aria-hidden="true"></span>
-      <span class="card-summary">
-        <span class="card-meta"><span class="topic"></span><span class="card-state"></span></span>
-        <strong class="card-title"></strong>
-        <span class="card-desc"></span>
-      </span>
+        <span class="card-icon" aria-hidden="true"></span>
+        <span class="card-info card-summary">
+          <span class="card-meta"><span class="topic"></span><span class="card-state"></span></span>
+          <strong class="card-title"></strong>
+        </span>
       </button>
-      <div class="card-tools">
-        <a class="card-project" target="_blank" rel="noopener noreferrer" hidden></a>
-        <a class="card-source" target="_blank" rel="noopener noreferrer"></a>
-        <div class="votes" role="group" aria-label="选题反馈">
-          <a class="vote" data-value="1" target="_blank" rel="noopener noreferrer" aria-label="喜欢这个选题">👍</a>
-          <a class="vote" data-value="-1" target="_blank" rel="noopener noreferrer" aria-label="不喜欢这个选题">👎</a>
-        </div>
-      </div>
     </article>
   </template>
   <template id="detail-template">
     <article class="detail">
       <nav class="review-nav" aria-label="浏览筛选结果">
-        <button class="back secondary" type="button">← 返回选题</button>
-        <div class="neighbors">
-          <button class="previous secondary" type="button" aria-label="上一条选题">上一条</button>
+        <button class="back secondary" type="button"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-prev"></use></svg>返回列表</button>
+        <span class="preview-label">选题预览</span>
+        <div class="review-pager neighbors">
+          <button class="previous secondary" type="button" aria-label="上一条选题" title="上一条"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-prev"></use></svg></button>
           <span class="position"></span>
-          <button class="next secondary" type="button" aria-label="下一条选题">下一条</button>
+          <button class="next secondary" type="button" aria-label="下一条选题" title="下一条"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></button>
         </div>
       </nav>
-      <div class="detail-top">
-        <div class="marks">
-          <span class="detail-topic badge"></span><span class="detail-format badge light"></span>
-          <a class="project-page badge" target="_blank" rel="noopener noreferrer" hidden></a>
-          <a class="repository-link badge light" target="_blank" rel="noopener noreferrer" hidden></a>
+      <div class="detail-heading">
+        <div class="detail-top">
+          <div class="marks"><span class="detail-topic badge"></span><span class="detail-format badge light"></span></div>
+          <button class="star secondary" aria-pressed="false" type="button"><span class="star-glyph" aria-hidden="true">☆</span><span class="star-label">收藏</span></button>
         </div>
-        <button class="star secondary" aria-pressed="false" type="button"><span class="star-glyph" aria-hidden="true">☆</span><span class="star-label">收藏</span></button>
+        <h2 class="detail-title" tabindex="-1"></h2>
       </div>
-      <h2 class="detail-title" tabindex="-1"></h2>
-      <div class="media-view" hidden></div>
-      <div class="media-actions" hidden>
-        <a class="media-source" target="_blank" rel="noopener noreferrer">素材来源 ↗</a>
-        <a class="download">下载附件 ↓</a>
-        <a class="download-cover" hidden>下载封面 ↓</a>
-      </div>
-      <div class="body-head"><h3>发帖文案</h3><button class="copy secondary" type="button">复制文案</button></div>
-      <p class="post-copy"><span class="body-text"></span><a class="official" target="_blank" rel="noopener noreferrer"></a></p>
-      <div class="detail-actions">
-        <a class="compose primary" target="_blank" rel="noopener noreferrer">去 X 发帖 ↗</a>
-        <button class="share-file primary" type="button" hidden>去 X 发帖 ↗</button>
+      <div class="action-bar">
+        <a class="compose primary" target="_blank" rel="noopener noreferrer"><span class="compose-label">去 X 发帖</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+        <button class="share-file primary" type="button" hidden><span class="compose-label">去 X 发帖</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></button>
         <button class="cancel-share secondary" type="button" hidden>取消准备</button>
-        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 ↗</a>
-        <button class="skip secondary" type="button">跳过</button>
-        <button class="post-state secondary" type="button">标记已发</button>
+        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+        <button class="copy secondary" type="button"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg><span class="copy-label">复制文案</span></button>
+        <a class="detail-source" target="_blank" rel="noopener noreferrer" hidden></a>
       </div>
       <p class="handoff" role="status"></p>
-      <details class="selection-reason" hidden>
-        <summary>为什么入选 <span class="reason-kind"></span></summary>
-        <p class="reason-metrics" hidden></p>
-        <p class="reason-difference"></p>
-        <p class="reason-takeaway"></p>
-        <p class="reason-links" hidden></p>
-      </details>
-      <details class="details-sources">
-        <summary>选题来源</summary><ul></ul>
-      </details>
-      <details class="owner-tools">
-        <summary>站主管理</summary>
-        <p>在 GitHub 确认后，这条选题将从公开站移除，并从后续选题中排除。关闭该管理单可撤销。</p>
-        <div class="owner-actions">
-          <a class="remove-pick secondary" target="_blank" rel="noopener noreferrer">前往 GitHub 确认移除 ↗</a>
-          <button type="button" class="refresh-picks secondary" hidden>刷新选题</button>
+      <div class="review-content">
+        <div class="media-block">
+          <div class="media-view" hidden></div>
+          <div class="media-actions" hidden>
+            <a class="media-source" target="_blank" rel="noopener noreferrer">素材来源 ↗</a>
+            <a class="download">下载附件 ↓</a>
+            <a class="download-cover" hidden>下载封面 ↓</a>
+          </div>
         </div>
-      </details>
+        <div class="editor-grid">
+          <section class="draft-section" aria-label="发帖文案">
+            <div class="body-head"><h3>发帖文案</h3></div>
+            <p class="post-copy"><span class="body-text"></span><a class="official" target="_blank" rel="noopener noreferrer"></a></p>
+            <div class="detail-actions">
+              <button class="post-state secondary" type="button">标记已发</button>
+              <button class="skip secondary" type="button">跳过</button>
+            </div>
+          </section>
+          <aside class="context-section" aria-label="选题资料与反馈">
+            <div class="project-links">
+              <a class="project-page" target="_blank" rel="noopener noreferrer" hidden></a>
+              <a class="repository-link" target="_blank" rel="noopener noreferrer" hidden></a>
+            </div>
+            <details class="selection-reason" hidden>
+              <summary>为什么入选 <span class="reason-kind"></span></summary>
+              <p class="reason-metrics" hidden></p>
+              <p class="reason-difference"></p>
+              <p class="reason-takeaway"></p>
+              <p class="reason-links" hidden></p>
+            </details>
+            <details class="details-sources"><summary>选题来源</summary><ul></ul></details>
+            <div class="votes" role="group" aria-label="选题反馈">
+              <a class="vote" data-value="1" target="_blank" rel="noopener noreferrer" aria-label="喜欢这个选题，在 GitHub 提交反馈"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-up"></use></svg>喜欢</a>
+              <a class="vote" data-value="-1" target="_blank" rel="noopener noreferrer" aria-label="不喜欢这个选题，在 GitHub 提交反馈"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-down"></use></svg>不喜欢</a>
+            </div>
+            <details class="owner-tools">
+              <summary>站主管理</summary>
+              <p>在 GitHub 确认后，这条选题将从公开站移除，并从后续选题中排除。关闭该管理单可撤销。</p>
+              <div class="owner-actions">
+                <a class="remove-pick secondary" target="_blank" rel="noopener noreferrer">前往 GitHub 确认移除 ↗</a>
+                <button type="button" class="refresh-picks secondary" hidden>刷新选题</button>
+              </div>
+            </details>
+          </aside>
+        </div>
+      </div>
     </article>
   </template>
 </body>

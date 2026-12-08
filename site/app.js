@@ -6,7 +6,7 @@ const stateLabels = {skipped: '已跳过', posted: '已发'};
 const timezone = 'Asia/Shanghai';
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', {timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit'});
 const clockFormatter = new Intl.DateTimeFormat('zh-CN', {timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
-const mobile = matchMedia('(max-width: 640px)');
+const mobile = matchMedia('(max-width: 800px)');
 const storageKey = 'x-picks-user-state-v1';
 const get = (id) => document.getElementById(id);
 
@@ -216,13 +216,12 @@ function sourcesFor(entry) {
   return entry.sources?.length ? entry.sources : (entry.url ? [{label: entry.original ? '主参考资料' : '官方来源', url: entry.url}] : []);
 }
 
-function projectPageLink(link, entry, includeRepository = false) {
+function projectPageLink(link, entry) {
   if (!entry.repository || !entry.url || entry.original) return;
   const host = new URL(entry.url).hostname.replace(/^www\./, '');
   if (['x.com', 'twitter.com'].includes(host)) return;
-  const isRepository = host === 'github.com';
-  if (isRepository && !includeRepository) return;
-  const labels = {'github.com': 'GitHub 仓库', 'huggingface.co': '项目页', 'arxiv.org': '论文页'};
+  if (host === 'github.com') return;
+  const labels = {'huggingface.co': '项目页', 'arxiv.org': '论文页'};
   const label = labels[host] || '项目官网';
   link.href = entry.url;
   link.textContent = label + ' ↗';
@@ -251,11 +250,10 @@ function setThumbnail(node, entry) {
   const marker = node.querySelector('.card-icon');
   const asset = entry.media;
   const type = asset?.type || 'text';
-  const showcase = entry.showcase && entry.showcase.kind !== 'analysis';
-  if (showcase && asset) node.classList.add('showcase-card');
+  marker.dataset.format = type;
   marker.classList.remove('portrait', 'video-thumb', 'unavailable');
   marker.textContent = mediaLabels[type];
-  const thumbnail = type === 'image' || (type === 'gif' && !reducedMotion.matches) ? asset.path : asset?.poster;
+  const thumbnail = asset?.poster || (type === 'image' || (type === 'gif' && !reducedMotion.matches) ? asset.path : '');
   if (thumbnail) {
     const thumb = document.createElement('img');
     thumb.alt = '';
@@ -279,35 +277,14 @@ function setThumbnail(node, entry) {
 
 function card(entry) {
   const node = get('card-template').content.firstElementChild.cloneNode(true);
-  const asset = entry.media;
-  const showcase = entry.showcase && entry.showcase.kind !== 'analysis';
   setThumbnail(node, entry);
   node.dataset.entry = entry.id;
   const opener = node.querySelector('.card-open');
-  const primary = sourcesFor(entry)[0];
-  const source = node.querySelector('.card-source');
-  if (primary) {
-    source.href = primary.url;
-    const sourceText = showcaseSource(entry);
-    if (sourceText) source.href = entry.showcase.post;
-    source.textContent = (sourceText || primary.label) + ' ↗';
-    source.title = sourceText && Number.isSafeInteger(entry.showcase.views)
-      ? entry.showcase.views.toLocaleString('zh-CN') + ' 次帖子浏览 · ' + dayKey(new Date(entry.showcase.observed_at)) + ' 采集'
-      : new URL(source.href).hostname;
-    projectPageLink(sourceText ? node.querySelector('.card-project') : source, entry, true);
-  } else {
-    source.hidden = true;
-  }
-  for (const vote of node.querySelectorAll('.vote')) {
-    vote.href = feedbackURL(entry, batchDate, Number(vote.dataset.value));
-    vote.title = vote.getAttribute('aria-label') + '，在 GitHub 确认';
-    vote.setAttribute('aria-label', vote.title);
-  }
-  opener.setAttribute('aria-current', String(entry.id === selectedId));
-  node.querySelector('.topic').textContent = categoryLabel(entry) + ' · ' + formatLabel(asset);
-
+  opener.setAttribute('aria-controls', 'preview');
+  const topic = entry.scope === 'github' ? 'GitHub' : scopeLabels[entry.scope];
+  const format = entry.media?.preview_video ? '视频' : mediaLabels[entry.media?.type || 'text'];
+  node.querySelector('.topic').textContent = topic + ' · ' + format;
   node.querySelector('.card-title').textContent = entry.title;
-  node.querySelector('.card-desc').textContent = (showcase && entry.showcase.hook) || shortBody(entry).split('\n')[0];
   opener.addEventListener('click', () => openEntry(entry.id));
   return node;
 }
@@ -381,6 +358,7 @@ function renderList(previous) {
     }
   }
   for (const entry of visible) updateCard(cards.get(entry.id), entry.id);
+  return !unchanged;
 }
 
 function writeRoute(push = false) {
@@ -412,12 +390,14 @@ function readRoute() {
 function focusList(id, scroll, top) {
   requestAnimationFrame(() => {
     if (!mobile.matches || detailRequested) return;
-    const card = [...get('list').children].find(node => node.dataset.entry === id);
+    const candidate = cards.get(id);
+    const card = candidate?.isConnected ? candidate : cards.get(selectedId);
     (card?.querySelector('.card-open') || get('query')).focus({preventScroll: true});
     if (card && Number.isFinite(top)) {
       window.scrollBy(0, card.getBoundingClientRect().top - top);
     } else {
       window.scrollTo(0, scroll);
+      card?.scrollIntoView({block: 'nearest'});
     }
     if (card) reveal(card, -5, 'fast', 'X');
   });
@@ -434,12 +414,33 @@ function closeDetail() {
   focusList(selectedId, listScroll, listTop);
 }
 
+function releaseVideo() {
+  const player = get('preview').querySelector('video[src]');
+  if (player) {
+    player.pause();
+    player.removeAttribute('src');
+    player.load();
+  }
+}
+
+function keepSelectedVisible() {
+  if (mobile.matches) return;
+  const list = get('list');
+  const row = cards.get(selectedId);
+  if (!row?.isConnected || list.scrollHeight <= list.clientHeight) return;
+  const panel = list.getBoundingClientRect();
+  const bounds = row.getBoundingClientRect();
+  if (bounds.top < panel.top) list.scrollTop += bounds.top - panel.top;
+  else if (bounds.bottom > panel.bottom) list.scrollTop += bounds.bottom - panel.bottom;
+}
+
 function showPreview(direction = 0) {
   get('workbench').classList.toggle('show-detail', mobile.matches && detailRequested);
   // A hidden mobile detail must not request a video or a full-size image.
   if (mobile.matches && !detailRequested) {
     shareRequest?.abort();
-    if (shownId) get('preview').replaceChildren();
+    releaseVideo();
+    get('preview').replaceChildren();
     shownId = undefined;
     return;
   }
@@ -472,14 +473,7 @@ function openEntry(id) {
     if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
       get('preview').scrollIntoView({block: 'start'});
     }
-    const list = get('list');
-    const current = list.querySelector('[aria-current=true]')?.closest('.card');
-    if (current) {
-      const panel = list.getBoundingClientRect();
-      const card = current.getBoundingClientRect();
-      if (card.top < panel.top) list.scrollTop += card.top - panel.top;
-      else if (card.bottom > panel.bottom) list.scrollTop += card.bottom - panel.bottom;
-    }
+    keepSelectedVisible();
   }
 }
 
@@ -594,6 +588,7 @@ document.addEventListener('visibilitychange', () => {
 
 function configureCompose(detail, entry, attachment) {
   const compose = detail.querySelector('.compose');
+  const composeLabel = compose.querySelector('.compose-label');
   const web = detail.querySelector('.compose-web');
   const hint = detail.querySelector('.handoff');
   const webUrl = 'https://x.com/intent/tweet?' + new URLSearchParams({text: entry.body});
@@ -610,6 +605,8 @@ function configureCompose(detail, entry, attachment) {
       + '?edition=' + encodeURIComponent(batchEdition);
     compose.title = '在当前 Ego Space 的 X 标签中附上' + (attachment.video ? '原片' : '附件');
     let requestedAt = -Infinity;
+    let resetOpening;
+    const idleLabel = composeLabel.textContent;
     compose.addEventListener('click', event => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       if (performance.now() - requestedAt < 1200) {
@@ -627,9 +624,14 @@ function configureCompose(detail, entry, attachment) {
       web.hidden = false;
       hint.textContent = '正在此 Space 的 X 标签中打开草稿…';
       compose.dataset.opening = 'true';
-      setTimeout(() => {
-        if (!detail.isConnected || performance.now() - requestedAt < 1150) return;
+      compose.setAttribute('aria-busy', 'true');
+      composeLabel.textContent = '正在打开…';
+      clearTimeout(resetOpening);
+      resetOpening = setTimeout(() => {
+        if (!detail.isConnected) return;
         delete compose.dataset.opening;
+        compose.removeAttribute('aria-busy');
+        composeLabel.textContent = idleLabel;
         hint.textContent = '如果草稿没有打开，可使用「X 网页版」。';
       }, 1600);
     });
@@ -637,10 +639,12 @@ function configureCompose(detail, entry, attachment) {
   }
 
   const share = detail.querySelector('.share-file');
+  const shareLabel = share.querySelector('.compose-label');
+  const idleLabel = shareLabel.textContent;
   const accepts = (file) => navigator.canShare?.({files: [file], text: entry.body});
   if (!attachment.mime || !navigator.share || typeof File === 'undefined' ||
       !accepts(new File([], attachment.filename, {type: attachment.mime}))) {
-    compose.textContent = '去 X 网页版 ↗';
+    composeLabel.textContent = '去 X 网页版';
     hint.textContent = webHint;
     return;
   }
@@ -658,8 +662,10 @@ function configureCompose(detail, entry, attachment) {
     if (share.disabled) return;
     web.hidden = false;
     share.disabled = true;
+    share.setAttribute('aria-busy', 'true');
     try {
       if (!file) {
+        shareLabel.textContent = '准备附件…';
         hint.textContent = attachment.video ? '正在准备视频…' : '正在准备附件…';
         shareRequest = new AbortController();
         cancel.hidden = false;
@@ -674,17 +680,17 @@ function configureCompose(detail, entry, attachment) {
           file = undefined;
           share.hidden = true;
           web.hidden = true;
-          compose.textContent = '去 X 网页版 ↗';
+          composeLabel.textContent = '去 X 网页版';
           compose.hidden = false;
           hint.textContent = '此设备无法分享该附件。' + webHint;
           return;
         }
         if (!navigator.userActivation?.isActive) {
-          share.textContent = '打开分享面板';
           hint.textContent = '附件已就绪。点「打开分享面板」后选择 X。';
           return;
         }
       }
+      shareLabel.textContent = '正在分享…';
       await navigator.share({files: [file], text: entry.body});
       if (share.isConnected) hint.textContent = '请在 X 中确认文案和附件后发布。';
     } catch (error) {
@@ -696,6 +702,8 @@ function configureCompose(detail, entry, attachment) {
       }
     } finally {
       share.disabled = false;
+      share.removeAttribute('aria-busy');
+      shareLabel.textContent = file ? '打开分享面板' : idleLabel;
       const returnFocus = document.activeElement === cancel;
       cancel.hidden = true;
       if (returnFocus && share.isConnected) share.focus({preventScroll: true});
@@ -707,6 +715,7 @@ function renderPreview(entry, direction = 0) {
   const area = get('preview');
   if (!entry) {
     shareRequest?.abort();
+    releaseVideo();
     area.replaceChildren();
     area.hidden = true;
     shownId = undefined;
@@ -718,6 +727,7 @@ function renderPreview(entry, direction = 0) {
     return;
   }
   shareRequest?.abort();
+  releaseVideo();
   shownId = entry.id;
   const detail = get('detail-template').content.firstElementChild.cloneNode(true);
   const query = (selector) => detail.querySelector(selector);
@@ -727,6 +737,20 @@ function renderPreview(entry, direction = 0) {
   query('.detail-title').textContent = entry.title;
   query('.detail-topic').textContent = entry.topic;
   query('.detail-format').textContent = formatLabel(entry.media);
+  const source = query('.detail-source');
+  const sourceText = showcaseSource(entry);
+  const references = sourcesFor(entry);
+  const sourceUrl = sourceText ? entry.showcase.post : references[0]?.url;
+  if (sourceUrl) {
+    source.href = sourceUrl;
+    source.textContent = (sourceText || references[0].label) + ' ↗';
+    source.title = sourceText ? '查看 X 原帖' : new URL(sourceUrl).hostname;
+    source.hidden = false;
+  }
+  for (const vote of detail.querySelectorAll('.vote')) {
+    vote.href = feedbackURL(entry, batchDate, Number(vote.dataset.value));
+    vote.title = vote.getAttribute('aria-label');
+  }
   projectPageLink(query('.project-page'), entry);
   if (entry.repository) {
     const {url, stars} = entry.repository;
@@ -759,7 +783,6 @@ function renderPreview(entry, direction = 0) {
   } else {
     query('.official').hidden = true;
   }
-  const references = sourcesFor(entry);
   showReason(detail, entry, references);
   if (!references.length) {
     query('.details-sources').hidden = true;
@@ -783,16 +806,26 @@ function renderPreview(entry, direction = 0) {
     const videoPath = attachment.preview_video || (attachment.type === 'video' ? attachment.path : '');
     const poster = attachment.preview_video ? attachment.path : attachment.poster;
     const size = mediaSizes[poster || attachment.path];
-    if (size) view.style.setProperty('--poster-ratio', size[0] + ' / ' + size[1]);
+    function updateMediaLayout(width, height) {
+      if (!(width > 0 && height > 0)) return;
+      if (width / height < .9) detail.dataset.mediaLayout = 'portrait';
+      else delete detail.dataset.mediaLayout;
+      view.style.setProperty('--poster-ratio', width + ' / ' + height);
+    }
+    if (size) updateMediaLayout(...size);
     const label = entry.title + '的素材预览';
     function showMedia() {
       const media = document.createElement(videoPath ? 'video' : 'img');
+      if (size) [media.width, media.height] = size;
       if (videoPath) {
+        media.addEventListener('loadedmetadata', () => updateMediaLayout(media.videoWidth, media.videoHeight), {once: true});
         if (poster) media.poster = poster;
         media.preload = 'none';
         media.playsInline = true;
         media.setAttribute('aria-label', label);
       } else {
+        media.addEventListener('load', () => updateMediaLayout(media.naturalWidth, media.naturalHeight), {once: true});
+        media.decoding = 'async';
         media.alt = label;
       }
       view.replaceChildren(media);
@@ -864,17 +897,20 @@ function renderPreview(entry, direction = 0) {
     query('.media-actions').hidden = false;
   }
   let copyReset;
-  query('.copy').addEventListener('click', async () => {
-    if (await copyBody(entry.body)) {
-      if (!detail.isConnected) return;
-      const copy = query('.copy');
+  const copy = query('.copy');
+  const copyLabel = copy.querySelector('.copy-label') || copy;
+  const copyDefault = copyLabel.textContent;
+  copy.addEventListener('click', async () => {
+    const copied = await copyBody(entry.body);
+    if (!detail.isConnected) return;
+    if (copied) {
       clearTimeout(copyReset);
       copy.dataset.done = 'true';
-      copy.textContent = '✓ 已复制';
+      copyLabel.textContent = '已复制';
       copy.setAttribute('aria-label', '已复制完整文案，再次复制');
       copyReset = setTimeout(() => {
         delete copy.dataset.done;
-        copy.textContent = '复制文案';
+        copyLabel.textContent = copyDefault;
         copy.removeAttribute('aria-label');
       }, 1900);
     } else {
@@ -1022,9 +1058,10 @@ function render() {
     get('scopes').dataset.active = scope;
     alignScope();
   }
-  renderList(previous);
+  const rowsChanged = renderList(previous);
   writeRoute();
   showPreview();
+  if (previousId !== selectedId || rowsChanged) keepSelectedVisible();
   if (previousId !== selectedId && (mobileDetail || focusInDetail)) {
     const target = selectedId ? get('preview').querySelector('h2') : get('list').querySelector('button');
     target?.focus({preventScroll: true});
@@ -1109,6 +1146,29 @@ async function load(refresh = false, automatic = false) {
   }
 }
 
+get('list').addEventListener('keydown', event => {
+  const opener = event.target.closest('.card-open');
+  if (!opener || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const index = visible.findIndex(entry => entry.id === opener.closest('.card').dataset.entry);
+  const positions = {ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: visible.length - 1};
+  if (!Object.hasOwn(positions, event.key)) return;
+  event.preventDefault();
+  const next = visible[positions[event.key]];
+  if (!next || next.id === visible[index]?.id) return;
+  const target = cards.get(next.id).querySelector('.card-open');
+  if (mobile.matches) target.focus();
+  else {
+    openEntry(next.id);
+    target.focus({preventScroll: true});
+  }
+});
+get('preview').addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.key !== 'Escape' || !mobile.matches || !detailRequested) return;
+  if (document.fullscreenElement || event.target.closest('video, input, select, textarea, [contenteditable=true]')) return;
+  event.preventDefault();
+  closeDetail();
+});
+
 get('scopes').addEventListener('click', (event) => {
   const tab = event.target.closest('button[data-scope]');
   if (tab) changeScope(tab.dataset.scope);
@@ -1128,7 +1188,15 @@ function setScrollPolicy() {
   if ('scrollRestoration' in history) history.scrollRestoration = mobile.matches ? 'manual' : 'auto';
 }
 setScrollPolicy();
-mobile.addEventListener('change', () => { setScrollPolicy(); showPreview(); });
+mobile.addEventListener('change', () => {
+  setScrollPolicy();
+  if (mobile.matches && shownId && !detailRequested && get('preview').contains(document.activeElement)) {
+    detailRequested = true;
+    writeRoute();
+  }
+  showPreview();
+  keepSelectedVisible();
+});
 window.addEventListener('popstate', () => {
   if (!automaticBack) navigationRevision++;
   automaticBack = false;
@@ -1137,6 +1205,9 @@ window.addEventListener('popstate', () => {
   render();
   if (mobile.matches && leaving && !detailRequested) {
     focusList(history.state?.picksFocus || selectedId, history.state?.picksScroll || 0, history.state?.picksTop);
+  } else if (mobile.matches && detailRequested) {
+    get('preview').querySelector('.detail-title')?.focus({preventScroll: true});
+    window.scrollTo(0, 0);
   }
 });
 window.addEventListener('storage', event => {
