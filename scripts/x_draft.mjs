@@ -1,4 +1,4 @@
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -19,13 +19,16 @@ async function readRequest(filename) {
       || !path.isAbsolute(data.media_file) || !/^(image\/(jpeg|png|gif|webp)|video\/(mp4|quicktime))$/.test(data.mime)) {
     throw new Error('草稿正文或媒体格式不完整。');
   }
+  if (!path.isAbsolute(data.workspace_file || '') || typeof data.draft_key !== 'string' || !data.draft_key) {
+    throw new Error('缺少本机草稿工作区记录。');
+  }
   const file = await stat(data.media_file);
   if (!file.isFile() || !file.size) throw new Error('本机媒体文件为空。');
   return data;
 }
 
 // Read only the newly opened modal. The home timeline can contain unrelated media and editors.
-function composerState({ editorSelector, fileSelector }) {
+function composerState({ editorSelector, fileSelector, bindToken }) {
   if (location.origin !== 'https://x.com') return { available: false };
   const editors = [...document.querySelectorAll(editorSelector)].filter(el => el.getBoundingClientRect().width > 0);
   if (editors.length !== 1) return { available: false };
@@ -40,53 +43,168 @@ function composerState({ editorSelector, fileSelector }) {
   const button = dialog.querySelector('[data-testid="tweetButton"]');
   const busy = media.some(root => [...root.querySelectorAll('[role="progressbar"],progress')].some(visible));
   const errors = [...document.querySelectorAll('[role="alert"]')].filter(visible).map(el => el.innerText).join(' ');
+  const pendingFiles = dialog.querySelector(fileSelector)?.files?.length || 0;
+  const anyMedia = media.length > 0 || remove || video || pendingFiles > 0;
+  // A single X tab can post, dismiss and open another composer. Bind only the blank editor
+  // we created. The DOM token disappears with that editor, even if the tab ID stays the same.
+  if (bindToken && !editor.dataset.xPicksEditor && !editor.innerText.replace(/[\u200b\ufeff]/g, '').trim() && !anyMedia) {
+    editor.dataset.xPicksEditor = bindToken;
+  }
   return {
-    available: true, text: editor.innerText, inputs: dialog.querySelectorAll(fileSelector).length,
-    anyMedia: media.length > 0 || remove || video, video, image, remove, busy,
+    available: true, token: editor.dataset.xPicksEditor, text: editor.innerText,
+    inputs: dialog.querySelectorAll(fileSelector).length, anyMedia, video, image, remove, busy,
     canPost: Boolean(button && !button.disabled && button.getAttribute('aria-disabled') !== 'true'),
     rejected: /上传失败|无法上传|不支持.{0,12}(视频|图片)|媒体.{0,12}(错误|失败)|failed to upload|could not be uploaded|media.*(?:failed|error)/i.test(errors)
   };
 }
 
-async function buildDraft(data) {
-  const task = await taskSpace('X 选题草稿 ' + randomUUID().slice(0, 12));
-  const page = task.page('p1');
-  const state = () => page.evaluate(composerState, { editorSelector, fileSelector });
-  let stage = '打开 X 编辑器';
-  try {
-    await page.goto('https://x.com/compose/post');
-    try {
-      await page.waitForSelector(editorSelector, { timeout: 25000 });
-    } catch {
-      throw new Error('请在本机 Ego 浏览器完成 X 登录或验证后重试。');
-    }
-    const start = await state();
-    if (!start.available || start.inputs !== 1) throw new Error('没有找到可唯一识别的 X 附件控件。');
-    if (plainText(start.text) || start.anyMedia) throw new Error('X 打开的编辑器中已有内容，请先处理已有草稿。');
+const workspaceName = 'X 选题草稿';
+const loginPage = /^https:\/\/x\.com\/(?:i\/flow\/login|login)(?:[/?#]|$)/;
 
-    stage = '填写正文';
-    await page.focus(editorSelector);
-    await page.keyboard.paste({ text: data.text });
+async function readWorkspace(filename) {
+  try {
+    return JSON.parse(await readFile(filename, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+async function saveWorkspace(filename, state) {
+  // The desktop bridge holds a lock throughout the request.
+  await writeFile(filename + '.tmp', JSON.stringify(state), 'utf8');
+  await rename(filename + '.tmp', filename);
+}
+
+async function openWorkspace(filename) {
+  const saved = await readWorkspace(filename);
+  const spaces = await listTaskSpaces();
+  const existing = spaces.find(space => saved && space.id === saved.id && space.name === saved.name
+    && space.createdBy === 'agent' && space.taskId === saved.name && /^X 选题草稿(?: \(\d+\))?$/.test(saved.name));
+
+  if (existing) {
+    let task;
+    if (existing.ownership === 'user') task = await claimTaskSpace(existing.id);
+    else if (existing.ownership === 'agentDelegatedToUser') task = await takeOverTaskSpace(existing.id);
+    else if (existing.ownership === 'agent') task = await taskSpace(existing.id);
+    else throw new Error('草稿窗口目前不可用，请稍后再试。');
+    return { task, state: { ...saved, drafts: saved.drafts || {} }, fresh: false };
+  }
+
+  // A matching name alone can belong to a user's space. Allocate a distinct name in that case.
+  const names = new Set(spaces.map(space => space.name));
+  let name = workspaceName;
+  for (let index = 2; names.has(name); index++) name = workspaceName + ' (' + index + ')';
+  const task = await taskSpace(name);
+  const state = { id: task.spaceId, name, drafts: {} };
+  await saveWorkspace(filename, state);
+  return { task, state, fresh: true };
+}
+
+async function selectDraftPage(task, state, fresh, data) {
+  const tabs = await task.tabs();
+  const open = new Set(tabs.map(tab => tab.targetId));
+  for (const [key, draft] of Object.entries(state.drafts)) {
+    if (!open.has(draft.target)) delete state.drafts[key];
+  }
+  const draft = state.drafts[data.draft_key];
+  const tab = draft && tabs.find(item => item.targetId === draft.target
+    && /^https:\/\/x\.com\//.test(item.url));
+  if (tab) {
+    const page = tab.label ? task.page(tab.label) : await task.adopt(tab.page);
+    if (draft.awaitingLogin && loginPage.test(tab.url)) {
+      return { page, draft, login: true };
+    }
+    const current = await page.evaluate(composerState, { editorSelector, fileSelector });
+    // The writer owns the document after handoff, including any edits or removed attachments.
+    if (draft.token && current.token === draft.token) return { page, current, draft };
+  }
+  const page = fresh ? task.page('p1') : await task.newPage();
+  const target = (await task.tabs()).find(item => item.label === page.label)?.targetId;
+  if (!target) throw new Error('没有找到新草稿标签页。');
+  state.drafts[data.draft_key] = { target, token: randomUUID(), ready: false };
+  await saveWorkspace(data.workspace_file, state);
+  return { page, draft: state.drafts[data.draft_key] };
+}
+
+async function keepDrafts(task) {
+  // Keeping the managed pages releases their labels. Earlier, unadopted kept tabs survive
+  // alongside them, so a long-lived space does not exhaust Ego's managed page budget.
+  const keep = (await task.pages()).map(page => page.label);
+  if (keep.length) await task.finish({ keep });
+  else await task.handOff();
+}
+
+export async function buildDraft(data) {
+  const { task, state, fresh } = await openWorkspace(data.workspace_file);
+  let stage = '打开 X 编辑器';
+  let draftTarget;
+  try {
+    const selected = await selectDraftPage(task, state, fresh, data);
+    const { page, draft } = selected;
+    draftTarget = draft.target;
+    const inspect = bindToken => page.evaluate(composerState, { editorSelector, fileSelector, bindToken });
     const expected = plainText(data.text);
-    const typed = await state();
-    if (!typed.available || plainText(typed.text) !== expected) throw new Error('X 编辑器中的正文与选题不一致。');
-    if (typed.anyMedia) throw new Error('编辑器中已有媒体，请检查正在编辑的草稿。');
+    let current = selected.current;
+
+    // Focus only on the user's click. Upload completion should not refocus a window they left.
+    if (data.activate !== false) await page.cdp('Page.bringToFront', {});
+    if (selected.login) {
+      await task.handOff();
+      return 'DRAFT_LOGIN';
+    }
+    if (current && (draft.ready || (plainText(current.text) && plainText(current.text) !== expected))) {
+      await keepDrafts(task);
+      return 'DRAFT_REOPENED';
+    }
+    if (!current) {
+      await page.goto('https://x.com/compose/post');
+      try {
+        await page.waitForSelector(editorSelector, { timeout: 25000 });
+      } catch {
+        if (loginPage.test(await page.url())) {
+          draft.awaitingLogin = true;
+          await saveWorkspace(data.workspace_file, state);
+          await task.handOff();
+          return 'DRAFT_LOGIN';
+        }
+        throw new Error('请在本机 Ego 浏览器完成 X 登录或验证后重试。');
+      }
+      current = await inspect(draft.token);
+      if (current.token !== draft.token || plainText(current.text || '') || current.anyMedia) throw new Error('X 打开的编辑器中已有内容，请先处理已有草稿。');
+    }
+    if (!current.available || current.inputs !== 1) throw new Error('没有找到可唯一识别的 X 附件控件。');
+    if (!plainText(current.text)) {
+      stage = '填写正文';
+      await page.focus(editorSelector);
+      await page.keyboard.paste({ text: data.text });
+      current = await inspect();
+    }
+    if (current.token !== draft.token || plainText(current.text || '') !== expected) {
+      await keepDrafts(task);
+      return 'DRAFT_USER_EDITING';
+    }
 
     stage = '添加媒体';
-    await page.setInputFiles(fileSelector, [data.media_file]);
+    // A previous attempt may already have attached this file and still be processing.
+    if (!current.anyMedia) await page.setInputFiles(fileSelector, [data.media_file]);
     const deadline = Date.now() + 140000;
     let firstReady = 0;
     while (Date.now() < deadline) {
-      const current = await state();
-      if (!current.available || plainText(current.text) !== expected) throw new Error('草稿正文在上传期间发生了变化。');
+      current = await inspect();
+      if (current.token !== draft.token || plainText(current.text || '') !== expected) {
+        await keepDrafts(task);
+        return 'DRAFT_USER_EDITING';
+      }
       if (current.rejected) throw new Error('X 未接受这个媒体文件，请检查格式、尺寸和时长。');
       const preview = data.mime.startsWith('video/') ? current.video : current.image;
       if (preview && current.canPost && !current.busy) {
         if (!firstReady) firstReady = Date.now();
         if (Date.now() - firstReady >= 1200) {
-          await page.cdp('Page.bringToFront', {});
-          await task.finish({ keep: ['p1'] });
-          return;
+          draft.ready = true;
+          await saveWorkspace(data.workspace_file, state);
+          await keepDrafts(task);
+          return 'DRAFT_READY';
         }
       } else {
         firstReady = 0;
@@ -95,20 +213,30 @@ async function buildDraft(data) {
     }
     throw new Error('X 尚未确认媒体预览已就绪，请在已打开的草稿中查看进度。');
   } catch (error) {
-    // Leave a partial draft under user control, including on a login wall or upload timeout.
+    // Closing a draft or its space is a user action, even if it interrupts an SDK wait.
+    if (draftTarget) {
+      try {
+        if (!(await listTaskSpaces()).some(space => space.id === state.id)) return 'DRAFT_USER_EDITING';
+        if (!(await task.tabs()).some(tab => tab.targetId === draftTarget)) {
+          await keepDrafts(task);
+          return 'DRAFT_USER_EDITING';
+        }
+      } catch {}
+    }
     try { await task.handOff(); } catch {}
     if (error instanceof Error && /[\u3400-\u9fff]/u.test(error.message)) throw error;
     throw new Error(stage + '时遇到问题，请检查本机 Ego 浏览器中的草稿。');
   }
 }
 
-try {
-  const data = await readRequest(globalThis.xPicksDraftRequest);
-  await buildDraft(data);
-  console.log('DRAFT_READY');
-} catch (error) {
-  const message = error instanceof Error && /[\u3400-\u9fff]/u.test(error.message)
-    ? error.message : '无法读取本机草稿或媒体。';
-  console.log('DRAFT_ERROR ' + message.replace(/[\r\n]+/g, ' '));
-  process.exitCode = 1;
+if (globalThis.xPicksDraftRequest) {
+  try {
+    const data = await readRequest(globalThis.xPicksDraftRequest);
+    console.log(await buildDraft(data));
+  } catch (error) {
+    const message = error instanceof Error && /[\u3400-\u9fff]/u.test(error.message)
+      ? error.message : '无法读取本机草稿或媒体。';
+    console.log('DRAFT_ERROR ' + message.replace(/[\r\n]+/g, ' '));
+    process.exitCode = 1;
+  }
 }

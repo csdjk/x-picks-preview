@@ -1,13 +1,16 @@
 import hashlib
 import json
+import os
 import tempfile
+from contextlib import nullcontext
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from urllib.parse import quote
 from zipfile import ZipFile
 
 from batch import MANIFEST
-from draft_bridge import parse_link, prepare_request
+from draft_bridge import open_draft, parse_link, prepare_request, record_status
 
 
 DAY = "2026-12-08"
@@ -53,6 +56,32 @@ class DraftBridgeTest(unittest.TestCase):
         self.assertEqual((job["mime"], Path(job["media_file"]).read_bytes()), ("image/jpeg", b"image bytes"))
         self.export(text_only=True)
         self.assertEqual(prepare_request(LINK, self.root, self.cache), {"text": BODY, "media_file": None, "mime": None})
+
+    def test_repeat_while_uploading_does_not_launch_again_or_replace_status(self):
+        root = self.root / "X Picks Draft"
+        root.mkdir()
+        record_status(root, parse_link(LINK), "opening")
+        with patch.dict(os.environ, LOCALAPPDATA=str(self.root)), \
+             patch("draft_bridge.opening", return_value=nullcontext(False)), \
+             patch("draft_bridge.run_editor") as run:
+            open_draft(LINK)
+        run.assert_not_called()
+        self.assertEqual(json.loads((root / "last-result.json").read_text(encoding="utf-8"))["state"], "opening")
+
+    def test_second_selection_waits_for_first_and_reports_its_own_result(self):
+        root = self.root / "X Picks Draft"
+        root.mkdir()
+        record_status(root, parse_link(LINK), "opening")
+        second = LINK.replace("/sample?", "/second?")
+        with patch.dict(os.environ, LOCALAPPDATA=str(self.root)), \
+             patch("draft_bridge.opening", side_effect=[nullcontext(False), nullcontext(True)]), \
+             patch("draft_bridge.time.monotonic", side_effect=[0, 0, 5, 5]), patch("draft_bridge.time.sleep"), \
+             patch("draft_bridge.prepare_request", return_value={}), \
+             patch("draft_bridge.run_editor", return_value="reopened") as run:
+            open_draft(second)
+        run.assert_called_once_with(root, parse_link(second), {"activate": False})
+        last = json.loads((root / "last-result.json").read_text(encoding="utf-8"))
+        self.assertEqual((last["id"], last["state"]), ("second", "reopened"))
 
     def test_mismatches(self):
         self.export(damage=True)

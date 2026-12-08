@@ -64,6 +64,8 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - name: 安装封面尺寸读取依赖
+        run: python -m pip install --disable-pip-version-check "Pillow==12.3.0"
       - name: 按最新批次和站主确认重建页面与素材
         env:
           GH_TOKEN: ${{ github.token }}

@@ -16,14 +16,74 @@ let selectedId;
 let visible = [];
 let shownId;
 let feedbackTimer;
+let undoAction;
+let loading = false;
+let watchedRemoval;
+let removalTimer;
+let searchFrame = 0;
 let listScroll = 0;
+let listTop;
+let stateCandidates = [];
 let flags = {};
+let unsavedFlags = {};
 let batchLoaded = false;
 let batchDate;
 let batchEdition;
 let shareRequest;
 let detailRequested = false;
+let navigationRevision = 0;
+let automaticBack = false;
 const searchIndex = new Map();
+const cards = new Map();
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const motionByNode = new Map();
+const onScreenCards = new Set();
+const cardVisibility = new IntersectionObserver(records => {
+  for (const record of records) {
+    if (record.isIntersecting && record.target.isConnected) onScreenCards.add(record.target);
+    else onScreenCards.delete(record.target);
+  }
+});
+const mediaSizes = JSON.parse(document.getElementById('media-sizes')?.textContent || '{}');
+
+function reveal(node, offset = 0, speed = 'fast', axis = 'Y') {
+  if (!node?.animate || reducedMotion.matches) return;
+  motionByNode.get(node)?.cancel();
+  const style = getComputedStyle(document.documentElement);
+  const duration = parseFloat(style.getPropertyValue('--motion-' + speed));
+  if (!duration) return;
+  const effect = node.animate([
+    {opacity: offset ? .82 : .65, transform: 'translate' + axis + '(' + offset + 'px)'},
+    {opacity: 1, transform: 'none'}
+  ], {duration, easing: style.getPropertyValue('--ease-out').trim() || 'ease-out'});
+  motionByNode.set(node, effect);
+  function release() { if (motionByNode.get(node) === effect) motionByNode.delete(node); }
+  effect.onfinish = release;
+  effect.oncancel = release;
+}
+reducedMotion.addEventListener('change', () => {
+  if (reducedMotion.matches) for (const effect of motionByNode.values()) effect.cancel();
+  for (const entry of entries) {
+    if (entry.media?.type !== 'gif') continue;
+    if (cards.has(entry.id)) setThumbnail(cards.get(entry.id), entry);
+    if (shownId === entry.id) {
+      shownId = undefined;
+      showPreview();
+    }
+  }
+});
+
+function alignScope() {
+  const tabs = get('scopes');
+  const active = tabs.querySelector('[aria-pressed="true"]');
+  if (!active?.offsetWidth) return;
+  const indicator = tabs.querySelector('.scope-indicator');
+  indicator.style.width = active.offsetWidth + 'px';
+  indicator.style.height = active.offsetHeight + 'px';
+  indicator.style.transform = 'translate(' + active.offsetLeft + 'px, ' + active.offsetTop + 'px)';
+  tabs.classList.add('has-indicator');
+}
+new ResizeObserver(alignScope).observe(get('scopes'));
 const statusTitles = {all: '全部状态', todo: '待看', saved: '收藏', skipped: '已跳过', posted: '已发'};
 
 function readFlags() {
@@ -38,26 +98,62 @@ function dayKey(date) {
   return ['year', 'month', 'day'].map((type) => parts.find((part) => part.type === type).value).join('-');
 }
 
-function inform(message) {
+function hideToast() {
   clearTimeout(feedbackTimer);
-  get('toast').hidden = false;
-  get('toast').textContent = message;
-  feedbackTimer = setTimeout(() => { get('toast').hidden = true; }, 4800);
+  undoAction = undefined;
+  const toast = get('toast');
+  toast.removeAttribute('data-open');
+  toast.inert = true;
+  toast.hidden = true;
 }
+function scheduleToast() {
+  clearTimeout(feedbackTimer);
+  const toast = get('toast');
+  if (!toast.matches(':hover, :focus-within')) {
+    feedbackTimer = setTimeout(hideToast, undoAction ? 7500 : 3200);
+  }
+}
+function inform(message, undo) {
+  const toast = get('toast');
+  undoAction = undo;
+  toast.querySelector('.toast-message').textContent = message;
+  toast.querySelector('.toast-undo').hidden = !undo;
+  toast.inert = false;
+  toast.hidden = false;
+  toast.dataset.open = 'true';
+  scheduleToast();
+}
+get('toast').addEventListener('pointerenter', () => clearTimeout(feedbackTimer));
+get('toast').addEventListener('focusin', () => clearTimeout(feedbackTimer));
+get('toast').addEventListener('pointerleave', scheduleToast);
+get('toast').addEventListener('focusout', () => queueMicrotask(scheduleToast));
+get('toast').querySelector('.toast-undo').addEventListener('click', () => {
+  const undo = undoAction;
+  hideToast();
+  undo?.();
+});
 
 function flagFor(id) {
   const value = Object.hasOwn(flags, id) && flags[id];
   return value && typeof value === 'object' ? value : {};
 }
 
+function syncFlags() {
+  const stored = readFlags();
+  for (const [id, patch] of Object.entries(unsavedFlags)) {
+    stored[id] = {...stored[id], ...patch};
+  }
+  flags = stored;
+}
 function saveFlag(id, patch) {
-  try { flags = {...flags, ...readFlags()}; } catch {}
+  try { syncFlags(); } catch {}
   flags = {...flags, [id]: {...flagFor(id), ...patch}};
   try {
     localStorage.setItem(storageKey, JSON.stringify(flags));
+    unsavedFlags = {};
     return true;
   } catch {
-    inform('此浏览器无法保存状态，本页内仍可使用。');
+    unsavedFlags[id] = {...unsavedFlags[id], ...patch};
     return false;
   }
 }
@@ -88,6 +184,7 @@ function clearFilters() {
 }
 
 function changeScope(nextScope) {
+  navigationRevision++;
   scope = nextScope;
   render();
 }
@@ -150,26 +247,27 @@ function showcaseSource(item) {
   return author + ' · ' + views + ' 次浏览';
 }
 
-function card(entry) {
-  const node = get('card-template').content.firstElementChild.cloneNode(true);
+function setThumbnail(node, entry) {
   const marker = node.querySelector('.card-icon');
-  const labels = flagFor(entry.id);
   const asset = entry.media;
   const type = asset?.type || 'text';
   const showcase = entry.showcase && entry.showcase.kind !== 'analysis';
   if (showcase && asset) node.classList.add('showcase-card');
+  marker.classList.remove('portrait', 'video-thumb', 'unavailable');
   marker.textContent = mediaLabels[type];
-  const thumbnail = type === 'image' || type === 'gif' ? asset.path : asset?.poster;
+  const thumbnail = type === 'image' || (type === 'gif' && !reducedMotion.matches) ? asset.path : asset?.poster;
   if (thumbnail) {
     const thumb = document.createElement('img');
     thumb.alt = '';
     thumb.loading = 'lazy';
     thumb.decoding = 'async';
-    if (showcase) thumb.addEventListener('load', () => {
-      marker.classList.toggle('portrait', thumb.naturalHeight > thumb.naturalWidth);
-    }, {once: true});
+    const size = mediaSizes[thumbnail];
+    if (size) {
+      [thumb.width, thumb.height] = size;
+      marker.classList.toggle('portrait', size[1] > size[0]);
+    }
     thumb.addEventListener('error', () => {
-      node.classList.remove('showcase-card');
+      marker.classList.add('unavailable');
       marker.classList.remove('video-thumb');
       marker.textContent = mediaLabels[type];
     }, {once: true});
@@ -177,6 +275,13 @@ function card(entry) {
     thumb.src = thumbnail;
     marker.replaceChildren(thumb);
   }
+}
+
+function card(entry) {
+  const node = get('card-template').content.firstElementChild.cloneNode(true);
+  const asset = entry.media;
+  const showcase = entry.showcase && entry.showcase.kind !== 'analysis';
+  setThumbnail(node, entry);
   node.dataset.entry = entry.id;
   const opener = node.querySelector('.card-open');
   const primary = sourcesFor(entry)[0];
@@ -196,14 +301,86 @@ function card(entry) {
   for (const vote of node.querySelectorAll('.vote')) {
     vote.href = feedbackURL(entry, batchDate, Number(vote.dataset.value));
     vote.title = vote.getAttribute('aria-label') + '，在 GitHub 确认';
+    vote.setAttribute('aria-label', vote.title);
   }
   opener.setAttribute('aria-current', String(entry.id === selectedId));
   node.querySelector('.topic').textContent = categoryLabel(entry) + ' · ' + formatLabel(asset);
-  node.querySelector('.card-state').textContent = [labels.saved ? '已收藏' : '', stateLabels[labels.status] || ''].filter(Boolean).join(' · ');
+
   node.querySelector('.card-title').textContent = entry.title;
   node.querySelector('.card-desc').textContent = (showcase && entry.showcase.hook) || shortBody(entry).split('\n')[0];
   opener.addEventListener('click', () => openEntry(entry.id));
   return node;
+}
+
+function updateCard(node, id) {
+  const labels = flagFor(id);
+  const text = [labels.saved ? '已收藏' : '', stateLabels[labels.status] || ''].filter(Boolean).join(' · ');
+  const state = node.querySelector('.card-state');
+  if (state.textContent !== text) {
+    state.textContent = text;
+    if (text && node.isConnected) reveal(state);
+  }
+  const opener = node.querySelector('.card-open');
+  const current = String(id === selectedId);
+  if (opener.getAttribute('aria-current') !== current) opener.setAttribute('aria-current', current);
+}
+
+function renderList(previous) {
+  const list = get('list');
+  const unchanged = visible.length === previous.length && visible.every((item, i) => item === previous[i]);
+  if (!visible.length) {
+    const msg = entries.length ? '没有符合当前筛选的选题。' : '这期暂时没有选题。';
+    if (list.firstElementChild?.dataset.message !== msg) {
+      const panel = empty(msg, entries.length ? '清除筛选' : '', clearFilters);
+      panel.dataset.message = msg;
+      for (const node of list.children) {
+        cardVisibility.unobserve(node);
+        onScreenCards.delete(node);
+      }
+      list.replaceChildren(panel);
+      reveal(panel, 4);
+    }
+    return;
+  }
+  if (!unchanged || !list.firstElementChild?.dataset.entry) {
+    const positions = new Map();
+    if (previous.length && !reducedMotion.matches && !get('workbench').classList.contains('show-detail')) {
+      for (const node of onScreenCards) {
+        if (node.parentNode === list) positions.set(node, node.getBoundingClientRect().top);
+      }
+    }
+    const keep = new Set(visible.map(item => item.id));
+    for (const node of [...list.children]) {
+      if (!keep.has(node.dataset.entry)) {
+        cardVisibility.unobserve(node);
+        onScreenCards.delete(node);
+        node.remove();
+      }
+    }
+    let cursor = list.firstElementChild;
+    for (const entry of visible) {
+      let node = cards.get(entry.id);
+      if (!node) {
+        node = card(entry);
+        cards.set(entry.id, node);
+      }
+      if (node !== cursor) {
+        list.insertBefore(node, cursor);
+        cardVisibility.observe(node);
+      }
+      cursor = node.nextElementSibling;
+    }
+    // Read only cards actually in view. Animate the displacement, never their layout boxes.
+    for (const node of positions.keys()) motionByNode.get(node)?.cancel();
+    const moves = [];
+    for (const [node, oldTop] of positions) {
+      if (node.isConnected) moves.push([node, oldTop - node.getBoundingClientRect().top]);
+    }
+    for (const [node, distance] of moves) {
+      if (Math.abs(distance) > 2) reveal(node, Math.max(-20, Math.min(20, distance)));
+    }
+  }
+  for (const entry of visible) updateCard(cards.get(entry.id), entry.id);
 }
 
 function writeRoute(push = false) {
@@ -232,26 +409,32 @@ function readRoute() {
   detailRequested = Boolean(params.get('pick'));
 }
 
-function focusList(id, scroll) {
+function focusList(id, scroll, top) {
   requestAnimationFrame(() => {
     if (!mobile.matches || detailRequested) return;
     const card = [...get('list').children].find(node => node.dataset.entry === id);
     (card?.querySelector('.card-open') || get('query')).focus({preventScroll: true});
-    window.scrollTo(0, scroll);
+    if (card && Number.isFinite(top)) {
+      window.scrollBy(0, card.getBoundingClientRect().top - top);
+    } else {
+      window.scrollTo(0, scroll);
+    }
+    if (card) reveal(card, -5, 'fast', 'X');
   });
 }
 
 function closeDetail() {
+  navigationRevision++;
   if (history.state?.picksFromList) {
     history.back();
     return;
   }
   detailRequested = false;
   render();
-  focusList(selectedId, listScroll);
+  focusList(selectedId, listScroll, listTop);
 }
 
-function showPreview() {
+function showPreview(direction = 0) {
   get('workbench').classList.toggle('show-detail', mobile.matches && detailRequested);
   // A hidden mobile detail must not request a video or a full-size image.
   if (mobile.matches && !detailRequested) {
@@ -260,22 +443,26 @@ function showPreview() {
     shownId = undefined;
     return;
   }
-  renderPreview(visible.find(entry => entry.id === selectedId));
+  renderPreview(visible.find(entry => entry.id === selectedId), direction);
 }
 
 function openEntry(id) {
+  navigationRevision++;
+  const oldId = selectedId;
   const fromList = mobile.matches && !detailRequested;
+  const direction = fromList ? 1 : Math.sign(visible.findIndex(item => item.id === id) -
+    visible.findIndex(item => item.id === oldId));
   if (fromList) {
     listScroll = window.scrollY;
-    history.replaceState({...history.state, picksFocus: id, picksScroll: listScroll}, '');
+    listTop = cards.get(id)?.getBoundingClientRect().top;
+    history.replaceState({...history.state, picksFocus: id, picksScroll: listScroll, picksTop: listTop}, '');
   }
   selectedId = id;
   detailRequested = true;
   writeRoute(fromList);
-  for (const node of get('list').querySelectorAll('[data-entry]')) {
-    node.querySelector('.card-open').setAttribute('aria-current', String(node.dataset.entry === id));
-  }
-  showPreview();
+  if (cards.has(oldId)) updateCard(cards.get(oldId), oldId);
+  if (cards.has(id)) updateCard(cards.get(id), id);
+  showPreview(direction);
   const heading = get('preview').querySelector('h2');
   if (mobile.matches) {
     heading?.focus({preventScroll: true});
@@ -380,7 +567,7 @@ function configureCompose(detail, entry, attachment) {
   const webUrl = 'https://x.com/intent/tweet?' + new URLSearchParams({text: entry.body});
   compose.href = webUrl;
   if (!attachment) {
-    hint.textContent = '打开 X 后可编辑文案，再由你发布。';
+    hint.hidden = true;
     return;
   }
   web.href = webUrl;
@@ -390,8 +577,24 @@ function configureCompose(detail, entry, attachment) {
     compose.href = 'xpicks-draft://compose/' + encodeURIComponent(batchDate) + '/' + encodeURIComponent(entry.id)
       + '?edition=' + encodeURIComponent(batchEdition);
     compose.removeAttribute('target');
-    web.hidden = false;
-    hint.textContent = '本机助手会打开 X 并添加' + (attachment.video ? '原片' : '附件') + '。如果没有打开，可使用「X 网页版」。';
+    compose.title = '在本机 X 草稿中附上' + (attachment.video ? '原片' : '附件');
+    let requestedAt = -Infinity;
+    compose.addEventListener('click', event => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if (performance.now() - requestedAt < 1200) {
+        event.preventDefault();
+        return;
+      }
+      requestedAt = performance.now();
+      web.hidden = false;
+      hint.textContent = '正在打开本机 X 草稿…';
+      compose.dataset.opening = 'true';
+      setTimeout(() => {
+        if (!detail.isConnected || performance.now() - requestedAt < 1150) return;
+        delete compose.dataset.opening;
+        hint.textContent = '如果草稿没有打开，可使用「X 网页版」。';
+      }, 1600);
+    });
     return;
   }
 
@@ -404,22 +607,29 @@ function configureCompose(detail, entry, attachment) {
     return;
   }
   compose.hidden = true;
-  web.hidden = false;
   share.hidden = false;
   const initialHint = '在系统分享面板选择 X，可将文案与附件交给 X。';
   hint.textContent = initialHint;
+  const cancel = detail.querySelector('.cancel-share');
+  cancel.addEventListener('click', () => {
+    shareRequest?.abort();
+    share.focus({preventScroll: true});
+  });
   let file;
   share.addEventListener('click', async () => {
     if (share.disabled) return;
+    web.hidden = false;
     share.disabled = true;
     try {
       if (!file) {
         hint.textContent = attachment.video ? '正在准备视频…' : '正在准备附件…';
         shareRequest = new AbortController();
+        cancel.hidden = false;
         const response = await fetch(attachment.path, {signal: shareRequest.signal});
         if (!response.ok) throw new Error('fetch');
         const blob = await response.blob();
         if (!share.isConnected) return;
+        cancel.hidden = true;
         if (!blob.size) throw new Error('empty');
         file = new File([blob], attachment.filename, {type: attachment.mime});
         if (!accepts(file)) {
@@ -448,18 +658,23 @@ function configureCompose(detail, entry, attachment) {
       }
     } finally {
       share.disabled = false;
+      const returnFocus = document.activeElement === cancel;
+      cancel.hidden = true;
+      if (returnFocus && share.isConnected) share.focus({preventScroll: true});
     }
   });
 }
 
-function renderPreview(entry) {
+function renderPreview(entry, direction = 0) {
   const area = get('preview');
   if (!entry) {
     shareRequest?.abort();
-    area.replaceChildren(empty('选择一条选题查看详情。'));
+    area.replaceChildren();
+    area.hidden = true;
     shownId = undefined;
     return;
   }
+  area.hidden = false;
   if (shownId === entry.id) {
     updateActions(area, entry);
     return;
@@ -491,10 +706,12 @@ function renderPreview(entry) {
   const refresh = query('.refresh-picks');
   removal.href = removeURL(entry, batchDate);
   removal.addEventListener('click', () => {
+    watchedRemoval = {id: entry.id, until: Date.now() + 180000};
     refresh.hidden = false;
-    inform('在 GitHub 提交请求，站点更新后可点「刷新选题」查看结果。');
+    scheduleRemovalCheck(8000);
+    inform('在 GitHub 确认后，本页会检查移除结果。');
   });
-  refresh.addEventListener('click', () => location.reload());
+  refresh.addEventListener('click', () => load(true));
   if (entry.url) {
     const official = query('.official');
     official.href = entry.url;
@@ -525,46 +742,70 @@ function renderPreview(entry) {
     const view = query('.media-view');
     const videoPath = attachment.preview_video || (attachment.type === 'video' ? attachment.path : '');
     const poster = attachment.preview_video ? attachment.path : attachment.poster;
-    const media = document.createElement(videoPath ? 'video' : 'img');
-    if (videoPath) {
-      media.controls = !poster;
-      if (poster) {
-        media.poster = poster;
-        const cover = new Image();
-        cover.onload = () => {
-          if (cover.naturalHeight) media.style.aspectRatio = cover.naturalWidth + ' / ' + cover.naturalHeight;
-        };
-        cover.src = poster;
+    const size = mediaSizes[poster || attachment.path];
+    if (size) view.style.setProperty('--poster-ratio', size[0] + ' / ' + size[1]);
+    const label = entry.title + '的素材预览';
+    function showMedia() {
+      const media = document.createElement(videoPath ? 'video' : 'img');
+      if (videoPath) {
+        if (poster) media.poster = poster;
+        media.preload = 'none';
+        media.playsInline = true;
+        media.setAttribute('aria-label', label);
+      } else {
+        media.alt = label;
       }
-      media.preload = poster ? 'none' : 'metadata';
-      media.playsInline = true;
-      media.setAttribute('aria-label', entry.title + '的视频预览');
-    } else {
-      media.alt = entry.title + '的素材预览';
-    }
-    media.addEventListener('error', () => {
-      const caption = document.createElement('p');
-      caption.textContent = attachment.preview_video ? '视频暂时无法播放，可打开作者原帖。' : '素材暂时无法预览，可尝试下载原附件。';
-      view.replaceChildren(caption);
-    });
-    view.append(media);
-    if (videoPath && poster) {
-      const play = document.createElement('button');
-      play.type = 'button';
-      play.className = 'play-preview';
-      play.setAttribute('aria-label', '播放视频：' + entry.title);
-      play.addEventListener('click', () => {
-        media.src = videoPath;
-        media.controls = true;
-        play.remove();
-        media.tabIndex = 0;
-        media.focus({preventScroll: true});
-        media.play().catch(() => { /* Native controls allow another attempt. */ });
+      view.replaceChildren(media);
+      media.addEventListener('error', () => {
+        const fallback = empty(videoPath ? '视频暂时无法播放。' : '图片暂时无法显示。', '重新加载', showMedia);
+        fallback.className = 'media-failure';
+        view.replaceChildren(fallback);
+        reveal(fallback);
       }, {once: true});
-      view.append(play);
-    } else {
-      media.src = videoPath || attachment.path;
+      if (videoPath || (attachment.type === 'gif' && reducedMotion.matches)) {
+        const play = document.createElement('button');
+        play.type = 'button';
+        play.className = 'play-preview';
+        play.setAttribute('aria-label', '播放' + (videoPath ? '视频：' : '动图：') + entry.title);
+        if (!videoPath) media.hidden = true;
+        play.addEventListener('click', () => {
+          play.remove();
+          media.hidden = false;
+          media.src = videoPath || attachment.path;
+          if (!videoPath) {
+            const stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'secondary media-stop';
+            stop.textContent = '收起动图';
+            stop.onclick = () => { showMedia(); view.querySelector('.play-preview')?.focus({preventScroll: true}); };
+            view.append(stop);
+            stop.focus({preventScroll: true});
+            return;
+          }
+          media.controls = true;
+          media.tabIndex = 0;
+          media.focus({preventScroll: true});
+          const progress = document.createElement('span');
+          progress.className = 'media-progress';
+          progress.setAttribute('role', 'status');
+          progress.textContent = '正在加载视频…';
+          view.append(progress);
+          let pending;
+          function clearProgress() { clearTimeout(pending); progress.hidden = true; }
+          media.addEventListener('playing', clearProgress);
+          media.addEventListener('pause', clearProgress);
+          media.addEventListener('waiting', () => {
+            clearTimeout(pending);
+            pending = setTimeout(() => { if (media.isConnected && !media.paused) progress.hidden = false; }, 200);
+          });
+          media.play().catch(clearProgress);
+        }, {once: true});
+        view.append(play);
+      } else {
+        media.src = attachment.path;
+      }
     }
+    showMedia();
     view.hidden = false;
     const download = query('.download');
     download.href = postFile.path;
@@ -582,38 +823,97 @@ function renderPreview(entry) {
     }
     query('.media-actions').hidden = false;
   }
+  let copyReset;
   query('.copy').addEventListener('click', async () => {
     if (await copyBody(entry.body)) {
-      inform('已复制完整文案');
+      if (!detail.isConnected) return;
+      const copy = query('.copy');
+      clearTimeout(copyReset);
+      copy.dataset.done = 'true';
+      copy.textContent = '✓ 已复制';
+      copy.setAttribute('aria-label', '已复制完整文案，再次复制');
+      copyReset = setTimeout(() => {
+        delete copy.dataset.done;
+        copy.textContent = '复制文案';
+        copy.removeAttribute('aria-label');
+      }, 1900);
     } else {
       inform('无法访问剪贴板，请在此页选择并复制文案。');
     }
   });
   query('.star').addEventListener('click', () => {
     const saved = !flagFor(entry.id).saved;
-    if (saveFlag(entry.id, {saved})) inform(saved ? '已收藏' : '已取消收藏');
-    render();
+    changeFlag(entry.id, 'saved', saved, saved ? '已收藏' : '已取消收藏', '.star');
   });
   for (const [selector, value, text] of [['.skip', 'skipped', '已跳过'], ['.post-state', 'posted', '已标记为已发']]) {
     query(selector).addEventListener('click', () => {
       const status = flagFor(entry.id).status === value ? '' : value;
-      if (saveFlag(entry.id, {status})) inform(status ? text : '已恢复为待看');
-      render();
+      changeFlag(entry.id, 'status', status, status ? text : '已恢复为待看', selector);
     });
   }
   updateActions(detail, entry);
   area.replaceChildren(detail);
+  reveal(detail, direction ? direction * 8 : 3, 'view', direction ? 'X' : 'Y');
+}
+
+function changeFlag(id, key, value, message, selector) {
+  const old = flagFor(id)[key] ?? (key === 'saved' ? false : '');
+  const restoreScroll = window.scrollY;
+  const revision = navigationRevision;
+  const wasDetail = detailRequested;
+  const stored = saveFlag(id, {[key]: value});
+  const entry = visible.find(item => item.id === id);
+  if (entry && matchesState(entry, get('state-filter').value)) {
+    updateCard(cards.get(id), id);
+    updateActions(get('preview'), entry);
+    updateStateCounts();
+  } else {
+    render();
+  }
+  const displaced = !visible.some(item => item.id === id);
+  inform(stored ? message : message + '（仅本页，浏览器无法保存）', () => {
+    // A newer edit in another tab takes precedence over this undo.
+    try { syncFlags(); } catch {}
+    if ((flagFor(id)[key] ?? (key === 'saved' ? false : '')) !== value) {
+      inform('这条选题的状态已更新。');
+      render();
+      return;
+    }
+    const persisted = saveFlag(id, {[key]: old});
+    render();
+    if (navigationRevision === revision && visible.some(item => item.id === id)) {
+      if (displaced && wasDetail && mobile.matches && !detailRequested) {
+        openEntry(id);
+      } else if (displaced) {
+        selectedId = id;
+        detailRequested = wasDetail;
+        render();
+      }
+      get('preview').querySelector(selector)?.focus({preventScroll: true});
+      if (displaced && wasDetail) window.scrollTo(0, restoreScroll);
+    }
+    inform(persisted ? '已撤销' : '已在本页撤销');
+  });
 }
 
 function updateActions(root, entry) {
   const index = visible.findIndex(item => item.id === entry.id);
-  root.querySelector('.position').textContent = (index + 1) + ' / ' + visible.length;
+  const position = root.querySelector('.position');
+  const value = (index + 1) + ' / ' + visible.length;
+  if (position.textContent !== value) position.textContent = value;
+  root.querySelector('.neighbors').hidden = visible.length < 2;
   root.querySelector('.previous').disabled = index <= 0;
   root.querySelector('.next').disabled = index >= visible.length - 1;
   const {saved, status} = flagFor(entry.id);
   const star = root.querySelector('.star');
-  star.textContent = saved ? '★ 已收藏' : '☆ 收藏';
-  star.setAttribute('aria-pressed', String(Boolean(saved)));
+  const glyph = star.querySelector('.star-glyph');
+  const toggled = star.getAttribute('aria-pressed') !== String(Boolean(saved));
+  if (toggled) {
+    glyph.textContent = saved ? '★' : '☆';
+    star.querySelector('.star-label').textContent = saved ? '已收藏' : '收藏';
+    star.setAttribute('aria-pressed', String(Boolean(saved)));
+    if (star.isConnected) reveal(glyph, -2, 'press');
+  }
   const skip = root.querySelector('.skip');
   skip.textContent = status === 'skipped' ? '撤销跳过' : '跳过';
   skip.setAttribute('aria-pressed', String(status === 'skipped'));
@@ -626,6 +926,19 @@ function searchableText(entry) {
   const references = sourcesFor(entry).flatMap(source => [source.label, source.url]);
   return [entry.title, entry.topic, entry.body, categoryLabel(entry), formatLabel(entry.media),
     entry.url, entry.repository?.url, entry.media?.source, ...references].filter(Boolean).join('\n').normalize('NFKC').toLowerCase();
+}
+
+function updateStateCounts() {
+  const counts = {all: stateCandidates.length, todo: 0, saved: 0, skipped: 0, posted: 0};
+  for (const entry of stateCandidates) {
+    const flag = flagFor(entry.id);
+    if (flag.saved) counts.saved++;
+    counts[stateLabels[flag.status] ? flag.status : 'todo']++;
+  }
+  for (const option of get('state-filter').options) {
+    const label = statusTitles[option.value] + ' · ' + counts[option.value];
+    if (option.textContent !== label) option.textContent = label;
+  }
 }
 
 function render() {
@@ -643,12 +956,11 @@ function render() {
       && terms.every(term => searchIndex.get(entry.id).includes(term)));
   visible = candidates.filter(entry => matchesState(entry, state));
   if (mobileDetail && !visible.length && history.state?.picksFromList) {
-    history.back();
+    if (!automaticBack) { automaticBack = true; history.back(); }
     return;
   }
-  for (const option of get('state-filter').options) {
-    option.textContent = statusTitles[option.value] + ' · ' + candidates.filter(entry => matchesState(entry, option.value)).length;
-  }
+  stateCandidates = candidates;
+  updateStateCounts();
   for (const button of get('scopes').querySelectorAll('button')) {
     button.setAttribute('aria-pressed', String(button.dataset.scope === scope));
   }
@@ -660,25 +972,46 @@ function render() {
     if (!selectedId || oldIndex < 0) detailRequested = false;
   }
   const filtered = Boolean(terms.length || scope !== 'all' || media !== 'all' || state !== 'all');
-  get('clear-filters').hidden = !filtered;
-  get('count').textContent = (filtered ? visible.length + ' / ' + entries.length : entries.length) + ' 条';
-  if (visible.length) {
-    get('list').replaceChildren(...visible.map(card));
-  } else if (entries.length) {
-    get('list').replaceChildren(empty('当前筛选没有匹配的选题。'));
-  } else {
-    get('list').replaceChildren(empty('这期暂时没有达标选题。'));
+  get('clear-filters').hidden = !filtered || !visible.length;
+  const count = (filtered ? visible.length + ' / ' + entries.length : entries.length) + ' 条';
+  if (get('count').textContent !== count) {
+    get('count').textContent = count;
+    if (previous.length) reveal(get('count'));
   }
+  if (get('scopes').dataset.active !== scope) {
+    get('scopes').dataset.active = scope;
+    alignScope();
+  }
+  renderList(previous);
   writeRoute();
   showPreview();
   if (previousId !== selectedId && (mobileDetail || focusInDetail)) {
-    const target = selectedId ? get('preview').querySelector('h2') : get('clear-filters');
+    const target = selectedId ? get('preview').querySelector('h2') : get('list').querySelector('button');
     target?.focus({preventScroll: true});
     if (mobileDetail) window.scrollTo(0, 0);
   }
 }
 
-async function load() {
+function scheduleRemovalCheck(delay) {
+  clearTimeout(removalTimer);
+  if (!watchedRemoval || document.hidden) return;
+  if (Date.now() >= watchedRemoval.until) { watchedRemoval = undefined; return; }
+  removalTimer = setTimeout(() => load(true, true), delay);
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && watchedRemoval) scheduleRemovalCheck(350);
+});
+
+async function load(refresh = false, automatic = false) {
+  if (loading) return;
+  loading = true;
+  const list = get('list');
+  if (!batchLoaded) {
+    list.setAttribute('aria-busy', 'true');
+    get('update').textContent = '正在读取选题…';
+    const retry = list.querySelector('button');
+    if (retry) { retry.disabled = true; retry.textContent = '正在重试…'; }
+  }
   try {
     const response = await fetch('data/latest.json', {cache: 'no-cache'});
     if (!response.ok) throw new Error('选题数据不可用');
@@ -691,17 +1024,48 @@ async function load() {
     get('edition-date').textContent = batch.date.replaceAll('-', ' / ');
     get('update').textContent = '北京时间 ' + clockFormatter.format(updated) + ' 更新'
       + (isToday ? '' : ' · 今日尚无新一期');
-    entries = batch.items;
+    const editionChanged = batchEdition !== batch.updated_at;
+    const old = new Map(entries.map(entry => [entry.id, entry]));
+    entries = batch.items.map(next => {
+      const prior = old.get(next.id);
+      return !editionChanged && prior && JSON.stringify(prior) === JSON.stringify(next) ? prior : next;
+    });
+    const byId = new Map(entries.map(entry => [entry.id, entry]));
+    for (const [id, node] of cards) {
+      if (old.get(id) !== byId.get(id)) {
+        cardVisibility.unobserve(node);
+        onScreenCards.delete(node);
+        node.remove();
+        cards.delete(id);
+      }
+    }
+    if (shownId && old.get(shownId) !== byId.get(shownId)) shownId = undefined;
     searchIndex.clear();
     for (const entry of entries) searchIndex.set(entry.id, searchableText(entry));
-    readRoute();
+    if (!batchLoaded) readRoute();
     batchLoaded = true;
     batchDate = batch.date;
     batchEdition = batch.updated_at;
+    get('workspace').querySelector('.filters').hidden = !entries.length;
+    list.toggleAttribute('data-long', entries.length > 40);
+    if (watchedRemoval && !byId.has(watchedRemoval.id)) {
+      inform('该选题已从公开站移除。');
+      watchedRemoval = undefined;
+    } else if (refresh && !automatic) {
+      inform('已检查最新选题。');
+    }
     render();
   } catch {
-    get('update').textContent = '暂时无法读取选题。';
-    get('list').replaceChildren(empty('请重试加载最近成功部署的选题。', '重新加载', load));
+    if (batchLoaded) {
+      if (!automatic) inform('刷新失败，当前选题仍可使用。');
+    } else {
+      get('update').textContent = '暂时无法读取选题。';
+      list.replaceChildren(empty('检查网络后可以重试。', '重新加载', () => load()));
+    }
+  } finally {
+    loading = false;
+    list.setAttribute('aria-busy', 'false');
+    if (watchedRemoval) scheduleRemovalCheck(12000);
   }
 }
 
@@ -709,22 +1073,35 @@ get('scopes').addEventListener('click', (event) => {
   const tab = event.target.closest('button[data-scope]');
   if (tab) changeScope(tab.dataset.scope);
 });
-get('query').addEventListener('input', render);
-get('media-filter').addEventListener('change', render);
-get('state-filter').addEventListener('change', render);
+function queueSearch(event) {
+  navigationRevision++;
+  if (event.isComposing || searchFrame) return;
+  searchFrame = requestAnimationFrame(() => { searchFrame = 0; render(); });
+}
+get('query').addEventListener('input', queueSearch);
+get('query').addEventListener('compositionend', queueSearch);
+for (const id of ['media-filter', 'state-filter']) {
+  get(id).addEventListener('change', () => { navigationRevision++; render(); });
+}
 get('clear-filters').addEventListener('click', clearFilters);
-mobile.addEventListener('change', showPreview);
+function setScrollPolicy() {
+  if ('scrollRestoration' in history) history.scrollRestoration = mobile.matches ? 'manual' : 'auto';
+}
+setScrollPolicy();
+mobile.addEventListener('change', () => { setScrollPolicy(); showPreview(); });
 window.addEventListener('popstate', () => {
+  if (!automaticBack) navigationRevision++;
+  automaticBack = false;
   const leaving = detailRequested;
   readRoute();
   render();
   if (mobile.matches && leaving && !detailRequested) {
-    focusList(history.state?.picksFocus || selectedId, history.state?.picksScroll || 0);
+    focusList(history.state?.picksFocus || selectedId, history.state?.picksScroll || 0, history.state?.picksTop);
   }
 });
 window.addEventListener('storage', event => {
   if (event.key !== storageKey && event.key !== null) return;
-  try { flags = readFlags(); } catch { return; }
+  try { syncFlags(); } catch { return; }
   render();
 });
 load();

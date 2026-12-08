@@ -9,7 +9,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zipfile import BadZipFile
 
-from batch import validate_archive
+from batch import validate_archive, validate_manifest
+from media_sizes import embed_media_sizes
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -98,6 +99,7 @@ def main():
             batch = validate_archive(archive, root)
             for asset in ("index.html", "style.css", "app.js", "feedback.js"):
                 shutil.copyfile(PROJECT / "site" / asset, root / asset)
+            embed_media_sizes(root, validate_manifest(batch))
             handler = partial(PreviewHandler, directory=str(root))
             with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
                 print(f"{batch['date']} · {len(batch['items'])} 条 · {archive.name}", flush=True)

@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from batch import EVENT, MANIFEST, digest, require, timestamp, validate_archive, validate_manifest
+from media_sizes import embed_media_sizes
 
 OWNER = "csdjk"
 REPO = f"{OWNER}/x-picks-preview"
@@ -254,6 +255,7 @@ def render(directory, site):
     retained = validate_manifest(projection)
     for asset in validate_manifest(batch).keys() - retained.keys():
         (site / asset).unlink()
+    embed_media_sizes(site, retained)
     (site / MANIFEST).write_text(json.dumps(projection, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     (site / "data/publication.json").write_text(json.dumps({"sha256": source["sha256"], "removed": removed}), encoding="utf-8")
     print(f"当前批次 {source['tag']}，可见 {len(projection['items'])} 条，素材 {len(retained)} 个")

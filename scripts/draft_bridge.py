@@ -144,36 +144,79 @@ def opening(root):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def open_draft(link):
-    parse_link(link)
-    root = Path(os.environ["LOCALAPPDATA"]) / "X Picks Draft"
-    with opening(root) as acquired:
-        if not acquired:
-            raise ValueError("另一份 X 草稿正在准备中。请在它打开后重试。")
-        request = prepare_request(link, PROJECT.parent / "Temp", root / "media")
-        with tempfile.TemporaryDirectory(prefix="draft-", dir=root) as directory:
-            request_path = Path(directory) / "request.json"
-            request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
-            script = PROJECT / "scripts/x_draft.mjs"
-            code = ("globalThis.xPicksDraftRequest=" + json.dumps(str(request_path)) +
-                    "; await import(" + json.dumps(script.as_uri()) + ")")
+def same_opening(root, key):
+    try:
+        report = json.loads((root / "last-result.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (report.get("state") == "opening"
+            and (report.get("date"), report.get("id"), report.get("edition")) == key)
+
+
+def record_status(root, key, state, detail=""):
+    day, event, edition = key
+    report = {"state": state, "date": day, "id": event, "edition": edition, "detail": detail, "time": time.time()}
+    pending = root / "last-result.tmp"
+    pending.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    os.replace(pending, root / "last-result.json")
+
+
+def run_editor(root, key, request):
+    request = {**request, "draft_key": "/".join(key), "workspace_file": str(root / "workspace.json")}
+    with tempfile.TemporaryDirectory(prefix="draft-", dir=root) as directory:
+        request_path = Path(directory) / "request.json"
+        request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+        script = PROJECT / "scripts/x_draft.mjs"
+        code = ("globalThis.xPicksDraftRequest=" + json.dumps(str(request_path)) +
+                "; await import(" + json.dumps(script.as_uri()) + ")")
+        try:
             result = subprocess.run([str(ego_browser()), "nodejs", "-e", code], cwd=PROJECT,
                                     capture_output=True, encoding="utf-8", errors="replace", timeout=215,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
-        output = result.stdout + "\n" + result.stderr
-        if result.returncode != 0 or "DRAFT_READY" not in output.split():
-            diagnostic = next((line.partition("DRAFT_ERROR")[2].strip(" :") for line in output.splitlines()
-                               if "DRAFT_ERROR" in line), "")
-            raise RuntimeError(diagnostic[:300] or "未能确认 X 草稿已就绪。请检查 Ego 中的 X 登录状态及网络，然后重试。")
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("X 准备草稿超时。请在草稿窗口检查进度，也可以从选题页再次打开。") from error
+    output = result.stdout + "\n" + result.stderr
+    if result.returncode == 0:
+        markers = output.split()
+        if "DRAFT_READY" in markers:
+            return "ready"
+        if "DRAFT_REOPENED" in markers:
+            return "reopened"
+        if "DRAFT_USER_EDITING" in markers:
+            return "user_editing"
+        if "DRAFT_LOGIN" in markers:
+            return "login"
+    diagnostic = next((line.partition("DRAFT_ERROR")[2].strip(" :") for line in output.splitlines()
+                       if "DRAFT_ERROR" in line), "")
+    raise RuntimeError(diagnostic[:300] or "未能确认 X 草稿已就绪。请检查 Ego 中的 X 登录状态及网络，然后重试。")
 
 
-def record_status(link, state, detail=""):
-    # A ShellExecute launch has no terminal. Keep its latest outcome available for diagnostics.
+def open_draft(link):
+    key = parse_link(link)
     root = Path(os.environ["LOCALAPPDATA"]) / "X Picks Draft"
-    root.mkdir(parents=True, exist_ok=True)
-    day, event, edition = parse_link(link)
-    report = {"state": state, "date": day, "id": event, "edition": edition, "detail": detail, "time": time.time()}
-    (root / "last-result.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    # Two different selections may arrive while the first video is uploading.
+    # Serve them in turn, coalescing repeat clicks on the selection being prepared.
+    started = time.monotonic()
+    deadline = started + 450
+    while time.monotonic() < deadline:
+        with opening(root) as acquired:
+            if acquired:
+                record_status(root, key, "opening")
+                try:
+                    request = prepare_request(link, PROJECT.parent / "Temp", root / "media")
+                    # A queued click may finish waiting after the writer has switched windows.
+                    # Do not request foreground activation once its original gesture is stale.
+                    request["activate"] = time.monotonic() - started < 2
+                    state = run_editor(root, key, request)
+                except Exception as error:
+                    record_status(root, key, "error", str(error)[:300])
+                    raise
+                record_status(root, key, state)
+                return
+            if same_opening(root, key):
+                return
+        time.sleep(0.25)
+    raise ValueError("草稿窗口长时间没有响应。请检查 Ego 中的草稿后重试。")
 
 
 def main():
@@ -182,15 +225,7 @@ def main():
         if sys.argv[1] == "--install":
             install()
         else:
-            link = sys.argv[1]
-            parse_link(link)
-            record_status(link, "opening")
-            try:
-                open_draft(link)
-            except Exception as error:
-                record_status(link, "error", str(error)[:300])
-                raise
-            record_status(link, "ready")
+            open_draft(sys.argv[1])
     except Exception as error:
         message = "打开 X 选题草稿失败。\n\n" + str(error)
         if os.name == "nt" and Path(sys.executable).stem.lower() == "pythonw":

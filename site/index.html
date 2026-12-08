@@ -3,10 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#202622">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafbf6">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171c19">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=10">
-  <script type="module" src="app.js?v=10"></script>
+  <link rel="stylesheet" href="style.css?v=11">
+  <script type="application/json" id="media-sizes">{}</script>
+  <script type="module" src="app.js?v=11"></script>
 </head>
 <body>
   <header class="masthead">
@@ -26,8 +28,9 @@
       </div>
     </section>
 
-    <section class="filters" aria-label="筛选选题">
+    <section class="filters" hidden aria-label="筛选选题">
       <div class="tabs" id="scopes">
+        <span class="scope-indicator" aria-hidden="true"></span>
         <button type="button" data-scope="all" aria-pressed="true">全部</button>
         <button type="button" data-scope="game" aria-pressed="false">游戏与开发</button>
         <button type="button" data-scope="ai" aria-pressed="false">AI</button>
@@ -53,11 +56,11 @@
           <h2 id="result-label">选题 <span id="count" aria-live="polite"></span></h2>
           <button id="clear-filters" type="button" hidden>清除筛选</button>
         </div>
-        <div id="list"></div>
+        <div id="list" aria-busy="true"></div>
       </section>
       <section class="preview" id="preview" aria-label="选题预览"></section>
     </div>
-    <div id="toast" class="toast" role="status" hidden></div>
+    <div id="toast" class="toast" hidden><span class="toast-message" role="status"></span><button class="toast-undo" hidden type="button">撤销</button></div>
   </main>
   <template id="card-template">
     <article class="card">
@@ -95,7 +98,7 @@
           <a class="project-page badge" target="_blank" rel="noopener noreferrer" hidden></a>
           <a class="repository-link badge light" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
-        <button class="star secondary" aria-pressed="false" type="button">☆ 收藏</button>
+        <button class="star secondary" aria-pressed="false" type="button"><span class="star-glyph" aria-hidden="true">☆</span><span class="star-label">收藏</span></button>
       </div>
       <h2 class="detail-title" tabindex="-1"></h2>
       <div class="media-view" hidden></div>
@@ -107,6 +110,15 @@
       <div class="body-head"><h3>发帖文案</h3><button class="copy secondary" type="button">复制文案</button></div>
       <p class="body-text"></p>
       <a class="official" target="_blank" rel="noopener noreferrer"></a>
+      <div class="detail-actions">
+        <a class="compose primary" target="_blank" rel="noopener noreferrer">去 X 发帖 ↗</a>
+        <button class="share-file primary" type="button" hidden>去 X 发帖 ↗</button>
+        <button class="cancel-share secondary" type="button" hidden>取消准备</button>
+        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 ↗</a>
+        <button class="skip secondary" type="button">跳过</button>
+        <button class="post-state secondary" type="button">标记已发</button>
+      </div>
+      <p class="handoff" role="status"></p>
       <details class="selection-reason" hidden>
         <summary>为什么入选 <span class="reason-kind"></span></summary>
         <p class="reason-metrics" hidden></p>
@@ -114,22 +126,14 @@
         <p class="reason-takeaway"></p>
         <p class="reason-links" hidden></p>
       </details>
-      <section class="details-sources" aria-label="选题来源">
-        <h3>选题来源</h3><ul></ul>
-      </section>
-      <div class="detail-actions">
-        <a class="compose primary" target="_blank" rel="noopener noreferrer">去 X 发帖 ↗</a>
-        <button class="share-file primary" type="button" hidden>去 X 发帖 ↗</button>
-        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 ↗</a>
-        <button class="skip secondary" type="button">跳过</button>
-        <button class="post-state secondary" type="button">标记已发</button>
-      </div>
-      <p class="handoff" role="status"></p>
+      <details class="details-sources">
+        <summary>选题来源</summary><ul></ul>
+      </details>
       <details class="owner-tools">
         <summary>站主管理</summary>
-        <p>移除请求将作为公开的 GitHub 管理单提交。只有站主提交才会生效，本站更新后会移除该选题。关闭对应管理单可撤销。</p>
+        <p>在 GitHub 确认后，这条选题将从公开站移除，并从后续选题中排除。关闭该管理单可撤销。</p>
         <div class="owner-actions">
-          <a class="remove-pick secondary" target="_blank" rel="noopener noreferrer">移除选题 ↗</a>
+          <a class="remove-pick secondary" target="_blank" rel="noopener noreferrer">前往 GitHub 确认移除 ↗</a>
           <button type="button" class="refresh-picks secondary" hidden>刷新选题</button>
         </div>
       </details>
