@@ -58,50 +58,78 @@ function composerState({ editorSelector, fileSelector, bindToken }) {
   };
 }
 
-const workspaceName = 'X 选题草稿';
 const loginPage = /^https:\/\/x\.com\/(?:i\/flow\/login|login)(?:[/?#]|$)/;
 
 async function readWorkspace(filename) {
   try {
-    return JSON.parse(await readFile(filename, 'utf8'));
+    const record = JSON.parse(await readFile(filename, 'utf8'));
+    return record && typeof record === 'object' && !Array.isArray(record) ? record : {};
   } catch (error) {
-    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return {};
     throw error;
   }
 }
 
 async function saveWorkspace(filename, state) {
-  // The desktop bridge holds a lock throughout the request.
-  await writeFile(filename + '.tmp', JSON.stringify(state), 'utf8');
+  // The bridge serializes writes. Legacy dedicated-space records stay untouched.
+  const record = state.record;
+  record.sourceSpaces = { ...record.sourceSpaces, [state.id]: { profileId: state.profileId, drafts: state.drafts } };
+  await writeFile(filename + '.tmp', JSON.stringify(record), 'utf8');
   await rename(filename + '.tmp', filename);
 }
 
-async function openWorkspace(filename) {
-  const saved = await readWorkspace(filename);
-  const spaces = await listTaskSpaces();
-  const existing = spaces.find(space => saved && space.id === saved.id && space.name === saved.name
-    && space.createdBy === 'agent' && space.taskId === saved.name && /^X 选题草稿(?: \(\d+\))?$/.test(saved.name));
-
-  if (existing) {
-    let task;
-    if (existing.ownership === 'user') task = await claimTaskSpace(existing.id);
-    else if (existing.ownership === 'agentDelegatedToUser') task = await takeOverTaskSpace(existing.id);
-    else if (existing.ownership === 'agent') task = await taskSpace(existing.id);
-    else throw new Error('草稿窗口目前不可用，请稍后再试。');
-    return { task, state: { ...saved, drafts: saved.drafts || {} }, fresh: false };
+function selectionPage(url, key) {
+  try {
+    const source = new URL(url);
+    if (source.username || source.password) return false;
+    const expectedBase = source.origin === 'https://csdjk.github.io' ? '/x-picks-preview/'
+      : ['http://127.0.0.1:18741', 'http://localhost:18741'].includes(source.origin) ? '/' : null;
+    if (!expectedBase || ![expectedBase, expectedBase + 'index.html'].includes(source.pathname)) return false;
+    const selected = source.searchParams.getAll('pick');
+    return !selected.length || (selected.length === 1 && selected[0] === key.split('/')[1]);
+  } catch {
+    return false;
   }
-
-  // A matching name alone can belong to a user's space. Allocate a distinct name in that case.
-  const names = new Set(spaces.map(space => space.name));
-  let name = workspaceName;
-  for (let index = 2; names.has(name); index++) name = workspaceName + ' (' + index + ')';
-  const task = await taskSpace(name);
-  const state = { id: task.spaceId, name, drafts: {} };
-  await saveWorkspace(filename, state);
-  return { task, state, fresh: true };
 }
 
-async function selectDraftPage(task, state, fresh, data) {
+async function openWorkspace(data) {
+  if (typeof data.source_nonce !== 'string' || !/^[a-f0-9]{32}$/.test(data.source_nonce)) {
+    throw new Error('请刷新选题页，再点「去 X 发帖」。');
+  }
+  const title = 'X 每日选题 · ' + data.source_nonce;
+  const deadline = Date.now() + 4000;
+  let source;
+  do {
+    const matches = (await listTaskSpaces()).filter(space => space.recentTabTitles?.includes(title));
+    if (matches.length > 1) throw new Error('无法唯一识别本次点击的选题页，请回到该页重试。');
+    if (matches.length) { source = matches[0]; break; }
+    await sleep(180);
+  } while (Date.now() < deadline);
+  if (!source) throw new Error('没有找到发起点击的 Ego 选题页。请回到选题页重试，或使用 X 网页版。');
+
+  const record = await readWorkspace(data.workspace_file);
+  const previous = record.sourceSpaces?.[source.id];
+  const known = previous && previous.profileId === source.profileId;
+  let task;
+  try {
+    if (source.ownership === 'user') task = await claimTaskSpace(source.id);
+    else if (source.ownership === 'agentDelegatedToUser') task = await takeOverTaskSpace(source.id);
+    else throw new Error('选题页所在空间正由其他任务使用，请稍后重试。');
+  } catch (error) {
+    if (error instanceof Error && /[\u3400-\u9fff]/u.test(error.message)) throw error;
+    throw new Error('Ego 暂未允许操作选题页所在空间，可使用 X 网页版。', {cause: error});
+  }
+  try {
+    const matches = (await task.tabs()).filter(tab => tab.title === title && selectionPage(tab.url, data.draft_key));
+    if (matches.length !== 1) throw new Error('无法核对发起点击的选题页和版本，请从原选题页重试。');
+    return { task, state: { id: source.id, profileId: source.profileId, record, drafts: known ? previous.drafts || {} : {} } };
+  } catch (error) {
+    try { await task.handOff(); } catch {}
+    throw error;
+  }
+}
+
+async function selectDraftPage(task, state, data) {
   const tabs = await task.tabs();
   const open = new Set(tabs.map(tab => tab.targetId));
   for (const [key, draft] of Object.entries(state.drafts)) {
@@ -119,7 +147,7 @@ async function selectDraftPage(task, state, fresh, data) {
     // The writer owns the document after handoff, including any edits or removed attachments.
     if (draft.token && current.token === draft.token) return { page, current, draft };
   }
-  const page = fresh ? task.page('p1') : await task.newPage();
+  const page = await task.newPage();
   const target = (await task.tabs()).find(item => item.label === page.label)?.targetId;
   if (!target) throw new Error('没有找到新草稿标签页。');
   state.drafts[data.draft_key] = { target, token: randomUUID(), ready: false };
@@ -136,11 +164,11 @@ async function keepDrafts(task) {
 }
 
 export async function buildDraft(data) {
-  const { task, state, fresh } = await openWorkspace(data.workspace_file);
+  const { task, state } = await openWorkspace(data);
   let stage = '打开 X 编辑器';
   let draftTarget;
   try {
-    const selected = await selectDraftPage(task, state, fresh, data);
+    const selected = await selectDraftPage(task, state, data);
     const { page, draft } = selected;
     draftTarget = draft.target;
     const inspect = bindToken => page.evaluate(composerState, { editorSelector, fileSelector, bindToken });

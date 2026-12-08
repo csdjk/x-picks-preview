@@ -1,6 +1,7 @@
 """Open one locally exported X selection in the signed-in Ego browser on Windows."""
 
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -29,11 +30,16 @@ def parse_link(raw):
     parts = url.path.split("/")
     require(len(parts) == 3 and not parts[0] and re.fullmatch(r"\d{4}-\d{2}-\d{2}", parts[1])
             and EVENT.fullmatch(parts[2]), "选题标识无效")
-    query = parse_qsl(url.query, strict_parsing=True, keep_blank_values=True, max_num_fields=1)
-    require(len(query) == 1 and query[0][0] == "edition", "缺少选题版本")
-    edition = query[0][1]
+    pairs = parse_qsl(url.query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+    query = dict(pairs)
+    require(len(query) == len(pairs) and "edition" in query and set(query) <= {"edition", "source"},
+            "选题链接参数无效")
+    edition = query["edition"]
     require(timestamp(edition).date().isoformat() == parts[1], "选题日期与版本不一致")
-    return parts[1], parts[2], edition
+    require("source" in query, "当前链接来自旧版选题页。请刷新选题页后重新点「去 X 发帖」，或使用 X 网页版。")
+    source = query["source"]
+    require(re.fullmatch(r"[a-f0-9]{32}", source), "选题来源标记无效，请从选题页重新打开。")
+    return parts[1], parts[2], edition, source
 
 
 def find_entry(directory, day, event, edition):
@@ -56,9 +62,10 @@ def find_entry(directory, day, event, edition):
 
 
 def prepare_request(link, directory, cache):
-    path, entry, attachments = find_entry(directory, *parse_link(link))
+    day, event, edition, source = parse_link(link)
+    path, entry, attachments = find_entry(directory, day, event, edition)
     media = entry["media"]
-    result = {"text": entry["body"], "media_file": None, "mime": None}
+    result = {"text": entry["body"], "media_file": None, "mime": None, "source_nonce": source}
     if not media:
         return result
     name = media.get("preview_video") or media["path"]
@@ -149,20 +156,23 @@ def same_opening(root, key):
         report = json.loads((root / "last-result.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
+    day, event, edition, source = key
     return (report.get("state") == "opening"
-            and (report.get("date"), report.get("id"), report.get("edition")) == key)
+            and (report.get("date"), report.get("id"), report.get("edition")) == (day, event, edition)
+            and report.get("source_hash") == hashlib.sha256(source.encode("ascii")).hexdigest())
 
 
 def record_status(root, key, state, detail=""):
-    day, event, edition = key
-    report = {"state": state, "date": day, "id": event, "edition": edition, "detail": detail, "time": time.time()}
+    day, event, edition, source = key
+    report = {"state": state, "date": day, "id": event, "edition": edition, "detail": detail, "time": time.time(),
+              "source_hash": hashlib.sha256(source.encode("ascii")).hexdigest()}
     pending = root / "last-result.tmp"
     pending.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
     os.replace(pending, root / "last-result.json")
 
 
 def run_editor(root, key, request):
-    request = {**request, "draft_key": "/".join(key), "workspace_file": str(root / "workspace.json")}
+    request = {**request, "draft_key": "/".join(key[:3]), "workspace_file": str(root / "workspace.json")}
     with tempfile.TemporaryDirectory(prefix="draft-", dir=root) as directory:
         request_path = Path(directory) / "request.json"
         request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
@@ -194,10 +204,9 @@ def run_editor(root, key, request):
 def open_draft(link):
     key = parse_link(link)
     root = Path(os.environ["LOCALAPPDATA"]) / "X Picks Draft"
-    # Two different selections may arrive while the first video is uploading.
-    # Serve them in turn, coalescing repeat clicks on the selection being prepared.
+    # A new click must belong to a still-visible originating tab. Never queue it behind a video upload.
     started = time.monotonic()
-    deadline = started + 450
+    deadline = started + 1
     while time.monotonic() < deadline:
         with opening(root) as acquired:
             if acquired:
@@ -215,8 +224,8 @@ def open_draft(link):
                 return
             if same_opening(root, key):
                 return
-        time.sleep(0.25)
-    raise ValueError("草稿窗口长时间没有响应。请检查 Ego 中的草稿后重试。")
+        time.sleep(0.1)
+    raise ValueError("另一份 X 草稿正在准备中。请稍后在当前选题页重新点「去 X 发帖」，或使用 X 网页版。")
 
 
 def main():

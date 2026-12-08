@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -14,13 +14,16 @@ function installBrowser(t) {
   const options = { login: false };
   function addSpace(name, createdBy) {
     const space = {
-      id: ++nextId, name, createdBy, taskId: name, ownership: 'agent',
+      id: ++nextId, name, createdBy, taskId: name, ownership: 'user',
+      profileId: 'example-profile',
+      get recentTabTitles() { return this.pages.map(page => page.title); },
       pages: [], serial: 0
     };
     function newPage() {
+      assert.ok(space.pages.filter(p => p.managed).length < 8, 'managed page budget');
       const label = 'p' + ++space.serial;
       const page = {
-        label, targetId: space.id + '-' + label, href: 'about:blank', body: '', video: false, managed: true,
+        label, targetId: space.id + '-' + label, href: 'about:blank', title: '', body: '', video: false, managed: true,
         async url() { return this.href; },
         async goto(url) { this.href = options.login ? 'https://x.com/i/flow/login' : url; },
         async cdp(method) { assert.equal(method, 'Page.bringToFront'); activations.push(this.targetId); },
@@ -52,7 +55,7 @@ function installBrowser(t) {
       async newPage() { return newPage(); },
       async adopt(page) { page.managed = true; return page; },
       async tabs() {
-        return space.pages.map(page => ({ page, url: page.href, label: page.managed ? page.label : null, targetId: page.targetId }));
+        return space.pages.map(page => ({ page, title: page.title, url: page.href, label: page.managed ? page.label : null, targetId: page.targetId }));
       },
       async pages() { return space.pages.filter(page => page.managed); },
       async finish({keep}) {
@@ -62,88 +65,157 @@ function installBrowser(t) {
       },
       async handOff() { space.ownership = 'agentDelegatedToUser'; }
     };
-    newPage();
+    space.source = newPage();
+    space.source.managed = false;
     spaces.set(space.id, space);
     return space;
   }
   const control = (id, owner) => {
     const space = spaces.get(id);
     assert.equal(space.ownership, owner);
-    assert.equal(space.createdBy, 'agent');
+    if (space.protected) throw new Error('EGO_ACCESS_DENIED');
     space.ownership = 'agent';
     claims.push(id);
     return space.task;
   };
   for (const [name, fn] of Object.entries({
     listTaskSpaces: async () => [...spaces.values()],
-    taskSpace: async value => typeof value === 'string' ? addSpace(value, 'agent').task : control(value, 'agent'),
+    taskSpace: async () => { assert.fail('The draft bridge must never create a Space or claim an active one'); },
     claimTaskSpace: async id => control(id, 'user'),
     takeOverTaskSpace: async id => control(id, 'agentDelegatedToUser')
   })) {
     globalThis[name] = fn;
     t.after(() => { delete globalThis[name]; });
   }
-  return { spaces, uploads, activations, claims, options, addSpace };
+  let nextNonce = 0;
+  function data(space, file, key, values = {}) {
+    const nonce = (++nextNonce).toString(16).padStart(32, '0');
+    space.source.href = 'https://csdjk.github.io/x-picks-preview/?pick=' + key;
+    space.source.title = 'X 每日选题 · ' + nonce;
+    return { text: 'Draft ' + key, draft_key: '2026-12-08/' + key + '/edition', media_file: key + '.mp4',
+      mime: 'video/mp4', workspace_file: file, source_nonce: nonce, ...values };
+  }
+  return { spaces, uploads, activations, claims, options, addSpace, data };
 }
 
-test('reopen, edit, switch, close, and recover without touching other spaces or drafts', async t => {
-  const browser = installBrowser(t);
+async function localFile(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'xpicks-space-'));
   t.after(() => rm(dir, {force: true, recursive: true}));
-  const file = path.join(dir, 'workspace.json');
-  const data = key => ({ text: 'Draft ' + key, draft_key: key, media_file: key + '.mp4',
-    mime: 'video/mp4', workspace_file: file });
-  const workspace = async () => JSON.parse(await readFile(file, 'utf8'));
-  const personal = browser.addSpace('X 选题草稿', 'user');
-  assert.equal(await buildDraft(data('a')), 'DRAFT_READY');
-  const saved = await workspace();
-  const own = browser.spaces.get(saved.id);
-  assert.notEqual(own.id, personal.id);
-  assert.equal(own.ownership, 'user');
-  const first = own.pages[0];
+  return path.join(dir, 'workspace.json');
+}
+
+test('same source Space on every click, existing edits and other tabs stay intact', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Space', 'user');
+  const legacy = browser.addSpace('X 选题草稿', 'agent');
+  const oldRecord = {id: legacy.id, name: legacy.name, drafts: {old: {target: legacy.source.targetId}}};
+  await writeFile(file, JSON.stringify(oldRecord));
+  const other = browser.addSpace('Space', 'user');
+  const existingIds = [...browser.spaces.keys()];
+  const draft = (key, values) => buildDraft(browser.data(home, file, key, values));
+  home.ownership = 'agentDelegatedToUser';
+
+  assert.equal(await draft('a'), 'DRAFT_READY');
+  const first = home.pages[1];
   first.body = 'Edited by the writer';
   first.video = false;
-  assert.equal(await buildDraft(data('a')), 'DRAFT_REOPENED');
+  assert.equal(await draft('a'), 'DRAFT_REOPENED');
   assert.equal(first.body, 'Edited by the writer');
   assert.equal(first.video, false);
-  assert.equal(await buildDraft(data('b')), 'DRAFT_READY');
-  assert.equal(own.pages.length, 2);
+  assert.equal(await draft('b'), 'DRAFT_READY');
   assert.deepEqual(browser.uploads, ['a.mp4', 'b.mp4']);
-  assert.deepEqual(browser.activations, [first.targetId, first.targetId, own.pages[1].targetId]);
-  // Once the user leaves the editor, do not navigate their old tab back to compose.
+  assert.deepEqual(browser.activations, [first.targetId, first.targetId, home.pages[2].targetId]);
+
   first.href = 'https://x.com/home';
-  own.ownership = 'agentDelegatedToUser';
-  assert.equal(await buildDraft(data('a')), 'DRAFT_READY');
+  assert.equal(await draft('a'), 'DRAFT_READY');
   assert.equal(first.href, 'https://x.com/home');
-  assert.equal(first.body, 'Edited by the writer');
-  assert.equal(own.pages.length, 3);
-  // A different composer opened after publishing is a different document, even in the same tab and URL.
-  const replacement = own.pages[2];
+  const replacement = home.pages.at(-1);
   replacement.body = 'My unrelated new post';
-  replacement.token = undefined;
   replacement.video = false;
-  const activationsBeforeQueue = browser.activations.length;
-  assert.equal(await buildDraft({ ...data('a'), activate: false }), 'DRAFT_READY');
-  assert.equal(browser.activations.length, activationsBeforeQueue);
-  assert.equal(own.pages.length, 4);
+  replacement.token = undefined;
+  const before = browser.activations.length;
+  assert.equal(await draft('a', {activate: false}), 'DRAFT_READY');
+  assert.equal(browser.activations.length, before);
   assert.equal(replacement.body, 'My unrelated new post');
   assert.equal(replacement.video, false);
-  assert.equal(await buildDraft(data('live-edit')), 'DRAFT_USER_EDITING');
-  assert.equal(own.pages.at(-1).body, 'User is editing while the upload runs');
-  await assert.rejects(buildDraft(data('interrupted')), /添加媒体/);
-  assert.equal(await buildDraft(data('interrupted')), 'DRAFT_READY');
+
+  assert.equal(await draft('live-edit'), 'DRAFT_USER_EDITING');
+  assert.equal(home.pages.at(-1).body, 'User is editing while the upload runs');
+  await assert.rejects(draft('interrupted'), /添加媒体/);
+  assert.equal(await draft('interrupted'), 'DRAFT_READY');
   assert.equal(browser.uploads.filter(file => file === 'interrupted.mp4').length, 1);
-  assert.equal(await buildDraft(data('closed')), 'DRAFT_USER_EDITING');
+  assert.equal(await draft('closed'), 'DRAFT_USER_EDITING');
   browser.options.login = true;
-  assert.equal(await buildDraft(data('signin')), 'DRAFT_LOGIN');
-  const withLogin = own.pages.length;
-  assert.equal(await buildDraft(data('signin')), 'DRAFT_LOGIN');
-  assert.equal(own.pages.length, withLogin);
+  assert.equal(await draft('signin'), 'DRAFT_LOGIN');
+  const withLogin = home.pages.length;
+  assert.equal(await draft('signin'), 'DRAFT_LOGIN');
+  assert.equal(home.pages.length, withLogin);
   browser.options.login = false;
-  browser.spaces.delete(own.id);
-  assert.equal(await buildDraft(data('c')), 'DRAFT_READY');
-  assert.notEqual((await workspace()).id, saved.id);
-  assert.ok(browser.claims.every(id => id === saved.id));
-  assert.equal(personal.pages.length, 1);
-  assert.equal(personal.pages[0].href, 'about:blank');
+
+  // The same pick opened from another personal Space belongs to that Space alone.
+  const next = browser.data(other, file, 'a');
+  other.source.href = 'http://127.0.0.1:18741/index.html?pick=a';
+  assert.equal(await buildDraft(next), 'DRAFT_READY');
+  assert.equal(other.pages.length, 2);
+  assert.deepEqual(new Set(browser.claims), new Set([home.id, other.id]));
+  assert.deepEqual([...browser.spaces.keys()], existingIds);
+  assert.deepEqual(legacy.pages, [legacy.source]);
+  assert.equal(home.source.body, '');
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(saved.drafts, oldRecord.drafts);
+  assert.deepEqual(Object.keys(saved.sourceSpaces).sort(), [String(home.id), String(other.id)].sort());
+  assert.notEqual(saved.sourceSpaces[home.id].drafts[next.draft_key].target, saved.sourceSpaces[other.id].drafts[next.draft_key].target);
+});
+
+test('20 drafts retain 20 tabs without exhausting the managed page budget', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Space', 'user');
+  for (let index = 0; index < 20; index++) {
+    const data = browser.data(home, file, 'row-' + index, {media_file: 'live-edit.mp4'});
+    assert.equal(await buildDraft(data), 'DRAFT_USER_EDITING');
+  }
+  assert.equal(browser.spaces.size, 1);
+  assert.equal(home.pages.length, 21);
+  assert.equal(home.pages.filter(p => p.managed).length, 0);
+  assert.equal(home.ownership, 'user');
+});
+
+test('missing, ambiguous, forged, expired and busy sources fail closed', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Space', 'user');
+  const other = browser.addSpace('Other', 'user');
+  await assert.rejects(buildDraft(browser.data(home, file, 'a', {source_nonce: ''})), /刷新/);
+  const duplicated = browser.data(home, file, 'a');
+  other.source.title = home.source.title;
+  await assert.rejects(buildDraft(duplicated), /唯一/);
+  assert.equal(browser.claims.length, 0);
+  other.source.title = '';
+  const stale = browser.data(home, file, 'a');
+  home.source.title = '';
+  await assert.rejects(buildDraft(stale), /没有找到/);
+  assert.equal(browser.claims.length, 0);
+  for (const url of [
+    'https://csdjk.github.io.evil.example/x-picks-preview/',
+    'https://user@csdjk.github.io/x-picks-preview/',
+    'https://csdjk.github.io/another-project/',
+    'https://csdjk.github.io/x-picks-preview/index.html?pick=different',
+    'http://127.0.0.1:18742/?pick=a'
+  ]) {
+    const data = browser.data(home, file, 'a');
+    home.source.href = url;
+    await assert.rejects(buildDraft(data), /核对/);
+    assert.equal(home.pages.length, 1);
+  }
+  home.ownership = 'agent';
+  await assert.rejects(buildDraft(browser.data(home, file, 'a')), /其他任务/);
+  home.ownership = 'user';
+  home.protected = true;
+  await assert.rejects(buildDraft(browser.data(home, file, 'a')), /暂未允许/);
+  assert.equal(browser.spaces.size, 2);
+  assert.equal(home.pages.length, 1);
+  assert.deepEqual(browser.uploads, []);
+  assert.deepEqual(browser.activations, []);
 });

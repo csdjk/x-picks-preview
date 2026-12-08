@@ -560,6 +560,38 @@ function postAttachment(entry) {
   return {path, filename, mime: mimeTypes[extension], video: extension === 'mp4'};
 }
 
+const picksPageTitle = document.title;
+let sourceMarkerTitle;
+let markerTimer;
+const draftGestures = new Map();
+
+function clearSourceMarker() {
+  clearTimeout(markerTimer);
+  if (sourceMarkerTitle && document.title === sourceMarkerTitle) document.title = picksPageTitle;
+  sourceMarkerTitle = undefined;
+}
+
+function markDraftSource(key) {
+  // A second click during an upload should join this tab's request, even after the title resets.
+  const now = Date.now();
+  for (const [id, item] of draftGestures) if (item.until <= now) draftGestures.delete(id);
+  let nonce = draftGestures.get(key)?.nonce;
+  if (!nonce) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    nonce = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+  draftGestures.set(key, {nonce, until: now + 240000});
+  clearTimeout(markerTimer);
+  sourceMarkerTitle = 'X 每日选题 · ' + nonce;
+  document.title = sourceMarkerTitle;
+  markerTimer = setTimeout(clearSourceMarker, 60000);
+  return nonce;
+}
+window.addEventListener('pagehide', clearSourceMarker);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') clearSourceMarker();
+});
+
 function configureCompose(detail, entry, attachment) {
   const compose = detail.querySelector('.compose');
   const web = detail.querySelector('.compose-web');
@@ -574,10 +606,9 @@ function configureCompose(detail, entry, attachment) {
   const downloadLabel = attachment.video ? '下载原片' : '下载附件';
   const webHint = '网页编辑器会预填文案。点「' + downloadLabel + '」可取得需要手动添加的文件。';
   if (/^Win/i.test(navigator.userAgentData?.platform || navigator.platform)) {
-    compose.href = 'xpicks-draft://compose/' + encodeURIComponent(batchDate) + '/' + encodeURIComponent(entry.id)
+    const nativeUrl = 'xpicks-draft://compose/' + encodeURIComponent(batchDate) + '/' + encodeURIComponent(entry.id)
       + '?edition=' + encodeURIComponent(batchEdition);
-    compose.removeAttribute('target');
-    compose.title = '在本机 X 草稿中附上' + (attachment.video ? '原片' : '附件');
+    compose.title = '在当前 Ego Space 的 X 标签中附上' + (attachment.video ? '原片' : '附件');
     let requestedAt = -Infinity;
     compose.addEventListener('click', event => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -586,8 +617,15 @@ function configureCompose(detail, entry, attachment) {
         return;
       }
       requestedAt = performance.now();
+      compose.href = nativeUrl + '&source=' + markDraftSource(nativeUrl);
+      compose.removeAttribute('target');
+      // The default click follows the protocol in this document. Other gestures keep the ordinary web link.
+      setTimeout(() => {
+        compose.href = webUrl;
+        compose.target = '_blank';
+      }, 0);
       web.hidden = false;
-      hint.textContent = '正在打开本机 X 草稿…';
+      hint.textContent = '正在此 Space 的 X 标签中打开草稿…';
       compose.dataset.opening = 'true';
       setTimeout(() => {
         if (!detail.isConnected || performance.now() - requestedAt < 1150) return;
