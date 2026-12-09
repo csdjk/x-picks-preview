@@ -10,7 +10,7 @@ import shutil
 import tempfile
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qsl
 from zipfile import BadZipFile
 
 from batch import validate_archive, validate_manifest
@@ -45,7 +45,7 @@ class PreviewSite:
         stage = Path(tempfile.mkdtemp(prefix="edition-", dir=self.root))
         try:
             batch = validate_archive(archive, stage)
-            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js"):
+            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js"):
                 shutil.copyfile(PROJECT / "site" / asset, stage / asset)
             embed_media_sizes(stage, validate_manifest(batch))
             # Media names contain their SHA-256, so editions can safely share them.
@@ -75,7 +75,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return str(local)
 
     def _api(self):
-        return urlsplit(self.path).path == "/api/regenerate"
+        return urlsplit(self.path).path in {"/api/regenerate", "/api/publish"}
 
     def _authorize(self, write=False):
         # Check Host as well as Origin before touching the local worker.
@@ -116,6 +116,9 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             super().do_GET()
             return
         if self._authorize():
+            if urlsplit(self.path).path == "/api/publish":
+                self._publish_get()
+                return
             try:
                 state = self.server.regenerator.status()
             except (OSError, RuntimeError):
@@ -128,6 +131,9 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         if not self._authorize(write=True):
+            return
+        if urlsplit(self.path).path == "/api/publish":
+            self._publish_post()
             return
         if self.headers.get("X-X-Picks-Action") != "regenerate":
             self._json(403, {"message": "请从选题页点击换一批。"})
@@ -152,6 +158,60 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             state = self.server.regenerator.start(edition)
         except (ValueError, OSError, RuntimeError):
             self._json(503, {"message": "本机选题服务暂时无法启动，请重试。"})
+            return
+        self._json(202 if state["state"] in {"queued", "running"} else 200, state)
+
+    def _publish_get(self):
+        try:
+            query = parse_qsl(urlsplit(self.path).query, keep_blank_values=True, strict_parsing=True, max_num_fields=3)
+            values = dict(query)
+            if len(values) != len(query) or not {"edition", "event"} <= set(values) or set(values) - {"edition", "event", "job_id"}:
+                raise ValueError("发布查询格式无效。")
+            if any(not isinstance(value, str) or not value or len(value) > 160 for value in values.values()):
+                raise ValueError("发布查询格式无效。")
+            state = self.server.publisher.status(values["edition"], values["event"], values.get("job_id"))
+        except ValueError as error:
+            self._json(400, {"message": str(error)[:300] or "选题无效，请刷新后重试。"})
+            return
+        except (OSError, RuntimeError, AttributeError):
+            self._json(503, {"message": "暂时无法读取本机发布任务。"})
+            return
+        self._json(200, state)
+
+    def _publish_post(self):
+        if self.headers.get("X-X-Picks-Action") != "publish":
+            self._json(403, {"message": "请从选题页的发布面板操作。"})
+            return
+        if urlsplit(self.path).query:
+            self._json(400, {"message": "发布请求格式无效。"})
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._json(415, {"message": "发布请求格式错误。"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 20000 or "Transfer-Encoding" in self.headers:
+                raise ValueError("发布请求过大或格式无效。")
+            def unique_object(pairs):
+                obj = {}
+                for key, value in pairs:
+                    if key in obj:
+                        raise ValueError("发布请求含重复字段。")
+                    obj[key] = value
+                return obj
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"), object_pairs_hook=unique_object)
+            except (UnicodeError, json.JSONDecodeError, RecursionError):
+                raise ValueError("发布请求格式无效。") from None
+            if not isinstance(payload, dict):
+                raise ValueError("发布请求格式无效。")
+            state = self.server.publisher.submit(payload)
+        except (UnicodeError, ValueError, TypeError, RecursionError) as error:
+            message = str(error)[:300] if isinstance(error, ValueError) else "发布请求格式无效。"
+            self._json(400, {"message": message or "发布请求格式无效。"})
+            return
+        except (OSError, RuntimeError, AttributeError):
+            self._json(503, {"message": "本机发布服务暂时无法启动，请重试。"})
             return
         self._json(202 if state["state"] in {"queued", "running"} else 200, state)
 
@@ -247,12 +307,14 @@ def main():
         archive = args.archive or latest_archive(PROJECT.parent / "Temp")
         with tempfile.TemporaryDirectory(prefix="x-picks-preview-") as scratch:
             from regenerate import Regenerator
+            from publisher import Publisher
 
             site = PreviewSite(Path(scratch))
             batch = site.activate(archive)
             with ThreadingHTTPServer(("127.0.0.1", args.port), PreviewHandler) as server:
                 server.preview_site = site
                 server.regenerator = Regenerator(PROJECT.parent / "Temp" / "x-picks-regeneration", site.activate)
+                server.publisher = Publisher(PROJECT.parent / "Temp" / "x-picks-publications")
                 print(f"{batch['date']} · {len(batch['items'])} 条 · {archive.name}", flush=True)
                 print(f"http://127.0.0.1:{server.server_port}/", flush=True)
                 server.serve_forever()

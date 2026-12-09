@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { buildDraft } from './x_draft.mjs';
+import { runInNewContext } from 'node:vm';
+import { buildDraft, prepareX, publishX, openWorkspace } from './x_draft.mjs';
 
 function installBrowser(t) {
   const spaces = new Map();
@@ -23,7 +24,7 @@ function installBrowser(t) {
       assert.ok(space.pages.filter(p => p.managed).length < 8, 'managed page budget');
       const label = 'p' + ++space.serial;
       const page = {
-        label, targetId: space.id + '-' + label, href: 'about:blank', title: '', body: '', video: false, managed: true,
+        label, targetId: space.id + '-' + label, href: 'about:blank', title: '', body: '', video: false, managed: true, window: {},
         async url() { return this.href; },
         async goto(url) { this.href = options.login ? 'https://x.com/i/flow/login' : url; },
         async cdp(method) { assert.equal(method, 'Page.bringToFront'); activations.push(this.targetId); },
@@ -39,11 +40,24 @@ function installBrowser(t) {
           }
           if (file === 'live-edit.mp4') this.body = 'User is editing while the upload runs';
         },
-        async evaluate(_, { bindToken }) {
+        async evaluate(fn, args = {}) {
+          if ('nonce' in args && 'key' in args) {
+            const page = this;
+            const document = {
+              get title() { return page.title; },
+              set title(value) { page.title = value; }
+            };
+            // Run the real callback against a minimal DOM, including marker deletion.
+            return runInNewContext('(' + fn.toString() + ')(input)', {
+              window: this.window, document, input: structuredClone(args)
+            });
+          }
+          const { bindToken } = args;
           const available = this.href === 'https://x.com/compose/post';
           if (available && bindToken && !this.body && !this.video && !this.token) this.token = bindToken;
           return { available, token: available ? this.token : undefined, inputs: 1, text: this.body,
-            anyMedia: this.video, video: this.video, canPost: this.video };
+            anyMedia: this.video, video: this.video, canPost: Boolean(this.body),
+            mediaSignature: this.video ? JSON.stringify(['mock.mp4']) : null };
         }
       };
       page.keyboard = { async paste({text}) { page.body = options.afterPaste?.(text) ?? text; } };
@@ -246,4 +260,306 @@ test('missing, ambiguous, forged, expired and busy sources fail closed', async t
   assert.equal(home.pages.length, 1);
   assert.deepEqual(browser.uploads, []);
   assert.deepEqual(browser.activations, []);
+});
+
+
+function markedPublish(browser, space, file, key) {
+  const edition = '2026-12-08T08:00:00+08:00';
+  const data = browser.data(space, file, key, {
+    text: 'Original action for ' + key,
+    draft_key: '2026-12-08/' + key + '/' + edition,
+    source_key: 'publish:' + edition + '/' + key,
+    media_file: null,
+    mime: null
+  });
+  space.source.window.__xPicksSource = {
+    nonce: data.source_nonce, key: data.source_key, expires: Date.now() + 60_000,
+    title: 'X 每日选题'
+  };
+  return data;
+}
+
+test('bound publishing marker keeps the original intent when the reader switches picks', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Current Space', 'user');
+  const data = markedPublish(browser, home, file, 'original');
+  home.source.href = 'https://csdjk.github.io/x-picks-preview/index.html?pick=next-pick';
+  assert.equal(await buildDraft(data), 'DRAFT_READY');
+  assert.equal(home.pages.length, 2);
+  assert.equal(home.pages[1].body, 'Original action for original');
+  assert.equal(home.source.href, 'https://csdjk.github.io/x-picks-preview/index.html?pick=next-pick');
+  assert.equal(home.source.title, 'X 每日选题');
+  assert.equal(home.source.window.__xPicksSource, undefined);
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(saved.sourceSpaces[home.id].drafts[data.draft_key].target, home.pages[1].targetId);
+  assert.equal(Object.keys(saved.sourceSpaces[home.id].drafts).length, 1);
+  assert.deepEqual(browser.claims, [home.id]);
+  assert.deepEqual(browser.uploads, []);
+
+  // A copied title cannot replay a consumed marker or create another draft.
+  home.source.title = 'X 每日选题 · ' + data.source_nonce;
+  await assert.rejects(buildDraft(data), /过期/);
+  assert.equal(home.pages.length, 2);
+  assert.equal(home.pages[1].body, data.text);
+});
+
+test('local managed source tab can verify its marker after the visible pick changes', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Local Space', 'user');
+  const data = markedPublish(browser, home, file, 'original');
+  home.source.managed = true;
+  home.source.href = 'http://127.0.0.1:18741/?pick=another-pick';
+  const opened = await openWorkspace(data);
+  assert.equal(opened.state.id, home.id);
+  assert.equal(home.source.title, 'X 每日选题');
+  assert.equal(home.source.window.__xPicksSource, undefined);
+  assert.equal(home.pages.length, 1, 'Verifying the source cannot open a page');
+  await opened.task.handOff();
+});
+
+test('missing, expired or mismatched DOM markers cannot prepare or persist a draft', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Source Space', 'user');
+  for (const variant of ['missing', 'expired', 'wrong-key', 'wrong-nonce', 'missing-expiry']) {
+    const data = markedPublish(browser, home, file, 'original');
+    const marker = home.source.window.__xPicksSource;
+    if (variant === 'missing') delete home.source.window.__xPicksSource;
+    if (variant === 'expired') marker.expires = Date.now() - 1;
+    if (variant === 'wrong-key') marker.key = 'publish:2026-12-08T08:00:00+08:00/different';
+    if (variant === 'wrong-nonce') marker.nonce = 'f'.repeat(32);
+    if (variant === 'missing-expiry') delete marker.expires;
+    const title = home.source.title;
+    await assert.rejects(buildDraft(data), /过期/, variant);
+    assert.equal(home.pages.length, 1, variant + ' must not create a composer');
+    assert.equal(home.source.title, title, variant + ' must not consume another action');
+    assert.equal(home.ownership, 'agentDelegatedToUser');
+  }
+  assert.deepEqual(browser.uploads, []);
+  assert.deepEqual(browser.activations, []);
+  await assert.rejects(readFile(file), {code: 'ENOENT'});
+});
+
+test('a valid DOM marker cannot authorize a foreign origin or a different application path', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Source Space', 'user');
+  for (const url of [
+    'https://evil.example/x-picks-preview/',
+    'https://csdjk.github.io.evil.example/x-picks-preview/',
+    'https://user@csdjk.github.io/x-picks-preview/',
+    'https://csdjk.github.io/another-project/?pick=original',
+    'http://127.0.0.1:18742/?pick=original',
+    'http://localhost:18741/not-the-workbench/'
+  ]) {
+    const data = markedPublish(browser, home, file, 'original');
+    home.source.href = url;
+    const marker = home.source.window.__xPicksSource;
+    await assert.rejects(buildDraft(data), /核对/, url);
+    assert.equal(home.pages.length, 1, url);
+    assert.equal(home.source.window.__xPicksSource, marker, 'The foreign page marker must remain untouched');
+  }
+  assert.deepEqual(browser.uploads, []);
+  assert.deepEqual(browser.activations, []);
+});
+
+test('ambiguous marked sources fail closed both across Spaces and within one Space', async t => {
+  const browser = installBrowser(t);
+  const file = await localFile(t);
+  const home = browser.addSpace('Source Space', 'user');
+  const other = browser.addSpace('Other Space', 'user');
+  const data = markedPublish(browser, home, file, 'original');
+  other.source.href = home.source.href;
+  other.source.title = home.source.title;
+  other.source.window.__xPicksSource = structuredClone(home.source.window.__xPicksSource);
+  await assert.rejects(buildDraft(data), /唯一/);
+  assert.deepEqual(browser.claims, []);
+  assert.equal(home.pages.length, 1);
+  assert.equal(other.pages.length, 1);
+
+  other.source.title = '';
+  const duplicate = await home.task.newPage();
+  duplicate.href = home.source.href;
+  duplicate.title = home.source.title;
+  duplicate.window.__xPicksSource = structuredClone(home.source.window.__xPicksSource);
+  await assert.rejects(buildDraft(data), /核对/);
+  assert.equal(home.pages.length, 2, 'No composer may be added after an ambiguous source');
+  assert.ok(home.source.window.__xPicksSource);
+  assert.ok(duplicate.window.__xPicksSource);
+  assert.equal(home.ownership, 'agentDelegatedToUser');
+  assert.deepEqual(browser.uploads, []);
+});
+
+function adapterHarness(overrides = {}) {
+  const events = [];
+  const draft = {token: 'owned-editor', target: 'owned-tab'};
+  const page = {
+    href: 'about:blank', body: '', token: undefined, media: null, sent: false, clicks: 0, pastes: 0,
+    async url() { return this.href; },
+    async goto(url) { events.push('goto'); this.href = url; },
+    async waitForSelector() {},
+    async focus() {},
+    async setInputFiles(_, [file]) { events.push('upload'); this.media = file; },
+    async evaluate(fn, args) {
+      if (fn.name === 'watchPostReceipt') { events.push('watch'); this.watchStarted = true; return; }
+      if (fn.name === 'postReceipt') {
+        if (this.receiptError) throw new Error('Connection closed');
+        return {sent: this.sent, url: this.sent ? 'https://x.com/author/status/123456789' : null};
+      }
+      assert.equal(fn.name, 'composerState');
+      const available = this.href === 'https://x.com/compose/post';
+      if (available && args.bindToken && !this.body && !this.media && !this.token) this.token = args.bindToken;
+      return {available, token: available ? this.token : undefined, text: this.body, inputs: 1,
+        anyMedia: Boolean(this.media), image: this.media?.endsWith('.png'), video: this.media?.endsWith('.mp4'),
+        mediaSignature: this.media ? JSON.stringify([this.media]) : null,
+        canPost: Boolean(this.body), busy: false, rejected: Boolean(this.rejected)};
+    },
+    async click(selector) {
+      assert.equal(selector, '[role="dialog"] [data-testid="tweetButton"]');
+      assert.equal(draft.submission_started, true);
+      assert.ok(events.at(-1) === 'saved-started', 'durable marker precedes click');
+      this.clicks++;
+      events.push('click');
+      if (this.clickError) throw new Error('Click response lost');
+      this.sent = true;
+      this.href = 'https://x.com/home';
+    }
+  };
+  page.keyboard = {paste: async ({text}) => { page.pastes++; page.body = text; }};
+  Object.assign(page, overrides);
+  const saveDraft = async () => { events.push(draft.submission_started ? 'saved-started' : 'saved'); };
+  const context = {page, draft, saveDraft};
+  const data = {text: '一份新发现！\n\nhttps://github.com/studio/demo', media_file: null, mime: null,
+    draft_key: '2026-12-09/demo/edition', confirm_publish: true};
+  return {page, draft, context, data, events};
+}
+
+test('shared X adapter prepares a text-only pick without navigating or overwriting another draft', async () => {
+  const h = adapterHarness();
+  assert.deepEqual(await prepareX(h.data, h.context), {state: 'ready'});
+  assert.equal(h.page.body, h.data.text);
+  assert.equal(h.page.media, null);
+  assert.equal(h.draft.ready, true);
+  assert.equal(h.events.filter(e => e === 'upload').length, 0);
+  const pastes = h.page.pastes;
+  h.page.body = 'User changed the text';
+  assert.equal((await prepareX(h.data, h.context)).state, 'user_editing');
+  assert.equal(h.page.body, 'User changed the text');
+  assert.equal(h.page.pastes, pastes);
+  h.page.href = 'https://x.com/other/status/999';
+  assert.equal((await prepareX(h.data, h.context)).state, 'user_editing');
+  assert.equal(h.page.href, 'https://x.com/other/status/999');
+});
+
+test('X publishing persists intent before one click, accepts only new receipt, and never repeats a success', async () => {
+  const h = adapterHarness();
+  assert.equal((await prepareX(h.data, h.context)).state, 'ready');
+  const noConfirmation = await publishX({...h.data, confirm_publish: false}, h.context);
+  assert.equal(noConfirmation.state, 'error');
+  assert.equal(h.page.clicks, 0);
+  const result = await publishX(h.data, h.context);
+  assert.deepEqual(result, {state: 'published', url: 'https://x.com/author/status/123456789'});
+  assert.equal(h.draft.published, true);
+  assert.equal(h.page.clicks, 1);
+  assert.deepEqual(await publishX(h.data, h.context), result);
+  assert.equal(h.page.clicks, 1);
+  const committed = h.events.indexOf('click');
+  assert.equal(h.events[committed - 1], 'saved-started');
+});
+
+test('X attachment fingerprint rejects replacement after preparation', async () => {
+  const h = adapterHarness();
+  const data = {...h.data, media_file: 'approved.mp4', mime: 'video/mp4'};
+  assert.equal((await prepareX(data, h.context)).state, 'ready');
+  assert.ok(h.draft.media_signature);
+  h.page.media = 'different.mp4';
+  assert.equal((await publishX(data, h.context)).state, 'user_editing');
+  assert.equal(h.page.clicks, 0);
+  assert.equal(h.page.media, 'different.mp4');
+  assert.equal((await prepareX(data, h.context)).state, 'user_editing');
+  assert.equal(h.events.filter(e => e === 'upload').length, 1);
+});
+
+test('X lost click receipt remains uncertain and cannot cause duplicate publication', async () => {
+  const h = adapterHarness();
+  await prepareX(h.data, h.context);
+  h.page.clickError = true;
+  assert.equal((await publishX(h.data, h.context)).state, 'uncertain');
+  assert.equal(h.draft.submission_started, true);
+  assert.equal(h.page.clicks, 1);
+  assert.equal((await publishX(h.data, h.context)).state, 'uncertain');
+  assert.equal((await prepareX(h.data, h.context)).state, 'uncertain');
+  assert.equal(h.page.clicks, 1);
+});
+
+test('X failed persistence and a replaced composer cannot publish', async () => {
+  const h = adapterHarness();
+  await prepareX(h.data, h.context);
+  const failing = {...h.context, saveDraft: async () => { throw new Error('disk unavailable'); }};
+  assert.equal((await publishX(h.data, failing)).state, 'error');
+  assert.equal(h.page.clicks, 0);
+  assert.equal(h.draft.submission_started, false);
+  h.page.token = 'some-other-composer';
+  assert.equal((await publishX(h.data, h.context)).state, 'user_editing');
+  assert.equal(h.page.clicks, 0);
+});
+
+test('ready X draft preserves a body that the writer cleared', async () => {
+  const h = adapterHarness();
+  assert.equal((await prepareX(h.data, h.context)).state, 'ready');
+  const pastes = h.page.pastes;
+  h.page.body = '';
+  assert.equal((await prepareX(h.data, h.context)).state, 'user_editing');
+  assert.equal(h.page.body, '');
+  assert.equal(h.page.pastes, pastes);
+  assert.equal((await publishX(h.data, h.context)).state, 'user_editing');
+  assert.equal(h.page.clicks, 0);
+});
+
+test('ready X draft preserves a deliberately removed attachment', async () => {
+  const h = adapterHarness();
+  const data = {...h.data, media_file: 'approved.mp4', mime: 'video/mp4'};
+  assert.equal((await prepareX(data, h.context)).state, 'ready');
+  h.page.media = null;
+  assert.equal((await prepareX(data, h.context)).state, 'user_editing');
+  assert.equal(h.page.media, null);
+  assert.equal(h.events.filter(e => e === 'upload').length, 1);
+  assert.equal((await publishX(data, h.context)).state, 'user_editing');
+  assert.equal(h.page.clicks, 0);
+});
+
+test('text already filled stays protected after an interrupted upload', async () => {
+  const h = adapterHarness({
+    async setInputFiles() { throw new Error('Upload input unavailable'); },
+  });
+  const data = {...h.data, media_file: 'approved.mp4', mime: 'video/mp4'};
+  assert.equal((await prepareX(data, h.context)).state, 'error');
+  assert.equal(h.draft.text_written, true);
+  assert.equal(h.draft.expected_text, data.text);
+  const pastes = h.page.pastes;
+  h.page.body = '';
+  assert.equal((await prepareX(data, h.context)).state, 'user_editing');
+  assert.equal(h.page.body, '');
+  assert.equal(h.page.pastes, pastes);
+});
+
+test('confirmed rejected upload can retry after its failed attachment is removed', async () => {
+  const h = adapterHarness();
+  let attempts = 0;
+  h.page.setInputFiles = async function (_, [file]) {
+    attempts++;
+    this.media = file;
+    this.rejected = attempts === 1;
+  };
+  const data = {...h.data, media_file: 'approved.mp4', mime: 'video/mp4'};
+  assert.equal((await prepareX(data, h.context)).state, 'error');
+  assert.equal(h.draft.upload_failed, true);
+  h.page.media = null;
+  h.page.rejected = false;
+  assert.equal((await prepareX(data, h.context)).state, 'ready');
+  assert.equal(attempts, 2);
+  assert.equal(h.page.pastes, 1);
+  assert.equal(h.draft.upload_failed, false);
 });

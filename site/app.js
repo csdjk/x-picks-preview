@@ -1,4 +1,5 @@
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
+import {mountPublisher} from "./publisher.js?v=1";
 
 const scopeLabels = {game: '游戏与开发', ai: 'AI', github: 'GitHub'};
 const mediaLabels = {image: '图片', video: '视频', gif: 'GIF', text: '纯文本'};
@@ -599,6 +600,7 @@ function clearSourceMarker() {
   clearTimeout(markerTimer);
   if (sourceMarkerTitle && document.title === sourceMarkerTitle) document.title = picksPageTitle;
   sourceMarkerTitle = undefined;
+  delete window.__xPicksSource;
 }
 
 function markDraftSource(key) {
@@ -614,13 +616,11 @@ function markDraftSource(key) {
   clearTimeout(markerTimer);
   sourceMarkerTitle = 'X 每日选题 · ' + nonce;
   document.title = sourceMarkerTitle;
+  window.__xPicksSource = {nonce, key, expires: now + 60000, title: picksPageTitle};
   markerTimer = setTimeout(clearSourceMarker, 60000);
   return nonce;
 }
 window.addEventListener('pagehide', clearSourceMarker);
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') clearSourceMarker();
-});
 
 function configureCompose(detail, entry, attachment) {
   const compose = detail.querySelector('.compose');
@@ -809,6 +809,7 @@ function renderPreview(entry, direction = 0) {
   showReason(detail, entry, references);
   const postFile = postAttachment(entry);
   configureCompose(detail, entry, postFile);
+  mountPublisher(detail, entry, {date: batchDate, edition: batchEdition, markSource: markDraftSource, inform, copyBody});
   if (entry.media) {
     const attachment = entry.media;
     const view = query('.media-view');

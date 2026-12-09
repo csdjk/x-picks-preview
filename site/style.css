@@ -302,3 +302,71 @@ button svg, a svg, summary svg, .section-title svg, .body-head svg { display: bl
   .scope-indicator { display: none; }
   .play-preview::before, .card-icon, .toast { border: 1px solid CanvasText; }
 }
+
+/* Publishing stays with the selected work; each destination keeps its own state. */
+.publish-open[aria-expanded=true], .publish-open[aria-expanded=true]:hover { color: var(--muted); background: var(--control); border-color: var(--line); }
+.publish-open[data-state=running]::after { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.publish-panel { margin: 0 0 18px; padding: clamp(13px, 1.6cqw, 20px); border: 1px solid var(--accent-line); border-radius: 12px; background: #141318; min-width: 0; }
+.publish-heading, .publish-selection, .publish-edit-head, .publish-footer, .publish-result-heading, .publish-result-controls { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.publish-heading { margin-bottom: 12px; }
+.publish-heading h3 { font-size: 14px; font-weight: 640; }
+.publish-media { color: var(--quiet); font-size: 12px; overflow-wrap: anywhere; }
+.publish-heading .publish-close { margin-left: auto; min-width: 30px; min-height: 30px; padding: 0; font-size: 21px; line-height: 1; font-weight: 400; border-color: transparent; background: transparent; }
+.publish-selection { margin-bottom: 13px; flex-wrap: wrap; }
+.publish-selection > span { margin-right: 2px; color: var(--muted); font-size: 12px; }
+.publish-target-choice { position: relative; cursor: pointer; }
+.publish-target { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.publish-target-choice > span { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 12px; background: var(--control); }
+.publish-target-choice > span::before { content: ''; width: 11px; height: 11px; border: 1px solid var(--line-strong); border-radius: 3px; }
+.publish-target:checked + span { color: var(--accent); border-color: var(--accent-line); background: var(--accent-wash); }
+.publish-target:checked + span::before { background: var(--accent); border-color: var(--accent); box-shadow: inset 0 0 0 2px var(--accent-wash); }
+.publish-target:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 3px; }
+.publish-target:disabled + span { cursor: default; }
+.publish-edit-head { justify-content: space-between; margin: 0 0 8px; min-height: 31px; }
+.publish-tabs { display: flex; align-items: center; gap: 3px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: #0d0c10; }
+.publish-tab { padding: 5px 9px; border: 0; border-radius: 5px; background: transparent; color: var(--quiet); font-size: 12px; }
+.publish-tab[aria-selected=true] { background: #2c2935; color: var(--ink); }
+.publish-edit-head .publish-copy { min-height: 29px; padding: 0 9px; font-weight: 500; }
+.publish-editor { display: grid; gap: 8px; min-width: 0; }
+.publish-field { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 11px; border: 1px solid var(--line); border-radius: 8px; background: #0d0d10; }
+.publish-field:focus-within { border-color: var(--accent-line); outline: 1px solid var(--accent-line); }
+.publish-field input, .publish-field textarea { display: block; width: 100%; min-width: 0; padding: 10px 0; background: transparent; color: var(--ink); border: 0; font: inherit; font-size: 13px; line-height: 1.65; box-shadow: none; }
+.publish-field textarea { min-height: 144px; resize: vertical; max-height: 60vh; }
+.publish-field input:focus-visible, .publish-field textarea:focus-visible { outline: none; }
+.publish-field input:disabled, .publish-field textarea:disabled { color: var(--muted); opacity: 1; }
+.publish-field input::placeholder, .publish-field textarea::placeholder { color: var(--quiet); }
+.publish-title-count { flex: none; color: var(--quiet); font-size: 11px; font-variant-numeric: tabular-nums; }
+.publish-title-count[data-over=true] { color: var(--danger); }
+.publish-tags-field > span { flex: none; color: var(--quiet); font-size: 12px; }
+.publish-notice { margin-top: 10px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.publish-notice[data-error=true] { color: var(--danger); }
+.publish-footer { flex-wrap: wrap; margin-top: 13px; }
+.publish-footer .publish-local { color: var(--accent); font-size: 12px; }
+.publish-results { display: grid; gap: 0; margin-top: 12px; border-top: 1px solid var(--line); }
+.publish-result { padding: 11px 0; border-bottom: 1px solid var(--line); min-width: 0; }
+.publish-result-heading strong { font-size: 12px; font-weight: 620; }
+.publish-result-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.publish-result-state::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.publish-result[data-state=published] .publish-result-state, .publish-result[data-state=ready] .publish-result-state { color: #a6d7b1; }
+.publish-result:is([data-state=error], [data-state=login], [data-state=uncertain], [data-state=user_editing]) .publish-result-state { color: #e1c39b; }
+.publish-result p { margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.publish-result-controls { flex-wrap: wrap; margin-top: 7px; }
+.publish-result-controls:not(:has(:not([hidden]))) { display: none; }
+.publish-result-controls .secondary { min-height: 29px; padding: 0 9px; font-size: 12px; }
+.publish-result-link { color: var(--accent); font-size: 12px; }
+.publish-legacy { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.publish-legacy .handoff { flex-basis: 100%; margin: 0; }
+.publish-legacy .compose-web { color: var(--muted); font-size: 12px; }
+@media (max-width: 800px) {
+  .publish-field input, .publish-field textarea { font-size: 16px; }
+  .publish-footer .publish-submit { flex: 1 1 100%; min-height: 42px; }
+}
+@media (pointer: coarse) {
+  .publish-target-choice > span, .publish-tab, .publish-heading .publish-close, .publish-edit-head .publish-copy, .publish-result-controls .secondary { min-height: 42px; }
+}
+@media (hover: hover) and (pointer: fine) {
+  .publish-target:not(:disabled) + span:hover, .publish-tab:not([aria-selected=true]):hover { background: var(--hover); color: var(--ink); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .publish-target-choice > span { transition: background-color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out); }
+}

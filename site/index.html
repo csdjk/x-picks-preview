@@ -6,9 +6,9 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=17">
+  <link rel="stylesheet" href="style.css?v=18">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=18"></script>
+  <script type="module" src="app.js?v=19"></script>
   <script type="module" src="regenerate.js?v=1"></script>
 </head>
 <body>
@@ -108,14 +108,46 @@
         <h2 class="detail-title" tabindex="-1"></h2>
       </div>
       <div class="action-bar">
-        <a class="compose primary" target="_blank" rel="noopener noreferrer"><span class="compose-label">去 X 发帖</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
-        <button class="share-file primary" type="button" hidden><span class="compose-label">去 X 发帖</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></button>
-        <button class="cancel-share secondary" type="button" hidden>取消准备</button>
-        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+        <button class="publish-open primary" type="button" aria-expanded="false"><span class="publish-open-label">发布</span><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/></svg></button>
         <button class="copy secondary" type="button"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg><span class="copy-label">复制文案</span></button>
         <a class="detail-source" target="_blank" rel="noopener noreferrer" hidden></a>
       </div>
-      <p class="handoff" role="status"></p>
+      <section class="publish-panel" hidden aria-label="发布到平台">
+        <div class="publish-heading"><h3>发布</h3><span class="publish-media"></span><button class="publish-close secondary" type="button" aria-label="收起发布面板" title="收起">×</button></div>
+        <div class="publish-selection" role="group" aria-label="选择发布平台">
+          <span>发布到</span>
+          <label class="publish-target-choice"><input class="publish-target" data-platform="x" type="checkbox" checked><span>X</span></label>
+          <label class="publish-target-choice"><input class="publish-target" data-platform="xhs" type="checkbox" checked><span>小红书</span></label>
+        </div>
+        <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案">
+          <button class="publish-tab" type="button" role="tab" data-platform="x" aria-selected="false" tabindex="-1">X 文案</button>
+          <button class="publish-tab" type="button" role="tab" data-platform="xhs" aria-selected="true">小红书文案</button>
+        </div><button class="publish-copy secondary" type="button">复制</button></div>
+        <div class="publish-editor" data-editor="x" role="tabpanel" aria-label="X 文案" hidden>
+          <label class="publish-field"><span class="sr-only">X 正文</span><textarea data-copy="x-body" rows="6" spellcheck="false" aria-label="X 正文"></textarea></label>
+        </div>
+        <div class="publish-editor" data-editor="xhs" role="tabpanel" aria-label="小红书文案">
+          <label class="publish-field publish-title-field"><span class="sr-only">小红书标题</span><input data-copy="xhs-title" type="text" placeholder="标题" aria-label="小红书标题" spellcheck="false"><span class="publish-title-count" aria-live="polite">0/20</span></label>
+          <label class="publish-field"><span class="sr-only">小红书正文</span><textarea data-copy="xhs-body" rows="6" spellcheck="false" aria-label="小红书正文"></textarea></label>
+          <label class="publish-field publish-tags-field"><span>话题</span><input data-copy="xhs-tags" type="text" placeholder="#游戏开发 #AI" aria-label="小红书话题，使用空格分隔" spellcheck="false"></label>
+        </div>
+        <p class="publish-notice" role="status" aria-live="polite" hidden></p>
+        <div class="publish-results" aria-label="各平台发布状态" aria-live="polite" hidden></div>
+        <div class="publish-footer">
+          <button class="publish-submit primary" type="button">发布到 X 和小红书</button>
+          <button class="publish-prepare secondary" type="button">仅备稿</button>
+          <button class="publish-cancel secondary" type="button" hidden>取消剩余任务</button>
+          <button class="publish-check secondary" type="button" hidden>检查进度</button>
+          <a class="publish-local" hidden>打开本机版 ↗</a>
+        </div>
+        <div class="publish-legacy" hidden>
+          <a class="compose secondary" target="_blank" rel="noopener noreferrer"><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+        <button class="share-file secondary" type="button" hidden><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></button>
+        <button class="cancel-share secondary" type="button" hidden>取消准备</button>
+        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+          <p class="handoff" role="status"></p>
+        </div>
+      </section>
       <div class="review-content">
         <div class="media-block">
           <div class="media-view" hidden></div>

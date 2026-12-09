@@ -1,0 +1,384 @@
+"""Durable, user-triggered publishing jobs for X and Xiaohongshu."""
+import copy
+import hashlib
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import quote
+from zipfile import ZipFile
+
+from batch import EVENT, digest, require, timestamp
+from draft_bridge import ego_browser, find_entry, prepare_request
+from platform_copy import default_copy, validate_copy
+
+PROJECT = Path(__file__).resolve().parents[1]
+PLATFORMS = {"x", "xhs"}
+BUSY = {"queued", "preparing", "publishing"}
+FINAL_LOCK = {"published", "uncertain"}
+STATES = BUSY | FINAL_LOCK | {"ready", "login", "user_editing", "error", "cancelled"}
+RETRYABLE = {"error", "login", "user_editing", "cancelled"}
+MAX_JOB_BYTES = 40000
+
+def atomic_json(file, value):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    pending = file.with_suffix(".tmp")
+    pending.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.replace(pending, file)
+
+def identity(edition, event):
+    require(isinstance(event, str) and EVENT.fullmatch(event), "选题标识无效。")
+    require(isinstance(edition, str) and len(edition) <= 50, "选题版本无效。")
+    return timestamp(edition).date().isoformat()
+
+def job_state(job):
+    values = [item["state"] for item in job["platforms"].values()]
+    if any(state in BUSY for state in values):
+        return "running"
+    if all(state == "published" for state in values):
+        return "completed"
+    if all(state == "ready" for state in values):
+        return "ready"
+    if all(state == "cancelled" for state in values):
+        return "cancelled"
+    return "partial" if any(state in {"ready", "published"} for state in values) else "error"
+
+def public_job(job):
+    return {key: copy.deepcopy(job[key]) for key in ("id", "event", "edition", "intent", "state", "platforms", "updated_at")}
+
+def archive_entry(archives, edition, event):
+    day = identity(edition, event)
+    return find_entry(archives, day, event, edition)[1]
+
+def media_for_job(archives, cache, job):
+    key = (job["edition"][:10], job["event"], job["edition"])
+    link = f"xpicks-draft://compose/{key[0]}/{key[1]}?edition={quote(key[2], safe='')}&source={job['source_nonce']}"
+    original = prepare_request(link, archives, cache)
+    archive, entry, assets = find_entry(archives, *key)
+    cover = None
+    media = entry["media"]
+    if media:
+        name = media["path"] if media.get("preview_video") else media.get("poster")
+        if name:
+            target = cache / Path(name).name
+            if not target.is_file() or digest(target) != assets[name]:
+                with ZipFile(archive) as source:
+                    data = source.read(name)
+                require(hashlib.sha256(data).hexdigest() == assets[name], "封面校验失败，请重新准备。")
+                target.write_bytes(data)
+            cover = str(target)
+    result = {}
+    for platform in job["requested"]:
+        part = job["copy"][platform]
+        data = {"text": part["body"], "media_file": original["media_file"], "mime": original["mime"],
+                "cover_file": cover, "draft_key": "/".join(key)}
+        if platform == "xhs":
+            data.update(title=part["title"], tags=part["tags"],
+                        ai_generated=(entry.get("media") or {}).get("ai_generated") is True or entry["id"] == "salesforce-blip3d-chair-pbr-dec07")
+            if not data["media_file"]:
+                data["media_file"] = str(text_card(cache, part))
+                data["mime"] = "image/png"
+            elif data["mime"] == "image/gif":
+                data["media_file"], data["mime"] = compatible_gif(Path(data["media_file"]), cache)
+        result[platform] = data
+    return result
+
+def text_card(cache, part):
+    from PIL import Image, ImageDraw, ImageFont
+    fingerprint = hashlib.sha256(json.dumps(part, ensure_ascii=False).encode()).hexdigest()
+    target = cache / (fingerprint + "-note.png")
+    if target.is_file():
+        return target
+    fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    fontfile = next((p for p in (fonts / "msyh.ttc", fonts / "simhei.ttf") if p.is_file()), None)
+    require(fontfile, "本机缺少中文字体，暂时无法生成图文封面。")
+    canvas = Image.new("RGB", (1080, 1440), "#101014")
+    draw = ImageDraw.Draw(canvas)
+    heading = ImageFont.truetype(str(fontfile), 64)
+    bodyfont = ImageFont.truetype(str(fontfile), 38)
+    small = ImageFont.truetype(str(fontfile), 27)
+    draw.rounded_rectangle((80, 80, 160, 89), radius=4, fill="#c4b5fd")
+    def wrap(text, font, width):
+        lines, line = [], ""
+        for char in text:
+            if char == "\n":
+                lines.append(line); line = ""; continue
+            if draw.textlength(line + char, font=font) > width:
+                lines.append(line); line = char
+            else:
+                line += char
+        if line:
+            lines.append(line)
+        return lines
+    y = 145
+    for line in wrap(part["title"], heading, 920):
+        draw.text((80, y), line, font=heading, fill="#fafafa"); y += 95
+    y += 65
+    text = re.sub(r"https?://\S+", "", part["body"]).strip()
+    for line in wrap(text, bodyfont, 920)[:15]:
+        draw.text((80, y), line, font=bodyfont, fill="#d1d1d8"); y += 60
+    draw.text((80, 1340), "开发与创作 · 技术分享", font=small, fill="#9d91b8")
+    canvas.save(target)
+    return target
+
+def compatible_gif(source, cache):
+    from PIL import Image
+    with Image.open(source) as picture:
+        animated = getattr(picture, "n_frames", 1) > 1
+        target = cache / (source.stem + ("-xhs.mp4" if animated else "-xhs.png"))
+        if target.is_file() and target.stat().st_size:
+            return str(target), "video/mp4" if animated else "image/png"
+        if not animated:
+            picture.convert("RGB").save(target)
+            return str(target), "image/png"
+    pending = target.with_name(target.stem + "-pending.mp4")
+    try:
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source),
+                        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+                        "-movflags", "+faststart", "-crf", "18", str(pending)],
+                       check=True, capture_output=True, timeout=90,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        os.replace(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return str(target), "video/mp4"
+
+def run_browser(request, notify, root):
+    with tempfile.TemporaryDirectory(prefix="request-", dir=root) as directory:
+        request_file = Path(directory) / "request.json"
+        atomic_json(request_file, request)
+        script = PROJECT / "scripts/publish_browser.mjs"
+        code = "globalThis.xPicksPublishRequest=" + json.dumps(str(request_file)) + "; await import(" + json.dumps(script.as_uri()) + ")"
+        process = subprocess.Popen([str(ego_browser()), "nodejs", "-e", code], cwd=PROJECT,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                                   errors="replace", bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        lines = queue.Queue()
+        def read():
+            for line in process.stdout:
+                lines.put(line)
+            lines.put(None)
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        deadline, finished, result = time.monotonic() + 900, False, None
+        try:
+            while not finished:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("平台处理超时，请核对已打开的草稿。")
+                try:
+                    line = lines.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    finished = True
+                elif "PUBLISH_EVENT " in line:
+                    event = json.loads(line.split("PUBLISH_EVENT ", 1)[1])
+                    notify(event)
+                elif "PUBLISH_RESULT " in line:
+                    result = json.loads(line.split("PUBLISH_RESULT ", 1)[1])
+            process.wait(timeout=5)
+            if isinstance(result, dict) and result.get("error"):
+                raise RuntimeError(str(result["error"])[:300])
+            require(process.returncode == 0 and isinstance(result, dict), "未能确认平台结果，请查看已有草稿。")
+            return result
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.stdout.close()
+
+class Publisher:
+    def __init__(self, root, archives=None, runner=run_browser, loader=archive_entry, materialize=media_for_job):
+        self.root, self.archives = Path(root), Path(archives or PROJECT.parent / "Temp")
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.cache = self.root / "media"
+        self.cache.mkdir(exist_ok=True)
+        self.runner, self.loader, self.materialize = runner, loader, materialize
+        self.lock, self.jobs, self.active = threading.RLock(), {}, None
+        for file in self.root.glob("job-*.json"):
+            try:
+                if file.stat().st_size > MAX_JOB_BYTES:
+                    continue
+                job = json.loads(file.read_text(encoding="utf-8"))
+                if re.fullmatch(r"[a-f0-9]{32}", job.get("id", "")) is None:
+                    continue
+                recovered = False
+                for item in job["platforms"].values():
+                    if item["state"] in BUSY:
+                        recovered = True
+                        interrupted = item["state"] == "publishing"
+                        item.update(state="uncertain" if interrupted else "error",
+                                    message="服务重启，请先核对平台结果。" if interrupted else "准备中断，可以重试。",
+                                    can_retry=not interrupted)
+                job["state"] = job_state(job)
+                self.jobs[job["id"]] = job
+                if recovered:
+                    self._save(job)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+
+    def _save(self, job):
+        job["updated_at"] = time.time()
+        atomic_json(self.root / ("job-" + job["id"] + ".json"), job)
+
+    def _find(self, edition, event, job_id=None):
+        if job_id:
+            require(isinstance(job_id, str) and re.fullmatch(r"[a-f0-9]{32}", job_id), "发布任务无效。")
+            job = self.jobs.get(job_id)
+            require(job and job["edition"] == edition and job["event"] == event, "没有找到这个选题的发布任务。")
+            return job
+        matches = [j for j in self.jobs.values() if j["edition"] == edition and j["event"] == event]
+        return max(matches, key=lambda j:j["updated_at"]) if matches else None
+
+    def status(self, edition, event, job_id=None):
+        identity(edition, event)
+        entry = self.loader(self.archives, edition, event)
+        with self.lock:
+            job = self._find(edition, event, job_id)
+            selected_copy = {**default_copy(entry), **(copy.deepcopy(job["copy"]) if job else {})}
+            media = entry.get("media")
+            return {"entry": {"id": event, "edition": edition, "media": {
+                        "type": "video" if media and (media.get("preview_video") or media["type"] == "video") else ("image" if media else "text"),
+                        "filename": media.get("filename", "") if media else ""}},
+                    "copy": selected_copy, "job": public_job(job) if job else None}
+
+    def submit(self, payload):
+        require(isinstance(payload, dict) and not set(payload) - {"action", "edition", "event", "platforms", "copy", "job_id", "source_nonce"}, "发布请求格式无效。")
+        action, edition, event = (payload.get(k) for k in ("action", "edition", "event"))
+        require(action in {"prepare", "publish", "retry", "open", "cancel"}, "未知的发布操作。")
+        identity(edition, event)
+        platforms = payload.get("platforms", [])
+        require(isinstance(platforms, list) and 1 <= len(platforms) <= 2 and all(isinstance(p, str) and p in PLATFORMS for p in platforms) and len(set(platforms)) == len(platforms), "请选择发布平台。")
+        nonce = payload.get("source_nonce", "")
+        require(isinstance(nonce, str) and re.fullmatch(r"[a-f0-9]{32}", nonce), "请从当前选题页重新操作。")
+        entry = self.loader(self.archives, edition, event)
+        with self.lock:
+            job = self._find(edition, event, payload.get("job_id"))
+            if action in {"retry", "open", "cancel"}:
+                require(job, "请先准备这个选题。")
+            if action == "cancel":
+                atomic_json(self.root / ("cancel-" + job["id"] + ".json"), {"cancel": True})
+                for p, item in job["platforms"].items():
+                    if item["state"] == "queued":
+                        item.update(state="cancelled", message="已取消。", can_retry=True)
+                job["state"] = job_state(job)
+                self._save(job)
+                return public_job(job)
+            if self.active:
+                if job and self.active == job["id"]:
+                    return public_job(job)
+                raise ValueError("另一个选题正在处理，完成后即可发布这一条。")
+            provided = payload.get("copy") if "copy" in payload else None
+            if "copy" not in payload:
+                provided = copy.deepcopy(job["copy"]) if job else {}
+                missing = [p for p in platforms if p not in provided]
+                provided.update(default_copy(entry, missing))
+            content = validate_copy(provided, platforms)
+            if job is None:
+                require(action in {"prepare", "publish"}, "发布任务不存在。")
+                job = {"id": uuid.uuid4().hex, "event": event, "edition": edition, "intent": action,
+                       "state": "queued", "platforms": {}, "copy": {}, "source_nonce": nonce, "updated_at": time.time()}
+                self.jobs[job["id"]] = job
+            targets = []
+            for platform in platforms:
+                previous = job["platforms"].get(platform)
+                if action != "open" and previous and previous["state"] in FINAL_LOCK:
+                    continue
+                if action == "retry" and (not previous or previous["state"] not in RETRYABLE):
+                    continue
+                if action == "open":
+                    require(previous is not None, "此平台还没有准备过草稿。")
+                    targets.append(platform)
+                    continue
+                changed = job["copy"].get(platform) != content[platform]
+                revision = (previous or {}).get("revision", 0) + int(changed)
+                if action == "prepare" and previous and previous["state"] == "ready" and not changed:
+                    continue
+                job["copy"][platform] = content[platform]
+                intent = previous.get("intent", "prepare") if action == "retry" and previous else action
+                job["platforms"][platform] = {"state": "queued", "message": "正在准备…", "can_retry": False,
+                                              "revision": revision, "intent": intent}
+                targets.append(platform)
+            if not targets:
+                return public_job(job)
+            if action != "open":
+                job["intent"] = "publish" if any(job["platforms"][p].get("intent") == "publish" for p in targets) else "prepare"
+            job["source_nonce"], job["requested"] = nonce, targets
+            job["state"] = "queued"
+            self._save(job)
+            (self.root / ("cancel-" + job["id"] + ".json")).unlink(missing_ok=True)
+            self.active = job["id"]
+            snapshot = copy.deepcopy(job)
+            thread = threading.Thread(target=self._execute, args=(snapshot, action), daemon=True)
+            thread.start()
+            return public_job(job)
+
+    def _execute(self, snapshot, action):
+        ident = snapshot["id"]
+        def progress(event):
+            platform, state = event.get("platform"), event.get("state")
+            if platform not in snapshot["requested"] or state not in STATES:
+                return
+            with self.lock:
+                job = self.jobs[ident]
+                previous = job["platforms"][platform]
+                if previous["state"] in FINAL_LOCK and state != previous["state"]:
+                    return
+                previous.update(state=state, message=str(event.get("message", ""))[:300], can_retry=state in RETRYABLE)
+                url = event.get("url")
+                if isinstance(url, str) and re.fullmatch(r"https://(?:x\.com|www\.xiaohongshu\.com|creator\.xiaohongshu\.com)/[^\s]*", url):
+                    previous["url"] = url
+                job["state"] = job_state(job)
+                self._save(job)
+        try:
+            with self.lock:
+                self.jobs[ident]["state"] = "running"
+                self._save(self.jobs[ident])
+            # An unopened, unsubmitted draft can be restored from verified cached media.
+            # Opening a submitted result needs no media and must never prepare or submit again.
+            needs_media = action != "open" or any(snapshot["platforms"][p]["state"] not in FINAL_LOCK for p in snapshot["requested"])
+            media = self.materialize(self.archives, self.cache, snapshot) if needs_media else {
+                p: {"text": snapshot["copy"][p]["body"], **({"title": snapshot["copy"][p]["title"], "tags": snapshot["copy"][p]["tags"]} if p == "xhs" else {})} for p in snapshot["requested"]}
+            request = {"action": "open" if action == "open" else snapshot["intent"],
+                       "source_nonce": snapshot["source_nonce"],
+                       "source_key": "publish:" + snapshot["edition"] + "/" + snapshot["event"], "workspace_file": str(self.root / "workspace.json"),
+                       "cancel_file": str(self.root / ("cancel-" + ident + ".json")),
+                       "draft_key": "/".join((snapshot["edition"][:10], snapshot["event"], snapshot["edition"], ident)),
+                       "platforms": snapshot["requested"], "copy": media,
+                       "actions": {p: ("open" if action == "open" else snapshot["platforms"][p].get("intent", "prepare")) for p in snapshot["requested"]},
+                       "revisions": {p:snapshot["platforms"][p].get("revision", 0) for p in snapshot["requested"]},
+                       "activate": action == "open", "confirm_publish": action != "open" and snapshot["intent"] == "publish"}
+            result = self.runner(request, progress, self.root)
+            for p, item in result.get("platforms", {}).items():
+                progress({"platform": p, **item})
+        except Exception as error:
+            with self.lock:
+                for p in snapshot["requested"]:
+                    item = self.jobs[ident]["platforms"][p]
+                    if action == "open":
+                        item["message"] = str(error)[:300]
+                        continue
+                    if item["state"] in FINAL_LOCK | {"cancelled"}:
+                        continue
+                    uncertain = item["state"] == "publishing"
+                    item.update(state="uncertain" if uncertain else "error",
+                                message="发布结果待核对，请打开平台查看。" if uncertain else str(error)[:300],
+                                can_retry=not uncertain)
+        finally:
+            with self.lock:
+                job = self.jobs[ident]
+                if action != "open":
+                    for p in snapshot["requested"]:
+                        item = job["platforms"][p]
+                        if item["state"] in BUSY:
+                            uncertain = item["state"] == "publishing"
+                            item.update(state="uncertain" if uncertain else "error", message="没有收到完整的平台结果，请核对后重试。", can_retry=not uncertain)
+                job["state"] = job_state(job)
+                self._save(job)
+                if self.active == ident:
+                    self.active = None

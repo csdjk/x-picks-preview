@@ -2,6 +2,9 @@
 
 import copy
 import hashlib
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,7 +17,7 @@ from unittest.mock import patch
 import regenerate as r
 
 
-def manifest(prefix, when, count=50):
+def manifest(prefix, when, count=50, version=7):
     items = []
     for index in range(count):
         event = f"{prefix}-{index}"
@@ -22,7 +25,11 @@ def manifest(prefix, when, count=50):
         items.append({"id": event, "url": f"https://example.org/works/{event}", "repository": None,
                       "showcase": {"kind": "artwork", "post": f"https://x.com/artist/status/{number}"},
                       "media": {"sha256": hashlib.sha256(event.encode()).hexdigest()}})
-    return {"version": 6, "date": when.date().isoformat(), "updated_at": when.isoformat(), "items": items}
+    if version >= 7:
+        for item in items:
+            item["xhs"] = {"title": "这个画面有新发现！", "body": "动作一变，效果也跟着变！", "tags": []}
+            item["media"]["ai_generated"] = False
+    return {"version": version, "date": when.date().isoformat(), "updated_at": when.isoformat(), "items": items}
 
 
 def wait(service, states):
@@ -43,7 +50,7 @@ class RegenerationTests(unittest.TestCase):
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.directory = self.root / "x-picks-regeneration"
         now = datetime.now(r.BEIJING)
-        self.base = manifest("first", now - timedelta(minutes=10), count=20)
+        self.base = manifest("first", now - timedelta(minutes=10), count=20, version=6)
         self.new = manifest("next", now)
         self.stamp = self.base["updated_at"]
         self.remote = (self.base, {"removed": [], "sha256": "a" * 64})
@@ -265,6 +272,13 @@ class RegenerationTests(unittest.TestCase):
             with self.subTest(count=count), self.assertRaisesRegex(ValueError, "50"):
                 r.check_new(incomplete, set(), [], self.stamp)
 
+    def test_new_runs_require_v7_even_though_v6_history_is_retained(self):
+        self.assertEqual(self.base["version"], 6)
+        old_format = copy.deepcopy(self.new)
+        old_format["version"] = 6
+        with self.assertRaisesRegex(ValueError, "v7"):
+            r.check_new(old_format, set(), set(), self.stamp)
+
     def test_overlapping_identity_history_and_intra_batch(self):
         first = self.base["items"][0]
         first["repository"] = {"url": "https://github.com/Acme/Glow"}
@@ -287,6 +301,45 @@ class RegenerationTests(unittest.TestCase):
         r.check_new(self.new, history, [], self.stamp)
         self.assertFalse(r.project_key("https://github.com/Alice"))
         self.assertFalse(r.project_key("https://00gamedevs.com/en/"))
+
+
+
+
+class ResearchToolsTests(unittest.TestCase):
+    def test_research_brief_and_copied_tools_support_dual_platform_batches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace, skill, job, work = (root / name for name in ("workspace", "skill", "job", "work"))
+            workspace.mkdir()
+            (skill / "scripts").mkdir(parents=True)
+            job.mkdir()
+            sqlite3.connect(workspace / "发布记录.sqlite3").close()
+            (skill / "SKILL.md").write_text("# 本轮采集要求", encoding="utf-8")
+            for name in ("discover.py", "pool.py", "noon.py", "schedule.py"):
+                (skill / "scripts" / name).write_text("# copied fixture\n", encoding="utf-8")
+            prompts = []
+
+            def deliver(directory, log, python, prompt):
+                prompts.append(prompt)
+                (directory / "selection.json").write_text("{}", encoding="utf-8")
+
+            with patch.object(r, "WORKSPACE", workspace), patch.object(r, "SKILL", skill), \
+                 patch("selection_python.research_python", return_value=Path(sys.executable)), \
+                 patch.object(r, "run_codex", side_effect=deliver):
+                r.research(work, job, {("event", "old-work")}, {})
+            brief = prompts[0]
+            for required in ("50", "xhs={title,body,tags}", "media.ai_generated", "UTF-16", "1000", "GitHub", "全程只备稿，不发布"):
+                self.assertIn(required, brief)
+            tools = work / ".selection-tools" / "project"
+            code = (
+                "import sys\n"
+                "sys.path.insert(0, " + repr(str(tools)) + ")\n"
+                "import batch, platform_copy, feedback_rules, visual_review, media_identity\n"
+                "assert batch.DAILY_TARGET == 50\n"
+                "assert str(batch.__file__).startswith(" + repr(str(tools)) + ")\n"
+            )
+            imported = subprocess.run([sys.executable, "-B", "-I", "-c", code], cwd=work, capture_output=True, text=True)
+            self.assertEqual(imported.returncode, 0, imported.stderr)
 
 
 if __name__ == "__main__":

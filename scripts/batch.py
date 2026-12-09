@@ -18,6 +18,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
+from platform_copy import validate_xhs
+
 BEIJING = timezone(timedelta(hours=8))
 DAILY_TARGET = 50
 MAX_SITE_BYTES = 900 * 1024 ** 2
@@ -193,7 +195,7 @@ def validate_manifest(batch):
     require(isinstance(batch["date"], str), "清单日期须使用 YYYY-MM-DD 格式")
     day = date.fromisoformat(batch["date"])
     version = batch["version"]
-    require(type(version) is int and version in {1, 2, 3, 4, 5, 6} and timestamp(batch["updated_at"]).date() == day,
+    require(type(version) is int and version in {1, 2, 3, 4, 5, 6, 7} and timestamp(batch["updated_at"]).date() == day,
             "清单版本或日期不匹配")
     items = batch["items"]
     require(isinstance(items, list) and len(items) <= DAILY_TARGET, f"每期最多 {DAILY_TARGET} 条")
@@ -210,6 +212,8 @@ def validate_manifest(batch):
             fields.add("showcase")
         if version >= 6:
             fields.add("repository")
+        if version >= 7:
+            fields.add("xhs")
         require(isinstance(entry, dict) and set(entry) == fields, "稿件字段不匹配")
         if version >= 4:
             validate_public_reason(entry["public_reason"])
@@ -246,6 +250,12 @@ def validate_manifest(batch):
                 require(sources[0]["url"] == url and sources[0]["kind"] == "official", f"{event} 需先列主来源")
         if version >= 6:
             validate_repository(entry)
+        if version >= 7:
+            xhs = validate_xhs(entry["xhs"])
+            if url:
+                xhs_lines = xhs["body"].splitlines()
+                require(xhs_lines[-1] == url and any(line.strip() for line in xhs_lines[:-1]),
+                        f"{event} 的小红书正文末行须使用同一已核实的主链接")
         asset = entry["media"]
         if version >= 5:
             from visual_review import validate_showcase
@@ -264,6 +274,10 @@ def validate_manifest(batch):
             continue
         require(isinstance(asset, dict), f"{event} 的附件无效")
         required = {"type", "path", "filename", "source", "sha256"}
+        if version >= 7:
+            required.add("ai_generated")
+            require(type(asset.get("ai_generated")) is bool,
+                    f"{event} 须明确记录实际媒体的 ai_generated 布尔值")
         field = companion_field(asset.get("type"))
         optional = {field} if field and version >= 3 else set()
         if version >= 3 and entry["original"] and asset.get("type") == "image":
@@ -498,14 +512,27 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
                 prior = {**prior, "repository": repository}
             entry = posting_entry(entry)
             prior = posting_entry(prior) if prior else None
+            if prior:
+                # Platform copy and disclosure are added after the original work/media audit.
+                # Keep every previously reviewed field in the carry-over comparison.
+                prior = {key: value for key, value in prior.items() if key != "xhs"}
+                if prior.get("media") is not None:
+                    prior["media"] = {key: value for key, value in prior["media"].items()
+                                      if key != "ai_generated"}
             entry["showcase"] = reviewed_showcase(source, candidate, entry, paths, prior)
+            entry["xhs"] = validate_xhs(source.get("xhs"))
+            if media is not None:
+                ai_generated = source["media"].get("ai_generated")
+                require(type(ai_generated) is bool,
+                        f"{event} 须核实附件并明确填写 media.ai_generated，不能按选题分类推断")
+                media["ai_generated"] = ai_generated
             items.append(entry)
     def ranking(entry):
         return rank(entry, priority(entry, rules) if rules else entry["score"])
 
     require(not items or any(item["showcase"]["kind"] != "analysis" for item in items),
             "本期尚无通过视觉核验的作品")
-    batch = {"version": 6, "date": day.isoformat(), "updated_at": spec["updated_at"],
+    batch = {"version": 7, "date": day.isoformat(), "updated_at": spec["updated_at"],
              "items": sorted(items, key=ranking, reverse=True)}
     validate_manifest(batch)
     return batch, paths

@@ -99,7 +99,7 @@ def identities(entry):
 
 
 def check_new(batch, history, removed, base_edition):
-    require(batch["version"] >= 6 and len(batch["items"]) == DAILY_TARGET, f"须提供 {DAILY_TARGET} 条已核验的新选题")
+    require(batch["version"] >= 7 and len(batch["items"]) == DAILY_TARGET, f"须提供 {DAILY_TARGET} 条已核验的新选题（v7 双平台格式）")
     stamp = timestamp(batch["updated_at"])
     now = datetime.now(BEIJING)
     require(timestamp(base_edition) < stamp <= now and stamp.date() == now.date(), "新选题须使用北京时间当天的较新版本")
@@ -281,12 +281,12 @@ def research(work, job, exclusions, rules):
     shutil.copyfile(SKILL / "SKILL.md", references / "SKILL.md")
     for name in ("discover.py", "pool.py", "noon.py", "schedule.py"):
         shutil.copyfile(SKILL / "scripts" / name, sources / name)
-    for name in ("batch.py", "visual_review.py", "media_identity.py"):
+    for name in ("batch.py", "visual_review.py", "media_identity.py", "platform_copy.py", "feedback_rules.py"):
         shutil.copyfile(PROJECT / "scripts" / name, project / name)
     ffmpeg = shutil.which("ffmpeg") or "未发现，请用可用的真实素材核验工具"
     ffprobe = shutil.which("ffprobe") or "未发现"
     browser = shutil.which("ego-browser") or "未发现，请使用可核验的公开来源"
-    prompt = f"""手动再生成独立一期 X 选题。同日旧批已满也要重新选 {DAILY_TARGET} 条。全程只备稿，不发布、排程、创建 GitHub 发行包或修改项目。
+    prompt = f"""手动再生成独立一期 X 与小红书选题。同日旧批已满也要重新选 {DAILY_TARGET} 条。全程只备稿，不发布、排程、创建 GitHub 发行包或修改项目。
 本次实际工作目录为 {work}，每次执行命令先明确切到该绝对路径。Python 可执行文件为 {python}。
 FFmpeg：{ffmpeg}。ffprobe：{ffprobe}。Ego Browser：{browser}。路径有空格时在 PowerShell 使用 & 和单引号执行。
 技能参考副本为 {references / 'SKILL.md'}；在本次工作目录运行 {sources / 'discover.py'}、{sources / 'pool.py'}，
@@ -296,7 +296,12 @@ FFmpeg：{ffmpeg}。ffprobe：{ffprobe}。Ego Browser：{browser}。路径有空
 同一原帖、同一作品和旧素材。另查近 30 天候选/已发。用实际游戏、AI 和 GitHub 频道、作者原帖与一手资源，
 按技能的发现、来源、实际浏览量、画面、分辨率和评分标准核实。优先复用既有选题专用 Ego 后台页，保持用户当前焦点，不新开用户可见的 Space，不触碰发帖草稿；没有合适页面时回读可核验的公开来源并记录访问限制。
 GitHub 项目及有已核实主项目仓库的游戏、AI 作品，文案末行优先 github_repo；非 GitHub 项目优先官网。候选 url/work_match.work_url 保留真实核验入口，不把依赖库、参考仓库或 github.io 网站当作主仓库。
-视觉作品核实原片/封面；按原有规则核查可用纯文字说明的技术突破。{DAILY_TARGET} 条均使用短行中文文案与准确来源，按现有 batch.py build 的 selection 格式，
+视觉作品核实原片/封面；按原有规则核查可用纯文字说明的技术突破。{DAILY_TARGET} 条均使用短行中文文案与准确来源。
+X 正文放在 text 文件；每稿另填 xhs={{title,body,tags}}，独立标题不超过20个UTF-16单位，正文连同追加话题不超过1000单位，最多5个不同话题名称，不带井号。
+两边都写像推荐给朋友的简短分享，惊喜落在可核实的动作、结果或用途上，短行之间空一行。保留作者归属与条件，不虚构亲测、夸大效果或诱导互动。两份正文末行遵循同一GitHub优先规则。
+每个附件显式填写 media.ai_generated 布尔值，只有一手说明或实际模型输出明确证明附件含AI生成内容时才为true，不能从scope=ai或工具界面推断。无法确认须继续核实，保留原素材、画幅、署名和来源证据。
+使用 batch.py build 的 v7 selection 格式；历史v6包可回读，但不能省去新交付的xhs和媒体标记。定时选题、换批与网站部署不授权社交平台发布，只有用户在工具中的明确发布点击才能提交。
+
 清单引用的原片与封面按去重后的实际文件字节累计，总计须小于等于 {MAX_SITE_BYTES - MAX_MANIFEST_BYTES} 字节。
 优先保留原画质、看点完整且精短的演示，在 {DAILY_TARGET} 个名额间统筹容量；超额时用另一件合格作品替换，仍须补足数量。
 把文本、实际媒体和证据写入 {work}，清单的精确输出路径是 {work / 'selection.json'}（最后写入，日期为北京时间今天）。
