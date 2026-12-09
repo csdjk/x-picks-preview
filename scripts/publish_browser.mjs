@@ -1,14 +1,16 @@
 import {readFile, stat} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
-import {openWorkspace, saveWorkspace, keepDrafts, prepareX, publishX} from './x_draft.mjs';
+import {prepareX, publishX} from './x_draft.mjs';
 import {prepareXhs, publishXhs} from './xhs_publish.mjs';
+import {openTaskWorkspace, saveTaskWorkspace, finishTaskWorkspace, cleanupTaskWorkspace, hasTaskControl} from './task_space.mjs';
 
 const originFor = {x: 'https://x.com', xhs: 'https://creator.xiaohongshu.com'};
-const homeFor = {x: 'https://x.com/compose/post', xhs: 'https://creator.xiaohongshu.com/publish/publish?source=official'};
 const reviewFor = {x: 'https://x.com/home', xhs: 'https://creator.xiaohongshu.com/'};
 const methods = {x: {prepare: prepareX, publish: publishX}, xhs: {prepare: prepareXhs, publish: publishXhs}};
 const output = event => console.log('PUBLISH_EVENT ' + JSON.stringify(event));
+const needsUser = report => ['login', 'user_editing', 'uncertain'].includes(report?.state)
+  || /验证码|安全验证|二次验证|登录|手动接管|控制权|user.?control|space.*(?:inactive|unassigned)/i.test(report?.message || '');
 
 async function cancelled(filename) {
   try { return JSON.parse(await readFile(filename, 'utf8')).cancel === true; }
@@ -29,7 +31,7 @@ function verifyRequest(data) {
   }
 }
 
-async function selectPage(task, state, data, platform) {
+async function selectPage(task, state, data, platform, save) {
   const key = data.draft_key + '/' + platform + '/' + (data.revisions[platform] || 0);
   const tabs = await task.tabs();
   const previous = state.drafts[key];
@@ -37,88 +39,127 @@ async function selectPage(task, state, data, platform) {
     tab.url.startsWith(originFor[platform] + '/') || (platform === 'xhs' && tab.url.startsWith('https://www.xiaohongshu.com/'))));
   if (tab) {
     const page = tab.label ? task.page(tab.label) : await task.adopt(tab.page);
-    return {page, draft: previous, saveDraft: () => saveWorkspace(data.workspace_file, state)};
+    return {page, draft: previous, saveDraft: () => save(data.workspace_file, state)};
   }
-  if (data.action !== 'open' && previous?.submission_started) {
-    return {draft: previous, locked: true};
-  }
-  const page = await task.newPage();
+  const submitted = previous?.submission_started || previous?.published;
+  if (data.action !== 'open' && submitted) return {draft: previous, locked: true};
+  const used = new Set(Object.values(state.drafts).map(draft => draft.target));
+  const blank = tabs.find(tab => tab.label && tab.openedBy === 'agent' && tab.url === 'about:blank' && !used.has(tab.targetId));
+  const page = blank ? task.page(blank.label) : await task.newPage();
   const target = (await task.tabs()).find(tab => tab.label === page.label)?.targetId;
   if (!target) throw new Error('没有找到平台编辑标签页。');
-  const draft = previous?.submission_started ? {...previous, target}
-    : {target, token: randomUUID(), ready: false};
+  const draft = submitted ? {...previous, target} : {target, token: randomUUID(), ready: false};
   state.drafts[key] = draft;
-  await saveWorkspace(data.workspace_file, state);
-  return {page, draft, created: true, saveDraft: () => saveWorkspace(data.workspace_file, state)};
+  await save(data.workspace_file, state);
+  return {page, draft, created: true, saveDraft: () => save(data.workspace_file, state)};
 }
 
-export async function runPublish(data, {workspace = openWorkspace, adapters = methods, complete = keepDrafts, emit = output} = {}) {
+export async function runPublish(data, {
+  workspace = openTaskWorkspace, adapters = methods, complete = finishTaskWorkspace,
+  save = saveTaskWorkspace, control = hasTaskControl, emit = output,
+} = {}) {
   verifyRequest(data);
   if (await cancelled(data.cancel_file)) {
     return {platforms: Object.fromEntries(data.platforms.map(p => [p, {state:'cancelled', message:'已取消。'}]))};
   }
   const {task, state} = await workspace(data);
   const result = {platforms:{}};
-  let failed = false;
+  let manual = data.action === 'open';
+  const report = (platform, value) => {
+    result.platforms[platform] = value;
+    manual ||= needsUser(value);
+    emit({platform, ...value});
+  };
+  const paused = (message = '你已接管任务 Space，完成操作后可继续。') => ({state:'user_editing', message});
+  const retainRemaining = (start, message) => {
+    manual = true;
+    for (const platform of data.platforms.slice(start)) if (!result.platforms[platform]) report(platform, paused(message));
+  };
+  emit({workspace:{state:'running'}});
   try {
-    for (const platform of data.platforms) {
-      if (await cancelled(data.cancel_file)) {
-        result.platforms[platform] = {state:'cancelled', message:'已取消。'};
-        emit({platform, ...result.platforms[platform]});
-        continue;
-      }
+    for (let index = 0; index < data.platforms.length; index++) {
+      const platform = data.platforms[index];
+      if (!await control(state)) { retainRemaining(index); break; }
+      if (await cancelled(data.cancel_file)) { report(platform, {state:'cancelled', message:'已取消。'}); continue; }
       let context;
       try {
-        context = await selectPage(task, state, data, platform);
+        context = await selectPage(task, state, data, platform, save);
         const intent = data.actions[platform];
         const part = {...data.copy[platform], draft_key: data.draft_key,
           confirm_publish: intent === 'publish' && data.confirm_publish === true};
         if (data.action === 'open') {
           if (context.created && !context.draft.submission_started && !context.draft.published) {
             emit({platform, state:'preparing', message:'正在恢复草稿…'});
-            result.platforms[platform] = await adapters[platform].prepare({...part, confirm_publish:false}, context);
-            emit({platform, ...result.platforms[platform]});
+            const value = await adapters[platform].prepare({...part, confirm_publish:false}, context);
+            report(platform, value);
+            if (needsUser(value)) { retainRemaining(index + 1, '请先完成当前平台的操作，再继续。'); break; }
           } else if ((await context.page.url()) === 'about:blank') {
             await context.page.goto(context.draft.url || reviewFor[platform]);
           }
+          if (!await control(state)) { retainRemaining(index); break; }
           await context.page.cdp('Page.bringToFront', {});
           continue;
         }
-        if (context.locked || context.draft.submission_started) {
-          result.platforms[platform] = context.draft.published
-            ? {state:'published', message:'已发布。', url: context.draft.url}
+        if (context.locked || context.draft.submission_started || context.draft.published) {
+          const value = context.draft.published
+            ? {state:'published', message:'已发布。', url:context.draft.url}
             : {state:'uncertain', message:'已经提交过，请先到平台核对结果。', url:context.draft.url};
-          emit({platform, ...result.platforms[platform]});
+          report(platform, value);
+          if (needsUser(value)) { retainRemaining(index + 1, '请先核对当前平台的结果，再继续。'); break; }
           continue;
         }
         emit({platform, state:'preparing', message:'正在上传素材并填写文案…'});
-        let report = await adapters[platform].prepare(part, context);
-        if (report.state === 'ready' && intent === 'publish') {
-          if (await cancelled(data.cancel_file)) {
-            report = {state:'cancelled', message:'已取消发布，草稿已保留。'};
-          } else {
+        let value = await adapters[platform].prepare(part, context);
+        if (needsUser(value)) {
+          report(platform, value);
+          retainRemaining(index + 1, '请先完成当前平台的操作，再继续。');
+          break;
+        }
+        if (!await control(state)) { report(platform, paused()); retainRemaining(index + 1); break; }
+        if (value.state === 'ready' && intent === 'publish') {
+          if (await cancelled(data.cancel_file)) value = {state:'cancelled', message:'已取消发布，草稿已保存。'};
+          else {
             emit({platform, state:'publishing', message:'正在提交发布…'});
-            report = await adapters[platform].publish(part, context);
+            value = await adapters[platform].publish(part, context);
           }
         }
-        result.platforms[platform] = report;
-        emit({platform, ...report});
+        report(platform, value);
+        if (needsUser(value)) { retainRemaining(index + 1, '请先完成当前平台的操作，再继续。'); break; }
+        if (!await control(state)) { retainRemaining(index + 1); break; }
       } catch (error) {
-        failed = true;
         const started = context?.draft?.submission_started;
-        const report = {state:started ? 'uncertain' : 'error',
+        const value = {state:started ? 'uncertain' : 'error',
           message:started ? '发布结果待核对，请打开平台查看。' : (error.message || '平台暂时无法操作，请重试。')};
-        result.platforms[platform] = report;
-        emit({platform, ...report});
+        report(platform, value);
+        if (needsUser(value) || needsUser(error)) { retainRemaining(index + 1, '请先完成当前平台的操作，再继续。'); break; }
+        if (!await control(state)) { retainRemaining(index + 1); break; }
       }
     }
-    if (failed) await task.handOff();
-    else await complete(task);
-    return result;
   } catch (error) {
-    try { await task.handOff(); } catch {}
-    throw error;
+    manual ||= needsUser({message:error.message});
+    for (const platform of data.platforms) if (!result.platforms[platform]) {
+      report(platform, {state:'error', message:error.message || '任务中断，可以重试。'});
+    }
+  } finally {
+    try {
+      result.workspace = await complete(task, state, {
+        mode: manual ? 'handoff' : 'close',
+        reason: manual ? (data.action === 'open' ? '请在任务 Space 中查看草稿。' : '待你在任务 Space 中处理。') : undefined,
+      }) || {state:manual ? 'waiting_user' : 'closed'};
+    } catch {
+      result.workspace = {state:'cleanup_pending', message:'结果已保存，任务 Space 尚未关闭。'};
+    }
+    emit({workspace:result.workspace});
   }
+  return result;
+}
+
+export async function runCleanup(data, {cleanup = cleanupTaskWorkspace} = {}) {
+  if (!data || data.action !== 'cleanup' || data.confirm_publish !== false
+      || !path.isAbsolute(data.workspace_file || '') || typeof data.draft_key !== 'string' || !data.draft_key) {
+    throw new Error('空间清理请求无效。');
+  }
+  return {platforms:{}, workspace:await cleanup(data)};
 }
 
 if (globalThis.xPicksPublishRequest) {
@@ -126,9 +167,10 @@ if (globalThis.xPicksPublishRequest) {
     const filename = globalThis.xPicksPublishRequest;
     if (!path.isAbsolute(filename) || (await stat(filename)).size > 40000) throw new Error('本机发布请求无效。');
     const request = JSON.parse(await readFile(filename, 'utf8'));
-    console.log('PUBLISH_RESULT ' + JSON.stringify(await runPublish(request)));
+    const result = request.action === 'cleanup' ? await runCleanup(request) : await runPublish(request);
+    console.log('PUBLISH_RESULT ' + JSON.stringify(result));
   } catch (error) {
-    console.log('PUBLISH_RESULT ' + JSON.stringify({error: error.message || '无法打开发布工作区。'}));
+    console.log('PUBLISH_RESULT ' + JSON.stringify({error:error.message || '无法打开发布工作区。'}));
     process.exitCode = 1;
   }
 }

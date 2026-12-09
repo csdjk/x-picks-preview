@@ -29,14 +29,23 @@ function usableCopy(value) {
 }
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
 function active(model) {
-  return running.has(model.job?.state) || Object.values(model.job?.platforms || {}).some(value => platformBusy.has(value.state));
+  return running.has(model.job?.state) || model.job?.workspace?.state === 'running'
+    || Object.values(model.job?.platforms || {}).some(value => platformBusy.has(value.state));
+}
+function workspaceNotice(model) {
+  const workspace = model.job?.workspace;
+  if (workspace?.state === 'waiting_user') return workspace.message || '待你在任务 Space 中处理。';
+  if (workspace?.state === 'cleanup_pending') return workspace.message || '临时 Space 清理未完成，任务结果已保留。';
+  if (active(model)) return '正在独立 Space 中处理，完成后自动关闭。';
+  if (workspace?.state === 'closed' && model.job?.state === 'ready') return '草稿已保存，可直接发布。';
+  return '';
 }
 function persist(model) {
   stored[model.key] = {event: model.entry.id, title: model.entry.title, edition: model.edition,
     copy: model.copy, edited: model.edited, selected: model.selected, job: model.job, tab: model.tab};
   const keys = Object.keys(stored);
   for (const key of keys.slice(0, Math.max(0, keys.length - 80))) {
-    if (!running.has(stored[key]?.job?.state)) delete stored[key];
+    if (!active({job: stored[key]?.job})) delete stored[key];
   }
   try { localStorage.setItem(storeKey, JSON.stringify({selection: preferences, records: stored})); } catch {}
 }
@@ -266,7 +275,7 @@ export function mountPublisher(detail, entry, options) {
     const tab = firstTab(model);
     const allDone = model.selected.every(key => model.job?.platforms?.[key]?.state === 'published');
     const hasUncertain = model.selected.some(key => model.job?.platforms?.[key]?.state === 'uncertain');
-    setText(label, busy ? '发布进度' : model.job?.state === 'ready' ? '查看草稿' : model.job ? '发布结果' : '发布');
+    setText(label, busy ? '处理进度' : model.job?.state === 'ready' ? '继续发布' : model.job ? '发布结果' : '发布');
     opener.dataset.state = busy ? 'running' : model.job?.state || 'idle';
     for (const target of detail.querySelectorAll('.publish-target')) {
       const key = target.dataset.platform;
@@ -292,10 +301,10 @@ export function mountPublisher(detail, entry, options) {
     setText(query('.publish-title-count'), titleLength + '/20');
     query('.publish-title-count').dataset.over = String(titleLength > 20);
     const invalid = invalidCopy(model);
-    setText(notice, model.message || (model.loading ? '正在读取文案与发布进度…' : invalid));
+    setText(notice, model.message || (model.loading ? '正在读取文案与发布进度…' : invalid || workspaceNotice(model)));
     notice.hidden = !notice.textContent;
     notice.dataset.error = String(Boolean(model.disconnected || invalid && model.copy));
-    check.hidden = !model.disconnected && !model.recover;
+    check.hidden = !model.disconnected && !model.recover && model.job?.workspace?.state !== 'cleanup_pending';
     check.disabled = model.pending || model.loading;
     local.hidden = !model.disconnected || localHost;
     legacy.hidden = !model.disconnected;
@@ -306,7 +315,7 @@ export function mountPublisher(detail, entry, options) {
     if (hasUncertain && !selected.length && !allDone) main.textContent = '请先核对平台结果';
     prepare.disabled = locked || unavailable || Boolean(invalid) || !selected.length;
     prepare.hidden = allDone || hasUncertain && !selected.length;
-    cancel.hidden = !busy;
+    cancel.hidden = !busy || !Object.values(model.job?.platforms || {}).some(report => platformBusy.has(report.state));
     cancel.disabled = model.pending || !model.job?.id;
     results.hidden = !model.job;
     for (const [key, row] of Object.entries(rows)) {
@@ -322,7 +331,7 @@ export function mountPublisher(detail, entry, options) {
       setText(row.retry, report.intent === 'prepare' ? '重试备稿' : report.intent === 'publish' ? '重试发布' : '重试');
       row.open.hidden = !['ready', 'login', 'user_editing', 'uncertain'].includes(report.state);
       row.open.disabled = model.pending || busy;
-      setText(row.open, report.state === 'login' ? '去登录' : report.state === 'uncertain' ? '去核对' : '打开草稿');
+      setText(row.open, report.state === 'login' ? '去登录' : report.state === 'uncertain' ? '去核对' : '在平台查看');
       const url = safeURL(report.url);
       row.link.hidden = report.state !== 'published' || !url;
       if (url) row.link.href = url;
@@ -422,7 +431,7 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 for (const value of Object.values(stored)) {
-  if (!value || !running.has(value.job?.state) || typeof value.event !== 'string' || typeof value.edition !== 'string') continue;
+  if (!value || !active({job: value.job}) || typeof value.event !== 'string' || typeof value.edition !== 'string') continue;
   const model = makeModel({id: value.event, title: value.title || ''}, value.edition);
   fetchState(model);
 }

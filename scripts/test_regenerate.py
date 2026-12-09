@@ -330,6 +330,11 @@ class ResearchToolsTests(unittest.TestCase):
             brief = prompts[0]
             for required in ("50", "xhs={title,body,tags}", "media.ai_generated", "UTF-16", "1000", "GitHub", "全程只备稿，不发布"):
                 self.assertIn(required, brief)
+            for required in ("本任务独立的临时 Ego Space", "记录其 spaceId", "finish({keep: []})",
+                             "不得凭名称或遍历结果清理其他 Space", "handOff", "当前任务仍未完成"):
+                self.assertIn(required, brief)
+            self.assertNotIn("不新开用户可见的 Space", brief)
+            self.assertNotIn("复用既有选题专用 Ego 后台页", brief)
             tools = work / ".selection-tools" / "project"
             code = (
                 "import sys\n"

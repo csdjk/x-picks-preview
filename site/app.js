@@ -1,5 +1,5 @@
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
-import {mountPublisher} from "./publisher.js?v=1";
+import {mountPublisher} from "./publisher.js?v=2";
 
 const scopeLabels = {game: '游戏与开发', ai: 'AI', github: 'GitHub'};
 const mediaLabels = {image: '图片', video: '视频', gif: 'GIF', text: '纯文本'};
@@ -637,7 +637,7 @@ function configureCompose(detail, entry, attachment) {
   if (/^Win/i.test(navigator.userAgentData?.platform || navigator.platform)) {
     const nativeUrl = 'xpicks-draft://compose/' + encodeURIComponent(batchDate) + '/' + encodeURIComponent(entry.id)
       + '?edition=' + encodeURIComponent(batchEdition);
-    compose.title = '在当前 Ego Space 的 X 标签中附上' + (attachment.video ? '原片' : '附件');
+    compose.title = '在独立 Space 的 X 编辑器中附上' + (attachment.video ? '原片' : '附件');
     let requestedAt = -Infinity;
     let resetOpening;
     const idleLabel = composeLabel.textContent;

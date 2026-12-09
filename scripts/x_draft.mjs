@@ -1,7 +1,8 @@
-import { readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import {openTaskWorkspace, saveTaskWorkspace, saveSourceWorkspace, finishTaskWorkspace} from './task_space.mjs';
 
 const editorSelector = '[role="dialog"] :is([contenteditable="true"], textarea)[data-testid="tweetTextarea_0"]';
 const fileSelector = '[role="dialog"] input[type="file"][data-testid="fileInput"]';
@@ -92,99 +93,24 @@ function composerState({ editorSelector, fileSelector, bindToken }) {
 
 const loginPage = /^https:\/\/x\.com\/(?:i\/flow\/login|login)(?:[/?#]|$)/;
 
-async function readWorkspace(filename) {
-  try {
-    const record = JSON.parse(await readFile(filename, 'utf8'));
-    return record && typeof record === 'object' && !Array.isArray(record) ? record : {};
-  } catch (error) {
-    if (error.code === 'ENOENT' || error instanceof SyntaxError) return {};
-    throw error;
-  }
-}
+export {openSourceWorkspace as openWorkspace} from './task_space.mjs';
 
 export async function saveWorkspace(filename, state) {
-  // The bridge serializes writes. Legacy dedicated-space records stay untouched.
-  const record = state.record;
-  record.sourceSpaces = { ...record.sourceSpaces, [state.id]: { profileId: state.profileId, drafts: state.drafts } };
-  await writeFile(filename + '.tmp', JSON.stringify(record), 'utf8');
-  await rename(filename + '.tmp', filename);
-}
-
-function selectionPage(url, key, boundMarker = false) {
-  try {
-    const source = new URL(url);
-    if (source.username || source.password) return false;
-    const expectedBase = source.origin === 'https://csdjk.github.io' ? '/x-picks-preview/'
-      : ['http://127.0.0.1:18741', 'http://localhost:18741'].includes(source.origin) ? '/' : null;
-    if (!expectedBase || ![expectedBase, expectedBase + 'index.html'].includes(source.pathname)) return false;
-    if (boundMarker) return true; // The short-lived DOM marker below binds the original selection.
-    const selected = source.searchParams.getAll('pick');
-    return !selected.length || (selected.length === 1 && selected[0] === key.split('/')[1]);
-  } catch {
-    return false;
-  }
-}
-
-export async function openWorkspace(data) {
-  if (typeof data.source_nonce !== 'string' || !/^[a-f0-9]{32}$/.test(data.source_nonce)) {
-    throw new Error('请刷新选题页，再从发布入口重试。');
-  }
-  const title = 'X 每日选题 · ' + data.source_nonce;
-  const deadline = Date.now() + 4000;
-  let source;
-  do {
-    const matches = (await listTaskSpaces()).filter(space => space.recentTabTitles?.includes(title));
-    if (matches.length > 1) throw new Error('无法唯一识别本次点击的选题页，请回到该页重试。');
-    if (matches.length) { source = matches[0]; break; }
-    await sleep(180);
-  } while (Date.now() < deadline);
-  if (!source) throw new Error('没有找到发起点击的 Ego 选题页。请回到选题页重试，或使用 X 网页版。');
-
-  const record = await readWorkspace(data.workspace_file);
-  const previous = record.sourceSpaces?.[source.id];
-  const known = previous && previous.profileId === source.profileId;
-  let task;
-  try {
-    if (source.ownership === 'user') task = await claimTaskSpace(source.id);
-    else if (source.ownership === 'agentDelegatedToUser') task = await takeOverTaskSpace(source.id);
-    else throw new Error('选题页所在空间正由其他任务使用，请稍后重试。');
-  } catch (error) {
-    if (error instanceof Error && /[\u3400-\u9fff]/u.test(error.message)) throw error;
-    throw new Error('Ego 暂未允许操作选题页所在空间，可使用 X 网页版。', {cause: error});
-  }
-  try {
-    const matches = (await task.tabs()).filter(tab => tab.title === title && selectionPage(tab.url, data.draft_key, Boolean(data.source_key)));
-    if (matches.length !== 1) throw new Error('无法核对发起点击的选题页和版本，请从原选题页重试。');
-    if (data.source_key) {
-      const sourceTab = matches[0];
-      const sourcePage = sourceTab.label ? task.page(sourceTab.label) : await task.adopt(sourceTab.page);
-      const bound = await sourcePage.evaluate(({nonce, key}) => {
-        const marker = window.__xPicksSource;
-        if (!marker || marker.nonce !== nonce || marker.key !== key || !(marker.expires > Date.now())) return false;
-        if (document.title === 'X 每日选题 · ' + nonce) document.title = marker.title || 'X 每日选题';
-        delete window.__xPicksSource;
-        return true;
-      }, {nonce: data.source_nonce, key: data.source_key});
-      if (!bound) throw new Error('本次选题操作已过期，请在原页面重试。');
-    }
-    return { task, state: { id: source.id, profileId: source.profileId, record, drafts: known ? previous.drafts || {} : {} } };
-  } catch (error) {
-    try { await task.handOff(); } catch {}
-    throw error;
-  }
+  return state.kind === 'task' ? saveTaskWorkspace(filename, state) : saveSourceWorkspace(filename, state);
 }
 
 async function selectDraftPage(task, state, data) {
   const tabs = await task.tabs();
   const open = new Set(tabs.map(tab => tab.targetId));
   for (const [key, draft] of Object.entries(state.drafts)) {
-    if (!open.has(draft.target)) delete state.drafts[key];
+    if (!open.has(draft.target) && !draft.submission_started && !draft.published) delete state.drafts[key];
   }
   const draft = state.drafts[data.draft_key];
   const tab = draft && tabs.find(item => item.targetId === draft.target
     && /^https:\/\/x\.com\//.test(item.url));
   if (tab) {
     const page = tab.label ? task.page(tab.label) : await task.adopt(tab.page);
+    if (draft.submission_started || draft.published) return {page, draft, review: true};
     if (draft.awaitingLogin && loginPage.test(tab.url)) {
       return { page, draft, login: true };
     }
@@ -192,12 +118,15 @@ async function selectDraftPage(task, state, data) {
     // The writer owns the document after handoff, including any edits or removed attachments.
     if (draft.token && current.token === draft.token) return { page, current, draft };
   }
-  const page = await task.newPage();
+  const reserved = new Set(Object.values(state.drafts).map(draft => draft.target));
+  const blank = tabs.find(tab => tab.label && tab.url === 'about:blank' && !reserved.has(tab.targetId) && tab.openedBy !== 'user' && tab.openedBy !== 'unknown');
+  const page = blank ? task.page(blank.label) : await task.newPage();
   const target = (await task.tabs()).find(item => item.label === page.label)?.targetId;
   if (!target) throw new Error('没有找到新草稿标签页。');
-  state.drafts[data.draft_key] = { target, token: randomUUID(), ready: false };
+  const review = Boolean(draft?.submission_started || draft?.published);
+  state.drafts[data.draft_key] = review ? {...draft, target} : { target, token: randomUUID(), ready: false };
   await saveWorkspace(data.workspace_file, state);
-  return { page, draft: state.drafts[data.draft_key] };
+  return { page, draft: state.drafts[data.draft_key], review };
 }
 
 export async function keepDrafts(task) {
@@ -428,37 +357,42 @@ export async function publishX(data, {page, draft, saveDraft}) {
 }
 
 export async function buildDraft(data) {
-  const {task, state} = await openWorkspace(data);
+  const {task, state} = await openTaskWorkspace(data);
   let draftTarget;
   try {
     const selected = await selectDraftPage(task, state, data);
     const {page, draft} = selected;
     draftTarget = draft.target;
     if (data.activate !== false) await page.cdp('Page.bringToFront', {});
-    if (selected.login) { await task.handOff(); return 'DRAFT_LOGIN'; }
+    if (selected.review) {
+      if (await page.url() === 'about:blank') await page.goto(draft.url || 'https://x.com/home');
+      await finishTaskWorkspace(task, state, {mode:'handoff', reason:'已打开平台，请先核对上次发布结果。'});
+      return 'DRAFT_REOPENED';
+    }
+    if (selected.login) { await finishTaskWorkspace(task, state, {mode:'handoff', reason:'请完成 X 登录后继续。'}); return 'DRAFT_LOGIN'; }
     const expected = plainText(data.text);
     if (selected.current && (draft.ready || (plainText(selected.current.text)
         && plainText(selected.current.text) !== expected))) {
-      await keepDrafts(task);
+      await finishTaskWorkspace(task, state, {mode:'handoff', reason:'草稿已打开，等待你检查或继续编辑。'});
       return 'DRAFT_REOPENED';
     }
     const result = await prepareX(data, {page, draft, legacyResume: true,
       saveDraft: () => saveWorkspace(data.workspace_file, state)});
     if (result.state === 'error') throw new Error(result.message);
-    if (result.state === 'login') { await task.handOff(); return 'DRAFT_LOGIN'; }
-    await keepDrafts(task);
+    if (result.state === 'login') { await finishTaskWorkspace(task, state, {mode:'handoff', reason:'请完成 X 登录后继续。'}); return 'DRAFT_LOGIN'; }
+    await finishTaskWorkspace(task, state, {mode:'handoff', reason:'草稿已打开，等待你检查或继续编辑。'});
     return result.state === 'ready' ? 'DRAFT_READY' : 'DRAFT_USER_EDITING';
   } catch (error) {
     if (draftTarget) {
       try {
         if (!(await listTaskSpaces()).some(space => space.id === state.id)) return 'DRAFT_USER_EDITING';
         if (!(await task.tabs()).some(tab => tab.targetId === draftTarget)) {
-          await keepDrafts(task);
+          await finishTaskWorkspace(task, state, {mode:'handoff', reason:'草稿已打开，等待你检查或继续编辑。'});
           return 'DRAFT_USER_EDITING';
         }
       } catch {}
     }
-    try { await task.handOff(); } catch {}
+    await finishTaskWorkspace(task, state, {mode:'handoff', reason:'草稿需要检查，已保留当前内容。'});
     if (error instanceof Error && /[\u3400-\u9fff]/u.test(error.message)) throw error;
     throw new Error('准备 X 草稿时遇到问题，请检查 Ego 中的草稿。');
   }

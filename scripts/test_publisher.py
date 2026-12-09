@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from platform_copy import default_copy, length, validate_copy, validate_xhs
 from publisher import Publisher
@@ -118,11 +119,11 @@ class PublisherTest(unittest.TestCase):
             for platform in job["requested"]
         }
 
-    def create(self, *handlers, root=None, materialize=None):
+    def create(self, *handlers, root=None, materialize=None, cleaner=None):
         runner = RecordingRunner(*handlers)
         publisher = Publisher(
             root or self.root / "state", runner=runner, loader=self.loader,
-            materialize=materialize or self.materialize,
+            materialize=materialize or self.materialize, cleaner=cleaner,
         )
         self.runners.append(runner)
         self.publishers.append(publisher)
@@ -137,7 +138,7 @@ class PublisherTest(unittest.TestCase):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             with publisher.lock:
-                if publisher.active is None:
+                if publisher.active is None and not publisher.cleanup_guard.locked():
                     return
             time.sleep(0.005)
         self.fail("The fake publishing worker did not finish")
@@ -467,6 +468,331 @@ class PublisherTest(unittest.TestCase):
         self.assertTrue(runner.calls[-1]["activate"])
         self.assertFalse(runner.calls[-1]["confirm_publish"])
         self.assertEqual(self.status(publisher)["job"]["platforms"]["x"]["state"], "ready")
+
+
+    def seed_workspace_job(self, ident, workspace, *, event=EVENT, states=None):
+        states = states or {"x": "published", "xhs": "ready"}
+        job = {
+            "id": ident, "event": event, "edition": EDITION, "intent": "publish",
+            "state": "running" if workspace["state"] == "running" else "partial",
+            "workspace": copy.deepcopy(workspace), "copy": copy.deepcopy(COPY),
+            "source_nonce": SOURCE, "requested": list(states), "updated_at": 1,
+            "platforms": {},
+        }
+        job["copy"]["xhs"]["body"] = "这句手工修改过，要原样保留！"
+        for platform, state in states.items():
+            job["platforms"][platform] = {
+                "state": state, "message": "", "revision": 3,
+                "intent": "publish" if platform == "x" else "prepare",
+                "can_retry": state in {"error", "login", "user_editing", "cancelled"},
+            }
+            if state == "published":
+                job["platforms"][platform]["url"] = URLS[platform]
+        state_root = self.root / "state"
+        state_root.mkdir(exist_ok=True)
+        (state_root / ("job-" + ident + ".json")).write_text(
+            json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        return job
+
+    def assert_cleanup_request(self, value, publisher, ident, event=EVENT):
+        self.assertEqual(value, {
+            "action": "cleanup", "confirm_publish": False,
+            "workspace_file": str(publisher.root / "workspace.json"),
+            "draft_key": "/".join((EDITION[:10], event, EDITION, ident)),
+        })
+
+    def test_workspace_running_is_durable_before_runner_for_new_and_closed_jobs(self):
+        checkpoints = []
+
+        def inspect_before_browser_creation(value, notify, root):
+            ident = value["draft_key"].rsplit("/", 1)[-1]
+            checkpoints.append(json.loads((root / ("job-" + ident + ".json")).read_text(encoding="utf-8")))
+            result = finish(value, notify, root)
+            result["workspace"] = {"state": "closed"}
+            return result
+
+        publisher, runner = self.create(inspect_before_browser_creation, inspect_before_browser_creation)
+        started = publisher.submit(request("prepare"))
+        self.wait_idle(publisher)
+        self.assertEqual(self.status(publisher)["job"]["workspace"]["state"], "closed")
+        publisher.submit(request("publish", include_copy=False, job_id=started["id"]))
+        self.wait_idle(publisher)
+        self.assertEqual(len(checkpoints), 2)
+        for checkpoint in checkpoints:
+            self.assertEqual(checkpoint["id"], started["id"])
+            self.assertEqual(checkpoint["state"], "running")
+            self.assertEqual(checkpoint.get("workspace", {}).get("state"), "running")
+            self.assertEqual(checkpoint["copy"], COPY)
+        self.assertEqual([call["action"] for call in runner.calls], ["prepare", "publish"])
+        self.assertEqual(self.status(publisher)["job"]["state"], "completed")
+
+    def test_cleanup_save_errors_release_active_without_losing_published_locks(self):
+        for fail_at in (1, 2):
+            with self.subTest(failing_save=fail_at):
+                ident = str(fail_at) * 32
+                before = self.seed_workspace_job(ident, {"state": "cleanup_pending"}, states={"x": "published", "xhs": "published"})
+                publisher, runner = self.create()
+                calls, save_count = [], [0]
+                fault = threading.Event()
+
+                def cleaner(value, root):
+                    calls.append(copy.deepcopy(value))
+                    return {"state": "closed"}
+
+                def fail_one_save(job):
+                    save_count[0] += 1
+                    if save_count[0] == fail_at:
+                        fault.set()
+                        raise OSError("Simulated atomic-save contention")
+                    return original_save(job)
+
+                publisher.cleaner = cleaner
+                original_save = publisher._save
+                with patch.object(publisher, "_save", side_effect=fail_one_save):
+                    publisher._kick_cleanup()
+                    self.assertTrue(fault.wait(3))
+                    self.wait_idle(publisher)
+                self.assertIsNone(publisher.active)
+                self.assertFalse(publisher.cleanup_guard.locked())
+                status = self.status(publisher, ident)
+                self.assertEqual(status["job"]["state"], "completed")
+                self.assertEqual(status["job"]["workspace"]["state"], "cleanup_pending")
+                self.assertEqual(status["job"]["platforms"], before["platforms"])
+                self.assertEqual(status["copy"], before["copy"])
+                self.assertEqual(self.persisted(publisher, ident)["platforms"], before["platforms"])
+                for action in ("prepare", "publish", "retry"):
+                    publisher.submit(request(action, include_copy=False, job_id=ident))
+                self.assertEqual(runner.calls, [])
+                # Once storage is writable again, closing can resume without replaying a post.
+                publisher._kick_cleanup()
+                self.wait_idle(publisher)
+                self.assertEqual(self.status(publisher, ident)["job"]["workspace"]["state"], "closed")
+                self.assertEqual(self.persisted(publisher, ident)["platforms"], before["platforms"])
+                self.assertEqual(self.persisted(publisher, ident)["copy"], before["copy"])
+                self.assertEqual(runner.calls, [])
+                self.assertTrue(calls)
+                for value in calls:
+                    self.assert_cleanup_request(value, publisher, ident)
+
+    def test_workspace_progress_stays_running_after_receipts_until_close_result(self):
+        entered, release = self.gate()
+
+        def closing(value, notify, root):
+            notify({"workspace": {
+                "state": "running", "message": "正在关闭任务 Space。",
+                "space_id": "private-task-space", "tab_id": "private-tab",
+            }})
+            for platform in value["platforms"]:
+                notify({"platform": platform, "state": "published", "url": URLS[platform]})
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("Fake close gate timed out")
+            return {"platforms": {}, "workspace": {"state": "closed", "message": "任务 Space 已关闭。"}}
+
+        publisher, runner = self.create(closing)
+        started = publisher.submit(request())
+        self.assertTrue(entered.wait(3))
+        status = self.status(publisher)
+        expected = {"state": "running", "message": "正在关闭任务 Space。"}
+        self.assertEqual(status["job"]["workspace"], expected)
+        self.assertEqual(status["job"]["state"], "running")
+        self.assertTrue(all(item["state"] == "published" for item in status["job"]["platforms"].values()))
+        self.assertEqual(self.persisted(publisher, started["id"])["workspace"], expected)
+        self.assertEqual(publisher.active, started["id"])
+        self.assertEqual(publisher.submit(request())["id"], started["id"])
+        self.assertEqual(len(runner.calls), 1)
+        release.set()
+        self.wait_idle(publisher)
+        final = self.status(publisher)["job"]
+        self.assertEqual(final["state"], "completed")
+        self.assertEqual(final["workspace"], {"state": "closed", "message": "任务 Space 已关闭。"})
+        self.assertEqual(self.persisted(publisher, started["id"])["workspace"], final["workspace"])
+
+    def test_closed_preparation_can_be_opened_for_manual_review_and_survives_restart(self):
+        cleanup_calls = []
+
+        def prepared(value, notify, root):
+            result = finish(value, notify, root)
+            result["workspace"] = {"state": "closed"}
+            return result
+
+        def handoff(value, notify, root):
+            self.assertEqual(value["action"], "open")
+            self.assertFalse(value["confirm_publish"])
+            return {"platforms": {}, "workspace": {"state": "waiting_user", "message": "待你在任务 Space 中处理。"}}
+
+        def cleaner(value, root):
+            cleanup_calls.append(copy.deepcopy(value))
+            return {"state": "closed"}
+
+        publisher, runner = self.create(prepared, handoff, cleaner=cleaner)
+        started = publisher.submit(request("prepare"))
+        self.wait_idle(publisher)
+        ready = self.status(publisher)
+        self.assertEqual(ready["job"]["state"], "ready")
+        self.assertEqual(ready["job"]["workspace"]["state"], "closed")
+        self.assertEqual(ready["copy"], COPY)
+        publisher.submit(request("open", include_copy=False, job_id=started["id"]))
+        self.wait_idle(publisher)
+        waiting = self.status(publisher)
+        self.assertEqual(waiting["job"]["state"], "ready")
+        self.assertEqual(waiting["job"]["workspace"]["state"], "waiting_user")
+        self.assertEqual(waiting["copy"], COPY)
+        self.assertEqual(len(runner.calls), 2)
+        restarted, after_restart = self.create(root=publisher.root, cleaner=cleaner)
+        self.wait_idle(restarted)
+        self.assertEqual(self.status(restarted)["job"]["workspace"], waiting["job"]["workspace"])
+        self.assertEqual(self.status(restarted)["copy"], COPY)
+        self.assertEqual(cleanup_calls, [])
+        self.assertEqual(after_restart.calls, [])
+
+    def test_cleanup_failure_keeps_published_receipts_locked(self):
+        entered, release = self.gate()
+        cleanup_calls = []
+
+        def published(value, notify, root):
+            result = finish(value, notify, root)
+            result["workspace"] = {"state": "cleanup_pending", "message": "自动关闭尚未完成。"}
+            return result
+
+        def unavailable(value, root):
+            cleanup_calls.append(copy.deepcopy(value))
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("Fake cleanup gate timed out")
+            raise ConnectionError("Only the task Space close failed")
+
+        publisher, runner = self.create(published, cleaner=unavailable)
+        started = publisher.submit(request())
+        self.assertTrue(entered.wait(3))
+        self.assertEqual(self.status(publisher)["job"]["state"], "running")
+        release.set()
+        self.wait_idle(publisher)
+        final = self.status(publisher)["job"]
+        self.assertEqual(final["state"], "completed")
+        self.assertEqual(final["workspace"]["state"], "cleanup_pending")
+        self.assert_cleanup_request(cleanup_calls[0], publisher, started["id"])
+        for platform in ("x", "xhs"):
+            self.assertEqual(final["platforms"][platform]["state"], "published")
+            self.assertEqual(final["platforms"][platform]["url"], URLS[platform])
+            self.assertFalse(final["platforms"][platform]["can_retry"])
+        for action in ("retry", "prepare", "publish"):
+            publisher.submit(request(action, job_id=started["id"]))
+            self.wait_idle(publisher)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(len(cleanup_calls), 1)
+        self.assertEqual(self.persisted(publisher, started["id"])["copy"], COPY)
+        self.assertEqual(self.persisted(publisher, started["id"])["workspace"]["state"], "cleanup_pending")
+
+    def test_fake_runner_restart_never_uses_real_cleanup_and_preserves_pending_record(self):
+        ident = "a" * 32
+        before = self.seed_workspace_job(ident, {"state": "running"})
+        with patch("publisher.cleanup_browser", side_effect=AssertionError("Real browser cleanup is forbidden")) as real_cleaner:
+            publisher, runner = self.create()
+            self.wait_idle(publisher)
+            self.assertIsNone(publisher.cleaner)
+            real_cleaner.assert_not_called()
+        result = self.status(publisher, ident)
+        self.assertEqual(result["job"]["workspace"]["state"], "cleanup_pending")
+        self.assertEqual(result["copy"], before["copy"])
+        self.assertEqual(result["job"]["platforms"], before["platforms"])
+        self.assertEqual(result["job"]["intent"], before["intent"])
+        self.assertEqual(self.persisted(publisher, ident)["workspace"]["state"], "cleanup_pending")
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(self.materialized, [])
+
+    def test_restart_cleans_abandoned_spaces_serially_without_replaying_publication(self):
+        originals = {
+            "a" * 32: self.seed_workspace_job("a" * 32, {"state": "running"}),
+            "b" * 32: self.seed_workspace_job("b" * 32, {"state": "cleanup_pending"}, event="another-selection"),
+        }
+        waiting_id = "c" * 32
+        waiting = self.seed_workspace_job(waiting_id, {"state": "waiting_user", "message": "请完成登录。"}, event="manual-login", states={"x": "login"})
+        gates = [self.gate(), self.gate()]
+        cleanup_calls = []
+        call_lock = threading.Lock()
+        concurrency = [0, 0]
+
+        def cleaner(value, root):
+            with call_lock:
+                index = len(cleanup_calls)
+                cleanup_calls.append(copy.deepcopy(value))
+                concurrency[0] += 1
+                concurrency[1] = max(concurrency)
+            try:
+                entered, release = gates[index]
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Fake restart cleanup gate timed out")
+                return {"state": "closed"}
+            finally:
+                with call_lock:
+                    concurrency[0] -= 1
+
+        publisher, runner = self.create(cleaner=cleaner)
+        for index, (entered, release) in enumerate(gates):
+            self.assertTrue(entered.wait(3))
+            value = cleanup_calls[index]
+            ident = value["draft_key"].rsplit("/", 1)[-1]
+            original = originals[ident]
+            self.assert_cleanup_request(value, publisher, ident, original["event"])
+            self.assertEqual(publisher.active, ident)
+            status = publisher.status(EDITION, original["event"], ident)
+            self.assertEqual(status["job"]["state"], "running")
+            self.assertEqual(status["job"]["workspace"]["state"], "running")
+            self.assertEqual(status["copy"], original["copy"])
+            self.assertEqual(status["job"]["platforms"], original["platforms"])
+            with self.assertRaises(ValueError):
+                publisher.submit(request(event="new-selection"))
+            release.set()
+        self.wait_idle(publisher)
+        self.assertEqual(concurrency, [0, 1])
+        self.assertEqual(len(cleanup_calls), 2)
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(self.materialized, [])
+        for ident, before in originals.items():
+            stored = self.persisted(publisher, ident)
+            self.assertEqual(stored["workspace"]["state"], "closed")
+            self.assertEqual(stored["copy"], before["copy"])
+            self.assertEqual(stored["intent"], before["intent"])
+            self.assertEqual(stored["platforms"], before["platforms"])
+        self.assertEqual(self.persisted(publisher, waiting_id), waiting)
+        self.assertEqual(publisher.jobs[waiting_id]["workspace"]["state"], "waiting_user")
+
+    def test_runner_exception_cleans_only_its_task_and_keeps_submission_locks(self):
+        other_id = "d" * 32
+        untouched = self.seed_workspace_job(other_id, {"state": "waiting_user"}, event="other-manual-draft", states={"x": "ready"})
+        cleanup_calls = []
+
+        def disconnected(value, notify, root):
+            notify({"workspace": {"state": "running"}})
+            notify({"platform": "x", "state": "published", "url": URLS["x"]})
+            notify({"platform": "xhs", "state": "publishing"})
+            raise ConnectionError("Disconnected after submission")
+
+        def cleaner(value, root):
+            cleanup_calls.append(copy.deepcopy(value))
+            return {"state": "closed"}
+
+        publisher, runner = self.create(disconnected, cleaner=cleaner)
+        started = publisher.submit(request())
+        self.wait_idle(publisher)
+        self.assertEqual(len(cleanup_calls), 1)
+        self.assert_cleanup_request(cleanup_calls[0], publisher, started["id"])
+        final = self.status(publisher)["job"]
+        self.assertEqual(final["workspace"]["state"], "closed")
+        self.assertEqual(final["platforms"]["x"]["state"], "published")
+        self.assertEqual(final["platforms"]["x"]["url"], URLS["x"])
+        self.assertEqual(final["platforms"]["xhs"]["state"], "uncertain")
+        self.assertFalse(final["platforms"]["x"]["can_retry"])
+        self.assertFalse(final["platforms"]["xhs"]["can_retry"])
+        self.assertEqual(self.persisted(publisher, other_id), untouched)
+        self.assertEqual(self.persisted(publisher, started["id"])["copy"], COPY)
+        for action in ("publish", "retry", "prepare"):
+            publisher.submit(request(action, job_id=started["id"]))
+            self.wait_idle(publisher)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(len(cleanup_calls), 1)
 
 
 class PlatformCopyTest(unittest.TestCase):

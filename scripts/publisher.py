@@ -26,6 +26,7 @@ FINAL_LOCK = {"published", "uncertain"}
 STATES = BUSY | FINAL_LOCK | {"ready", "login", "user_editing", "error", "cancelled"}
 RETRYABLE = {"error", "login", "user_editing", "cancelled"}
 MAX_JOB_BYTES = 40000
+WORKSPACE_STATES = {"running", "closed", "waiting_user", "cleanup_pending"}
 
 def atomic_json(file, value):
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -39,6 +40,8 @@ def identity(edition, event):
     return timestamp(edition).date().isoformat()
 
 def job_state(job):
+    if job.get("workspace", {}).get("state") == "running":
+        return "running"
     values = [item["state"] for item in job["platforms"].values()]
     if any(state in BUSY for state in values):
         return "running"
@@ -50,8 +53,20 @@ def job_state(job):
         return "cancelled"
     return "partial" if any(state in {"ready", "published"} for state in values) else "error"
 
+def workspace_status(value):
+    if not isinstance(value, dict) or value.get("state") not in WORKSPACE_STATES:
+        return None
+    result = {"state": value["state"]}
+    if isinstance(value.get("message"), str) and value["message"]:
+        result["message"] = value["message"][:300]
+    return result
+
 def public_job(job):
-    return {key: copy.deepcopy(job[key]) for key in ("id", "event", "edition", "intent", "state", "platforms", "updated_at")}
+    result = {key: copy.deepcopy(job[key]) for key in ("id", "event", "edition", "intent", "state", "platforms", "updated_at")}
+    workspace = workspace_status(job.get("workspace"))
+    if workspace:
+        result["workspace"] = workspace
+    return result
 
 def archive_entry(archives, edition, event):
     day = identity(edition, event)
@@ -166,7 +181,7 @@ def run_browser(request, notify, root):
             lines.put(None)
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
-        deadline, finished, result = time.monotonic() + 900, False, None
+        deadline, finished, result = time.monotonic() + (60 if request["action"] == "cleanup" else 900), False, None
         try:
             while not finished:
                 if time.monotonic() > deadline:
@@ -192,14 +207,20 @@ def run_browser(request, notify, root):
                 process.terminate()
             process.stdout.close()
 
+def cleanup_browser(request, root):
+    result = run_browser(request, lambda event: None, root)
+    return result.get("workspace")
+
 class Publisher:
-    def __init__(self, root, archives=None, runner=run_browser, loader=archive_entry, materialize=media_for_job):
+    def __init__(self, root, archives=None, runner=run_browser, loader=archive_entry, materialize=media_for_job, cleaner=None):
         self.root, self.archives = Path(root), Path(archives or PROJECT.parent / "Temp")
         self.root.mkdir(parents=True, exist_ok=True)
         self.cache = self.root / "media"
         self.cache.mkdir(exist_ok=True)
         self.runner, self.loader, self.materialize = runner, loader, materialize
+        self.cleaner = cleaner or (cleanup_browser if runner is run_browser else None)
         self.lock, self.jobs, self.active = threading.RLock(), {}, None
+        self.cleanup_guard = threading.Lock()
         for file in self.root.glob("job-*.json"):
             try:
                 if file.stat().st_size > MAX_JOB_BYTES:
@@ -208,6 +229,9 @@ class Publisher:
                 if re.fullmatch(r"[a-f0-9]{32}", job.get("id", "")) is None:
                     continue
                 recovered = False
+                if job.get("workspace", {}).get("state") == "running":
+                    job["workspace"] = {"state": "cleanup_pending", "message": "正在恢复任务收尾。"}
+                    recovered = True
                 for item in job["platforms"].values():
                     if item["state"] in BUSY:
                         recovered = True
@@ -221,6 +245,67 @@ class Publisher:
                     self._save(job)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
+        self._kick_cleanup()
+
+    def _cleanup_request(self, job):
+        return {"action": "cleanup", "confirm_publish": False,
+                "workspace_file": str(self.root / "workspace.json"),
+                "draft_key": "/".join((job["edition"][:10], job["event"], job["edition"], job["id"]))}
+
+    def _clean(self, job):
+        if not self.cleaner:
+            return {"state": "cleanup_pending", "message": "结果已保存，任务 Space 尚未关闭。"}
+        try:
+            status = workspace_status(self.cleaner(self._cleanup_request(job), self.root))
+            if status and status["state"] != "running":
+                return status
+        except Exception:
+            pass
+        return {"state": "cleanup_pending", "message": "结果已保存，任务 Space 尚未关闭。"}
+
+    def _kick_cleanup(self):
+        if not self.cleaner or not self.cleanup_guard.acquire(blocking=False):
+            return
+        with self.lock:
+            pending = [job["id"] for job in self.jobs.values()
+                       if job.get("workspace", {}).get("state") == "cleanup_pending"]
+            if self.active or not pending:
+                self.cleanup_guard.release()
+                return
+        def recover():
+            try:
+                for ident in pending:
+                    claimed = False
+                    try:
+                        with self.lock:
+                            if self.active:
+                                break
+                            job = self.jobs[ident]
+                            if job.get("workspace", {}).get("state") != "cleanup_pending":
+                                continue
+                            self.active, claimed = ident, True
+                            job["workspace"] = {"state": "running", "message": "正在关闭任务 Space。"}
+                            job["state"] = job_state(job)
+                            self._save(job)
+                            snapshot = copy.deepcopy(job)
+                        status = self._clean(snapshot)
+                        with self.lock:
+                            job = self.jobs[ident]
+                            job["workspace"] = status
+                            job["state"] = job_state(job)
+                            self._save(job)
+                    except OSError:
+                        with self.lock:
+                            job = self.jobs[ident]
+                            job["workspace"] = {"state": "cleanup_pending", "message": "收尾记录暂未保存，可稍后检查。"}
+                            job["state"] = job_state(job)
+                    finally:
+                        with self.lock:
+                            if claimed and self.active == ident:
+                                self.active = None
+            finally:
+                self.cleanup_guard.release()
+        threading.Thread(target=recover, name="x-picks-space-cleanup", daemon=True).start()
 
     def _save(self, job):
         job["updated_at"] = time.time()
@@ -321,6 +406,14 @@ class Publisher:
     def _execute(self, snapshot, action):
         ident = snapshot["id"]
         def progress(event):
+            workspace = workspace_status(event.get("workspace"))
+            if workspace:
+                with self.lock:
+                    job = self.jobs[ident]
+                    job["workspace"] = workspace
+                    job["state"] = job_state(job)
+                    self._save(job)
+                return
             platform, state = event.get("platform"), event.get("state")
             if platform not in snapshot["requested"] or state not in STATES:
                 return
@@ -337,6 +430,7 @@ class Publisher:
                 self._save(job)
         try:
             with self.lock:
+                self.jobs[ident]["workspace"] = {"state": "running"}
                 self.jobs[ident]["state"] = "running"
                 self._save(self.jobs[ident])
             # An unopened, unsubmitted draft can be restored from verified cached media.
@@ -356,6 +450,8 @@ class Publisher:
             result = self.runner(request, progress, self.root)
             for p, item in result.get("platforms", {}).items():
                 progress({"platform": p, **item})
+            if result.get("workspace"):
+                progress({"workspace": result["workspace"]})
         except Exception as error:
             with self.lock:
                 for p in snapshot["requested"]:
@@ -369,9 +465,13 @@ class Publisher:
                     item.update(state="uncertain" if uncertain else "error",
                                 message="发布结果待核对，请打开平台查看。" if uncertain else str(error)[:300],
                                 can_retry=not uncertain)
+            if self.cleaner:
+                progress({"workspace": self._clean(snapshot)})
         finally:
             with self.lock:
                 job = self.jobs[ident]
+                if job.get("workspace", {}).get("state") == "running":
+                    job["workspace"] = {"state": "cleanup_pending", "message": "结果已保存，正在检查任务 Space。"}
                 if action != "open":
                     for p in snapshot["requested"]:
                         item = job["platforms"][p]
@@ -379,6 +479,9 @@ class Publisher:
                             uncertain = item["state"] == "publishing"
                             item.update(state="uncertain" if uncertain else "error", message="没有收到完整的平台结果，请核对后重试。", can_retry=not uncertain)
                 job["state"] = job_state(job)
-                self._save(job)
-                if self.active == ident:
-                    self.active = None
+                try:
+                    self._save(job)
+                finally:
+                    if self.active == ident:
+                        self.active = None
+            self._kick_cleanup()
