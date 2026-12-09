@@ -10,7 +10,7 @@ from zipfile import BadZipFile
 
 import requests
 
-from batch import digest, require, validate_archive, validate_manifest
+from batch import DAILY_TARGET, digest, require, validate_archive, validate_manifest
 from moderation import project_batch
 
 REPO = "csdjk/x-picks-preview"
@@ -109,9 +109,9 @@ def matching_site(batch, source_sha=None):
         return False
 
 
-def deploy(archive, wait, expected_count=20):
+def deploy(archive, wait, expected_count=DAILY_TARGET):
     batch = validate_archive(archive)
-    require(0 <= expected_count <= 20 and len(batch["items"]) == expected_count,
+    require(0 <= expected_count <= DAILY_TARGET and len(batch["items"]) == expected_count,
             f"本次要求 {expected_count} 条，导出包实际 {len(batch['items'])} 条。请补齐后发布。")
     sha = digest(archive)
     tag = f"picks-{batch['date']}-{sha[:12]}"
@@ -149,8 +149,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--wait-seconds", type=int, default=300)
-    parser.add_argument("--expected-count", type=int, choices=range(21), default=20, metavar="0..20",
-                        help="每日一期默认须有 20 条；手工重放历史包可指定原件数")
+    parser.add_argument("--expected-count", type=int, choices=range(DAILY_TARGET + 1), default=DAILY_TARGET, metavar=f"0..{DAILY_TARGET}",
+                        help=f"每日一期默认须有 {DAILY_TARGET} 条；手工重放历史包可指定原件数")
     args = parser.parse_args()
     try:
         deploy(args.archive, args.wait_seconds, args.expected_count)

@@ -14,9 +14,9 @@ from unittest.mock import patch
 import regenerate as r
 
 
-def manifest(prefix, when):
+def manifest(prefix, when, count=50):
     items = []
-    for index in range(20):
+    for index in range(count):
         event = f"{prefix}-{index}"
         number = int(hashlib.sha256(event.encode()).hexdigest()[:12], 16)
         items.append({"id": event, "url": f"https://example.org/works/{event}", "repository": None,
@@ -43,7 +43,7 @@ class RegenerationTests(unittest.TestCase):
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.directory = self.root / "x-picks-regeneration"
         now = datetime.now(r.BEIJING)
-        self.base = manifest("first", now - timedelta(minutes=10))
+        self.base = manifest("first", now - timedelta(minutes=10), count=20)
         self.new = manifest("next", now)
         self.stamp = self.base["updated_at"]
         self.remote = (self.base, {"removed": [], "sha256": "a" * 64})
@@ -101,6 +101,7 @@ class RegenerationTests(unittest.TestCase):
         self.assertRegex(self.installed[0].name, r"^x-picks-\d{4}-\d{2}-\d{2}-manual-[a-f0-9]+\.zip$")
         self.assertEqual(self.generate.call_count, 1)
         self.assertEqual(self.deploy.call_count, 1)
+        self.assertEqual(self.deploy.call_args.kwargs["expected_count"], 50)
         self.assertTrue(any("check_copy.py" in str(c) for c in self.steps.call_args_list))
         self.assertTrue(any("check_order.py" in str(c) for c in self.steps.call_args_list))
 
@@ -199,7 +200,7 @@ class RegenerationTests(unittest.TestCase):
         self.assertIn("移除", wait(self.service, {"failed"})["message"])
         self.deploy.assert_not_called()
 
-    def test_repairs_copy_in_place_then_rebuilds_all_twenty(self):
+    def test_repairs_copy_in_place_then_rebuilds_all_fifty(self):
         self.pipeline()
         original = self.steps.side_effect
         copy_attempts = []
@@ -254,6 +255,15 @@ class RegenerationTests(unittest.TestCase):
         restarted = r.Regenerator(self.directory, self.installed.append)
         self.assertIn("中断", wait(restarted, {"failed"})["message"])
         self.assertFalse(self.installed)
+
+    def test_requires_fifty_new_items_after_twenty_item_history(self):
+        self.assertEqual(len(self.base["items"]), 20)
+        r.check_new(self.new, set(), [], self.stamp)
+        for count in (20, 49, 51):
+            incomplete = copy.deepcopy(self.new)
+            incomplete["items"] = (incomplete["items"] + [incomplete["items"][0]])[:count]
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "50"):
+                r.check_new(incomplete, set(), [], self.stamp)
 
     def test_overlapping_identity_history_and_intra_batch(self):
         first = self.base["items"][0]

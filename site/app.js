@@ -30,6 +30,7 @@ let batchLoaded = false;
 let batchDate;
 let batchEdition;
 let shareRequest;
+let previewAutoplay;
 let detailRequested = false;
 let navigationRevision = 0;
 let automaticBack = false;
@@ -422,6 +423,7 @@ function closeDetail() {
 }
 
 function releaseVideo() {
+  previewAutoplay = undefined;
   const player = get('preview').querySelector('video[src]');
   if (player) {
     player.pause();
@@ -429,6 +431,22 @@ function releaseVideo() {
     player.load();
   }
 }
+
+function startPreviewAutoplay() {
+  if (document.hidden || reducedMotion.matches) return;
+  const start = previewAutoplay;
+  previewAutoplay = undefined;
+  start?.();
+}
+
+function pausePreviewVideo() {
+  get('preview').querySelector('video')?.pause();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) pausePreviewVideo();
+  else startPreviewAutoplay();
+});
+window.addEventListener('pagehide', pausePreviewVideo);
 
 function keepSelectedVisible() {
   if (mobile.matches) return;
@@ -811,6 +829,8 @@ function renderPreview(entry, direction = 0) {
         if (poster) media.poster = poster;
         media.preload = 'none';
         media.playsInline = true;
+        media.muted = true;
+        media.controls = true;
         media.setAttribute('aria-label', label);
       } else {
         media.addEventListener('load', () => updateMediaLayout(media.naturalWidth, media.naturalHeight), {once: true});
@@ -819,6 +839,8 @@ function renderPreview(entry, direction = 0) {
       }
       view.replaceChildren(media);
       media.addEventListener('error', () => {
+        if (!media.isConnected) return;
+        releaseVideo();
         const fallback = empty(videoPath ? '视频暂时无法播放。' : '图片暂时无法显示。', '重新加载', showMedia);
         fallback.className = 'media-failure';
         view.replaceChildren(fallback);
@@ -829,12 +851,51 @@ function renderPreview(entry, direction = 0) {
         play.type = 'button';
         play.className = 'play-preview';
         play.setAttribute('aria-label', '播放' + (videoPath ? '视频：' : '动图：') + entry.title);
-        if (!videoPath) media.hidden = true;
-        play.addEventListener('click', () => {
-          play.remove();
-          media.hidden = false;
-          media.src = videoPath || attachment.path;
-          if (!videoPath) {
+        if (videoPath) {
+          const progress = document.createElement('span');
+          progress.className = 'media-progress';
+          progress.setAttribute('role', 'status');
+          progress.textContent = '正在加载视频…';
+          progress.hidden = true;
+          view.append(progress);
+          let pending;
+          function clearProgress() { clearTimeout(pending); progress.hidden = true; }
+          function waitForVideo() {
+            clearTimeout(pending);
+            pending = setTimeout(() => {
+              if (media.isConnected && !media.paused && !document.hidden) progress.hidden = false;
+            }, 200);
+          }
+          function playVideo(manual = false) {
+            if (!media.isConnected || document.hidden) return;
+            previewAutoplay = undefined;
+            play.hidden = true;
+            if (!media.hasAttribute('src')) media.src = videoPath;
+            if (manual) media.focus({preventScroll: true});
+            waitForVideo();
+            media.play().catch(() => {
+              clearProgress();
+              if (media.isConnected && media.paused && !media.error) play.hidden = false;
+            });
+          }
+          media.addEventListener('play', () => {
+            if (!media.isConnected || document.hidden) media.pause();
+          });
+          media.addEventListener('playing', () => {
+            clearProgress();
+            play.hidden = true;
+          });
+          media.addEventListener('pause', clearProgress);
+          media.addEventListener('waiting', waitForVideo);
+          play.addEventListener('click', () => playVideo(true));
+          previewAutoplay = () => playVideo();
+          requestAnimationFrame(startPreviewAutoplay);
+        } else {
+          media.hidden = true;
+          play.addEventListener('click', () => {
+            play.remove();
+            media.hidden = false;
+            media.src = attachment.path;
             const stop = document.createElement('button');
             stop.type = 'button';
             stop.className = 'secondary media-stop';
@@ -842,26 +903,8 @@ function renderPreview(entry, direction = 0) {
             stop.onclick = () => { showMedia(); view.querySelector('.play-preview')?.focus({preventScroll: true}); };
             view.append(stop);
             stop.focus({preventScroll: true});
-            return;
-          }
-          media.controls = true;
-          media.tabIndex = 0;
-          media.focus({preventScroll: true});
-          const progress = document.createElement('span');
-          progress.className = 'media-progress';
-          progress.setAttribute('role', 'status');
-          progress.textContent = '正在加载视频…';
-          view.append(progress);
-          let pending;
-          function clearProgress() { clearTimeout(pending); progress.hidden = true; }
-          media.addEventListener('playing', clearProgress);
-          media.addEventListener('pause', clearProgress);
-          media.addEventListener('waiting', () => {
-            clearTimeout(pending);
-            pending = setTimeout(() => { if (media.isConnected && !media.paused) progress.hidden = false; }, 200);
-          });
-          media.play().catch(clearProgress);
-        }, {once: true});
+          }, {once: true});
+        }
         view.append(play);
       } else {
         media.src = attachment.path;

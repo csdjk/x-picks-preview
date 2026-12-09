@@ -19,8 +19,9 @@ from urllib.parse import urlsplit
 from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 BEIJING = timezone(timedelta(hours=8))
+DAILY_TARGET = 50
 MAX_SITE_BYTES = 900 * 1024 ** 2
-MAX_MANIFEST_BYTES = 256 * 1024
+MAX_MANIFEST_BYTES = 640 * 1024
 MANIFEST = "data/latest.json"
 EVENT = re.compile(r"[a-z0-9][a-z0-9._-]{0,139}")
 SCOPE = {"game", "ai", "github"}
@@ -178,7 +179,7 @@ def validate_manifest(batch):
     require(type(version) is int and version in {1, 2, 3, 4, 5, 6} and timestamp(batch["updated_at"]).date() == day,
             "清单版本或日期不匹配")
     items = batch["items"]
-    require(isinstance(items, list) and len(items) <= 20, "每期最多 20 条")
+    require(isinstance(items, list) and len(items) <= DAILY_TARGET, f"每期最多 {DAILY_TARGET} 条")
     ids = set()
     projects = set()
     media = {}
@@ -284,7 +285,7 @@ def verify_attachments(archive, media, staging):
 def validate_archive(path, site=None):
     with ZipFile(path) as archive:
         members = archive.infolist()
-        require(len(members) <= 41 and sum(info.file_size for info in members) <= MAX_SITE_BYTES, "超出单期站点容量")
+        require(len(members) <= 1 + DAILY_TARGET * 2 and sum(info.file_size for info in members) <= MAX_SITE_BYTES, "超出单期站点容量")
         names = {info.filename for info in members}
         require(len(names) == len(members) and MANIFEST in names, "压缩包缺少唯一清单")
         require(archive.getinfo(MANIFEST).file_size <= MAX_MANIFEST_BYTES, "清单超出大小限制")
@@ -414,7 +415,7 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
     if rules and now - timestamp(rules["as_of"]) > WINDOW:
         rules = None
     selected = spec["items"]
-    require(isinstance(selected, list) and len(selected) <= 20, "每期最多 20 条")
+    require(isinstance(selected, list) and len(selected) <= DAILY_TARGET, f"每期最多 {DAILY_TARGET} 条")
     previous = previous_items(previous_archive, day)
     paths = {}
     items = []
@@ -493,7 +494,7 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
 
 def create_archive(path, batch, paths):
     require(sum(asset.stat().st_size for asset in paths.values()) <= MAX_SITE_BYTES - MAX_MANIFEST_BYTES,
-            "本期素材过大，保留符合容量的最高分选题")
+            "本期素材过大，请用容量合适的合格作品替换后补足本期目标")
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".zip", delete=False) as temporary:
         pending = Path(temporary.name)

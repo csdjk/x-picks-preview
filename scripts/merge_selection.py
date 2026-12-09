@@ -11,6 +11,8 @@ from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from batch import DAILY_TARGET
+
 BEIJING = timezone(timedelta(hours=8))
 EVENT = re.compile(r"[a-z0-9][a-z0-9._-]{0,139}")
 
@@ -93,8 +95,8 @@ def merge(args):
     source = args.selection.resolve()
     output = (args.output or source).resolve()
     target = args.target
-    if not 0 <= target <= 20:
-        raise ValueError("目标数量须在 0 至 20 之间")
+    if not 0 <= target <= DAILY_TARGET:
+        raise ValueError(f"目标数量须在 0 至 {DAILY_TARGET} 之间")
     if any(path.resolve() == output for path in [*args.fragments, *args.exclude_file]):
         raise ValueError("输出路径与补充或排除文件重叠")
 
@@ -158,7 +160,7 @@ def main():
     parser = argparse.ArgumentParser(description="按稳定 event 合并同日选题；已有稿优先，补稿按输入顺序择取。")
     parser.add_argument("selection", type=Path, help="原有 selection JSON")
     parser.add_argument("fragments", nargs="*", type=Path, help="同日片段，需有 date 与 items，可含 updated_at")
-    parser.add_argument("--target", type=int, default=20)
+    parser.add_argument("--target", type=int, default=DAILY_TARGET)
     parser.add_argument("--exclude-file", "--exclude", action="append", default=[], type=Path,
                         help="排除 event 的 JSON 字符串数组，可重复使用")
     parser.add_argument("--exclude-event", action="append", default=[], help="排除单个 event，可重复使用")

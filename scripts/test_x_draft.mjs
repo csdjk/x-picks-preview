@@ -196,16 +196,16 @@ test('paste preserves short lines and stops if only blank lines change', async t
   assert.deepEqual(browser.uploads, ['original-lines.mp4', 'interrupted.mp4']);
 });
 
-test('20 drafts retain 20 tabs without exhausting the managed page budget', async t => {
+test('50 drafts retain 50 tabs without exhausting the managed page budget', async t => {
   const browser = installBrowser(t);
   const file = await localFile(t);
   const home = browser.addSpace('Space', 'user');
-  for (let index = 0; index < 20; index++) {
+  for (let index = 0; index < 50; index++) {
     const data = browser.data(home, file, 'row-' + index, {media_file: 'live-edit.mp4'});
     assert.equal(await buildDraft(data), 'DRAFT_USER_EDITING');
   }
   assert.equal(browser.spaces.size, 1);
-  assert.equal(home.pages.length, 21);
+  assert.equal(home.pages.length, 51);
   assert.equal(home.pages.filter(p => p.managed).length, 0);
   assert.equal(home.ownership, 'user');
 });
