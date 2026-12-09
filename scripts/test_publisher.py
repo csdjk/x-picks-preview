@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from platform_copy import default_copy, length, validate_copy, validate_xhs
-from publisher import Publisher
+from platform_copy import default_copy, length, validate_copy, validate_xhs, PLATFORM_ORDER, PLATFORM_LIMITS, source_credit, validate_video_copy
+from publisher import Publisher, available_platforms, media_for_job, result_url
 
 
 EDITION = "2026-12-09T20:58:29+08:00"
@@ -35,6 +35,10 @@ COPY = {
 URLS = {
     "x": "https://x.com/example/status/1234567890123456789",
     "xhs": "https://www.xiaohongshu.com/explore/1234567890abcdef12345678",
+    "douyin": "https://creator.douyin.com/creator-micro/content/manage",
+    "kuaishou": "https://cp.kuaishou.com/article/manage/video",
+    "bilibili": "https://www.bilibili.com/video/BV1example",
+    "channels": "https://channels.weixin.qq.com/platform/post/list",
 }
 
 
@@ -114,7 +118,7 @@ class PublisherTest(unittest.TestCase):
                 "media_file": str(self.root / "same-original-video.mp4"),
                 "mime": "video/mp4",
                 **({key: copy.deepcopy(job["copy"][platform][key]) for key in ("title", "tags")}
-                   if platform == "xhs" else {}),
+                   if platform != "x" else {}),
             }
             for platform in job["requested"]
         }
@@ -212,7 +216,7 @@ class PublisherTest(unittest.TestCase):
         self.wait_idle(publisher)
         self.assertEqual([r["platforms"] for r in runner.calls], [["x", "xhs"], ["xhs"]])
         self.assertEqual(runner.calls[1]["copy"]["xhs"]["text"], edited["xhs"]["body"])
-        self.assertEqual(self.status(publisher)["copy"], edited)
+        self.assertEqual({p: self.status(publisher)["copy"][p] for p in edited}, edited)
         self.assertEqual(self.status(publisher)["job"]["state"], "completed")
         publisher.submit(request(job_id=started["id"]))
         self.wait_idle(publisher)
@@ -558,7 +562,7 @@ class PublisherTest(unittest.TestCase):
                 self.assertEqual(status["job"]["state"], "completed")
                 self.assertEqual(status["job"]["workspace"]["state"], "cleanup_pending")
                 self.assertEqual(status["job"]["platforms"], before["platforms"])
-                self.assertEqual(status["copy"], before["copy"])
+                self.assertEqual({p: status["copy"][p] for p in before["copy"]}, before["copy"])
                 self.assertEqual(self.persisted(publisher, ident)["platforms"], before["platforms"])
                 for action in ("prepare", "publish", "retry"):
                     publisher.submit(request(action, include_copy=False, job_id=ident))
@@ -631,18 +635,18 @@ class PublisherTest(unittest.TestCase):
         ready = self.status(publisher)
         self.assertEqual(ready["job"]["state"], "ready")
         self.assertEqual(ready["job"]["workspace"]["state"], "closed")
-        self.assertEqual(ready["copy"], COPY)
+        self.assertEqual({p: ready["copy"][p] for p in COPY}, COPY)
         publisher.submit(request("open", include_copy=False, job_id=started["id"]))
         self.wait_idle(publisher)
         waiting = self.status(publisher)
         self.assertEqual(waiting["job"]["state"], "ready")
         self.assertEqual(waiting["job"]["workspace"]["state"], "waiting_user")
-        self.assertEqual(waiting["copy"], COPY)
+        self.assertEqual({p: waiting["copy"][p] for p in COPY}, COPY)
         self.assertEqual(len(runner.calls), 2)
         restarted, after_restart = self.create(root=publisher.root, cleaner=cleaner)
         self.wait_idle(restarted)
         self.assertEqual(self.status(restarted)["job"]["workspace"], waiting["job"]["workspace"])
-        self.assertEqual(self.status(restarted)["copy"], COPY)
+        self.assertEqual({p: self.status(restarted)["copy"][p] for p in COPY}, COPY)
         self.assertEqual(cleanup_calls, [])
         self.assertEqual(after_restart.calls, [])
 
@@ -694,7 +698,7 @@ class PublisherTest(unittest.TestCase):
             real_cleaner.assert_not_called()
         result = self.status(publisher, ident)
         self.assertEqual(result["job"]["workspace"]["state"], "cleanup_pending")
-        self.assertEqual(result["copy"], before["copy"])
+        self.assertEqual({p: result["copy"][p] for p in before["copy"]}, before["copy"])
         self.assertEqual(result["job"]["platforms"], before["platforms"])
         self.assertEqual(result["job"]["intent"], before["intent"])
         self.assertEqual(self.persisted(publisher, ident)["workspace"]["state"], "cleanup_pending")
@@ -740,7 +744,7 @@ class PublisherTest(unittest.TestCase):
             status = publisher.status(EDITION, original["event"], ident)
             self.assertEqual(status["job"]["state"], "running")
             self.assertEqual(status["job"]["workspace"]["state"], "running")
-            self.assertEqual(status["copy"], original["copy"])
+            self.assertEqual({p: status["copy"][p] for p in original["copy"]}, original["copy"])
             self.assertEqual(status["job"]["platforms"], original["platforms"])
             with self.assertRaises(ValueError):
                 publisher.submit(request(event="new-selection"))
@@ -794,6 +798,134 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(len(runner.calls), 1)
         self.assertEqual(len(cleanup_calls), 1)
 
+    def test_six_platforms_share_one_media_task_and_keep_separate_receipts(self):
+        publisher, runner = self.create()
+        chosen = list(PLATFORM_ORDER)
+        content = default_copy(self.entry, chosen)
+        report = self.status(publisher)
+        self.assertEqual(report["available_platforms"], chosen)
+        self.assertEqual(report["platform_limits"], PLATFORM_LIMITS)
+        started = publisher.submit(request(platforms=chosen, copy=content))
+        self.wait_idle(publisher)
+        self.assertEqual(len(runner.calls), 1)
+        sent = runner.calls[0]
+        self.assertEqual(sent["platforms"], chosen)
+        self.assertEqual(sent["actions"], dict.fromkeys(chosen, "publish"))
+        self.assertTrue(sent["confirm_publish"])
+        self.assertEqual(len({p["media_file"] for p in sent["copy"].values()}), 1)
+        stored = self.persisted(publisher, started["id"])
+        self.assertEqual(stored["state"], "completed")
+        self.assertEqual(stored["copy"], content)
+        for platform in chosen:
+            self.assertEqual(stored["platforms"][platform]["url"], URLS[platform])
+        for action in ("publish", "prepare", "retry"):
+            publisher.submit(request(action, platforms=chosen, include_copy=False, job_id=started["id"]))
+        self.wait_idle(publisher)
+        self.assertEqual(len(runner.calls), 1, "Six successful receipts must all remain locked")
+
+    def test_new_platform_retry_keeps_its_intent_after_another_platform_publishes(self):
+        def fail_channels(value, notify, root):
+            return {"platforms": {"channels": {"state": "error", "message": "素材准备中断"}}}
+        publisher, runner = self.create(fail_channels)
+        first = publisher.submit(request("prepare", ("channels",), include_copy=False))
+        self.wait_idle(publisher)
+        publisher.submit(request("publish", ("bilibili",), include_copy=False, job_id=first["id"]))
+        self.wait_idle(publisher)
+        publisher.submit(request("retry", ("bilibili", "channels"), include_copy=False, job_id=first["id"]))
+        self.wait_idle(publisher)
+        self.assertEqual([r["platforms"] for r in runner.calls], [["channels"], ["bilibili"], ["channels"]])
+        self.assertEqual(runner.calls[-1]["actions"], {"channels": "prepare"})
+        self.assertFalse(runner.calls[-1]["confirm_publish"])
+        self.assertEqual(self.status(publisher)["job"]["platforms"]["bilibili"]["state"], "published")
+        self.assertEqual(self.status(publisher)["job"]["platforms"]["channels"]["state"], "ready")
+
+    def test_subset_does_not_validate_or_publish_unselected_new_platforms(self):
+        publisher, runner = self.create()
+        content = default_copy(self.entry, ("douyin",))
+        content["bilibili"] = {"title": "", "body": "", "tags": []}
+        publisher.submit(request("prepare", ("douyin",), copy=content))
+        self.wait_idle(publisher)
+        self.assertEqual(runner.calls[0]["platforms"], ["douyin"])
+        self.assertEqual(set(runner.calls[0]["copy"]), {"douyin"})
+        self.assertFalse(runner.calls[0]["confirm_publish"])
+
+    def test_nonvideo_platforms_are_unavailable_before_jobs_or_browser_work(self):
+        for media in (None, {"type": "image", "filename": "still.jpg", "path": "media/still.jpg"}):
+            self.entry["media"] = media
+            publisher, runner = self.create(root=self.root / ("none" if media is None else "image"))
+            self.assertEqual(self.status(publisher)["available_platforms"], ["x", "xhs"])
+            for platform in PLATFORM_ORDER[2:]:
+                with self.assertRaisesRegex(ValueError, "需要视频素材"):
+                    publisher.submit(request("prepare", (platform,), include_copy=False))
+            self.assertEqual(runner.calls, [])
+            self.assertEqual(publisher.jobs, {})
+        self.entry["media"] = {"type": "image", "filename": "cover.jpg", "preview_video": "media/demo.mp4"}
+        publisher, _ = self.create(root=self.root / "preview-video")
+        self.assertEqual(self.status(publisher)["available_platforms"], list(PLATFORM_ORDER))
+
+    def test_old_job_keeps_edits_and_gets_new_platform_defaults(self):
+        publisher, runner = self.create()
+        started = publisher.submit(request("prepare"))
+        self.wait_idle(publisher)
+        before = self.persisted(publisher, started["id"])
+        restarted, new_runner = self.create(root=publisher.root)
+        state = self.status(restarted)
+        self.assertEqual({p: state["copy"][p] for p in COPY}, COPY)
+        self.assertEqual(set(state["copy"]), set(PLATFORM_ORDER))
+        restarted.submit(request("prepare", ("kuaishou",), include_copy=False, job_id=started["id"]))
+        self.wait_idle(restarted)
+        self.assertEqual(new_runner.calls[0]["platforms"], ["kuaishou"])
+        after = self.persisted(restarted, started["id"])
+        self.assertEqual({p: after["copy"][p] for p in before["copy"]}, before["copy"])
+        self.assertEqual(after["platforms"]["x"], before["platforms"]["x"])
+        self.assertEqual(after["platforms"]["xhs"], before["platforms"]["xhs"])
+
+    def test_new_platform_receipts_reject_foreign_or_script_urls(self):
+        for platform in PLATFORM_ORDER:
+            self.assertEqual(result_url(platform, URLS[platform]), URLS[platform])
+            host = URLS[platform].split("/")[2]
+            for invalid in ("javascript:alert(1)", "https://" + host + ".example.org/receipt",
+                            "https://attacker@" + host + "/receipt", "https://" + host + ":443/receipt",
+                            "https://" + host + "/receipt\ninjected", "http://" + host + "/receipt",
+                            "https://" + host + "\\@example.org/receipt"):
+                self.assertIsNone(result_url(platform, invalid))
+        self.assertIsNone(result_url("douyin", URLS["bilibili"]))
+
+    def test_submitted_new_platform_open_never_materializes_or_republishes(self):
+        publisher, runner = self.create()
+        started = publisher.submit(request("publish", ("bilibili",), include_copy=False))
+        self.wait_idle(publisher)
+        materializations = len(self.materialized)
+        publisher.submit(request("open", ("bilibili",), include_copy=False, job_id=started["id"]))
+        self.wait_idle(publisher)
+        self.assertEqual(len(self.materialized), materializations)
+        self.assertEqual(runner.calls[-1]["actions"], {"bilibili": "open"})
+        self.assertFalse(runner.calls[-1]["confirm_publish"])
+        self.assertEqual(set(runner.calls[-1]["copy"]["bilibili"]), {"text", "title", "tags"})
+
+    def test_large_six_platform_job_remains_restorable_with_receipts_and_copy(self):
+        content = default_copy(self.entry, PLATFORM_ORDER)
+        for platform in PLATFORM_ORDER:
+            content[platform]["body"] = "字" * (PLATFORM_LIMITS[platform]["body"] - 60)
+        validate_copy(content, PLATFORM_ORDER)
+        def large_receipts(value, notify, root):
+            return {"platforms": {p: {"state": "published", "message": "已" * 300,
+                                      "url": URLS[p] + "?receipt=" + "a" * 1900}
+                                  for p in value["platforms"]},
+                    "workspace": {"state": "closed"}}
+        publisher, runner = self.create(large_receipts)
+        started = publisher.submit(request(platforms=PLATFORM_ORDER, copy=content))
+        self.wait_idle(publisher)
+        file = publisher.root / ("job-" + started["id"] + ".json")
+        self.assertGreater(file.stat().st_size, 40000)
+        self.assertLess(file.stat().st_size, 120000)
+        restarted, after_runner = self.create(root=publisher.root)
+        restored = self.status(restarted, started["id"])
+        self.assertEqual(restored["copy"], content)
+        self.assertEqual(restored["job"]["state"], "completed")
+        restarted.submit(request("retry", platforms=PLATFORM_ORDER, include_copy=False, job_id=started["id"]))
+        self.assertEqual(after_runner.calls, [])
+
 
 class PlatformCopyTest(unittest.TestCase):
     def test_defaults_preserve_repository_and_produce_platform_specific_copy(self):
@@ -829,6 +961,78 @@ class PlatformCopyTest(unittest.TestCase):
             with self.subTest(tags=tags):
                 with self.assertRaises(ValueError):
                     validate_xhs({**COPY["xhs"], "tags": tags})
+
+    def test_six_platform_defaults_preserve_author_and_preferred_github_link(self):
+        entry = copy.deepcopy(ENTRY)
+        entry.update(url="https://example.org/demo", showcase={"post": "https://x.com/artist/status/1234567890123456789"})
+        entry["media"]["source"] = "https://example.org/demo"
+        before = copy.deepcopy(entry)
+        result = default_copy(entry, PLATFORM_ORDER)
+        self.assertEqual(validate_copy(result, PLATFORM_ORDER), result)
+        for platform in PLATFORM_ORDER[2:]:
+            self.assertIn("原作者：@artist", result[platform]["body"])
+            self.assertIn("素材来源：https://example.org/demo", result[platform]["body"])
+            self.assertTrue(result[platform]["body"].endswith("\n\n" + REPOSITORY))
+            self.assertLessEqual(length(result[platform]["title"]), PLATFORM_LIMITS[platform]["title"])
+        self.assertEqual(result["x"], default_copy(entry)["x"])
+        self.assertEqual(result["xhs"], default_copy(entry)["xhs"])
+        self.assertEqual(entry, before)
+        self.assertEqual(source_credit(entry), {"source_url": "https://example.org/demo", "source_author": "@artist", "original": False})
+        entry["original"] = True
+        self.assertIs(source_credit(entry)["original"], False, "Original summary is not proof of owning an external video")
+
+    def test_new_platform_utf16_limits_and_caption_composition(self):
+        for platform in PLATFORM_ORDER[2:]:
+            limits = PLATFORM_LIMITS[platform]
+            title = "字" * limits["title"] if platform == "channels" else "😀" * (limits["title"] // 2) + ("字" if limits["title"] % 2 else "")
+            tags = ["AI"]
+            part = {"title": title, "body": "内容", "tags": tags}
+            self.assertEqual(validate_video_copy(part, platform), part)
+            with self.assertRaises(ValueError):
+                validate_video_copy({**part, "title": title + "!"}, platform)
+            suffix = "" if platform == "bilibili" else "\n\n#AI"
+            prefix = title + "\n\n" if platform == "kuaishou" else ""
+            count = limits["body"] - length(prefix + suffix)
+            part["body"] = "字" * count
+            self.assertEqual(validate_video_copy(part, platform), part)
+            with self.assertRaises(ValueError):
+                validate_video_copy({**part, "body": part["body"] + "!"}, platform)
+        for title in ("标题过短", "六个汉字加标点！", "字" * 15 + "😀", "字" * 17):
+            with self.assertRaisesRegex(ValueError, "视频号"):
+                validate_video_copy({"title": title, "body": "内容", "tags": []}, "channels")
+        self.assertTrue(default_copy(ENTRY, ("channels",))["channels"]["title"].isalnum())
+        for source_title in ("😀！！", "手", "模型"):
+            entry = copy.deepcopy(ENTRY)
+            entry["xhs"] = {**COPY["xhs"], "title": source_title}
+            title = default_copy(entry, ("channels",))["channels"]["title"]
+            self.assertGreaterEqual(length(title), 6)
+            self.assertLessEqual(length(title), 16)
+            self.assertTrue(title.isalnum())
+        same = {"title": "同一行标题", "body": "同一行标题\n\n" + "字" * 487, "tags": []}
+        self.assertEqual(validate_video_copy(same, "kuaishou"), same)
+
+    def test_video_copy_shortens_at_reviewed_sentences_and_preserves_links(self):
+        entry = copy.deepcopy(ENTRY)
+        entry["xhs"] = {"title": "这个画面，居然真的可以交互！",
+                        "body": "这个画面可以交互！\n\n" + "手指碰到物体会停下。" * 40 + "\n\n" + REPOSITORY,
+                        "tags": ["游戏开发"]}
+        copies = default_copy(entry, PLATFORM_ORDER[2:])
+        for platform, part in copies.items():
+            validate_video_copy(part, platform)
+            self.assertTrue(part["body"].endswith(REPOSITORY))
+            self.assertIn("这个画面可以交互！", part["body"])
+        with self.assertRaises(ValueError):
+            validate_video_copy({"title": "标题", "body": "正文", "tags": []}, "bilibili")
+        entry["xhs"]["tags"] = []
+        self.assertEqual(default_copy(entry, ("bilibili",))["bilibili"]["tags"], ["游戏开发"])
+        for platform in PLATFORM_ORDER[2:]:
+            with self.assertRaises(ValueError):
+                validate_video_copy({"title": "符合规范的作品标题", "body": "正文", "tags": ["𝔄" * 11]}, platform)
+        for bad in ("bad platform", "x"):
+            with self.assertRaises(ValueError):
+                validate_video_copy({"title": "标题", "body": "正文", "tags": []}, bad)
+        self.assertEqual(source_credit({"media": {"source": "https://x.com.example/artist/status/1234567890123456789"}})["source_author"], "")
+
 
 
 if __name__ == "__main__":

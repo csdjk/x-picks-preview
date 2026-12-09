@@ -190,7 +190,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 20000 or "Transfer-Encoding" in self.headers:
+            if not 0 < length <= 120000 or "Transfer-Encoding" in self.headers:
                 raise ValueError("发布请求过大或格式无效。")
             def unique_object(pairs):
                 obj = {}

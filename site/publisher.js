@@ -1,7 +1,8 @@
 const localHost = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
 const endpoint = new URL('/api/publish', localHost ? location.origin : 'http://127.0.0.1:18741');
 const storeKey = 'x-picks-publisher-v1';
-const names = {x: 'X', xhs: '小红书'};
+const names = {x: 'X', xhs: '小红书', douyin: '抖音', kuaishou: '快手', bilibili: 'B 站', channels: '视频号'};
+const platforms = Object.keys(names);
 const running = new Set(['queued', 'running']);
 const platformBusy = new Set(['queued', 'preparing', 'publishing']);
 const stateNames = {queued: '等待中', preparing: '准备素材', ready: '草稿就绪', publishing: '发布中',
@@ -22,10 +23,16 @@ try {
 } catch {}
 
 function keyFor(edition, event) { return edition + '/' + event; }
+function usablePart(value, platform) {
+  return value && typeof value.body === 'string' && (platform === 'x'
+    || typeof value.title === 'string' && Array.isArray(value.tags) && value.tags.every(tag => typeof tag === 'string'));
+}
 function usableCopy(value) {
-  return value && typeof value.x?.body === 'string' && typeof value.xhs?.title === 'string'
-    && typeof value.xhs?.body === 'string' && Array.isArray(value.xhs?.tags)
-    && value.xhs.tags.every(tag => typeof tag === 'string');
+  return value && usablePart(value.x, 'x') && usablePart(value.xhs, 'xhs');
+}
+function compatiblePlatforms(entry, job) {
+  const video = entry.media?.type === 'video' || entry.media?.preview_video || /\.gif$/i.test(entry.media?.path || '');
+  return platforms.filter(key => key === 'x' || key === 'xhs' || video || job?.platforms?.[key]);
 }
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
 function active(model) {
@@ -37,7 +44,8 @@ function workspaceNotice(model) {
   if (workspace?.state === 'waiting_user') return workspace.message || '待你在任务 Space 中处理。';
   if (workspace?.state === 'cleanup_pending') return workspace.message || '临时 Space 清理未完成，任务结果已保留。';
   if (active(model)) return '正在独立 Space 中处理，完成后自动关闭。';
-  if (workspace?.state === 'closed' && model.job?.state === 'ready') return '草稿已保存，可直接发布。';
+  if (workspace?.state === 'closed' && model.job?.state === 'ready'
+      && model.selected.every(key => ['ready','published'].includes(model.job.platforms?.[key]?.state))) return '草稿已保存。';
   return '';
 }
 function persist(model) {
@@ -57,8 +65,9 @@ function makeModel(entry, edition) {
     return model;
   }
   const saved = stored[key];
-  const selected = saved?.selected?.filter?.(platform => names[platform]) || preferences;
-  const model = {key, entry, edition, selected: selected.length ? selected : ['x', 'xhs'],
+  const available = compatiblePlatforms(entry, saved?.job);
+  const selected = (saved?.selected?.filter?.(platform => names[platform]) || preferences).filter(key => available.includes(key));
+  const model = {key, entry, edition, available, limits: {}, selected: selected.length ? selected : ['x', 'xhs'],
     copy: usableCopy(saved?.copy) ? clone(saved.copy) : null, edited: Boolean(saved?.edited),
     job: saved?.job?.event === entry.id && saved.job.edition === edition ? saved.job : null,
     tab: names[saved?.tab] ? saved.tab : 'xhs', views: new Set(), loaded: false,
@@ -70,9 +79,10 @@ function setText(node, value) { if (node.textContent !== value) node.textContent
 function safeURL(value) {
   try {
     const url = new URL(value);
-    const host = url.hostname.replace(/^www\./, '');
-    return url.protocol === 'https:' && (['x.com', 'twitter.com', 'xiaohongshu.com'].includes(host)
-      || host.endsWith('.xiaohongshu.com')) ? url.href : null;
+    const hosts = ['x.com','www.x.com','twitter.com','www.xiaohongshu.com','creator.xiaohongshu.com',
+      'www.douyin.com','creator.douyin.com','v.douyin.com','www.kuaishou.com','cp.kuaishou.com',
+      'www.bilibili.com','member.bilibili.com','b23.tv','channels.weixin.qq.com','weixin.qq.com','mp.weixin.qq.com'];
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port && hosts.includes(url.hostname) ? url.href : null;
   } catch { return null; }
 }
 function draw(model) {
@@ -89,7 +99,20 @@ function schedule(model, delay = 2500) {
 }
 function applyReport(model, report, submitted = false) {
   const previous = model.job;
-  if (usableCopy(report.copy) && (!model.copy || !model.edited)) model.copy = clone(report.copy);
+  if (usableCopy(report.copy)) {
+    if (!model.copy) model.copy = {};
+    for (const key of platforms) {
+      if (usablePart(report.copy[key], key) && (!model.edited || !usablePart(model.copy[key], key))) {
+        model.copy[key] = clone(report.copy[key]);
+      }
+    }
+  }
+  if (Array.isArray(report.available_platforms)) {
+    model.available = report.available_platforms.filter(key => names[key]);
+    model.selected = model.selected.filter(key => model.available.includes(key) || model.job?.platforms?.[key]);
+    if (!model.selected.length) model.selected = model.available.filter(key => ['x','xhs'].includes(key));
+  }
+  if (report.platform_limits && typeof report.platform_limits === 'object') model.limits = report.platform_limits;
   const job = report.job === null ? null : (report.job || (report.id && report.platforms ? report : undefined));
   if (job !== undefined) {
     if (job && (job.event !== model.entry.id || job.edition !== model.edition)) throw new Error('任务与当前选题不一致。');
@@ -157,7 +180,7 @@ async function fetchState(model) {
   }
 }
 function selectedWork(model) {
-  return model.selected.filter(key => !['published', 'uncertain'].includes(model.job?.platforms?.[key]?.state));
+  return model.selected.filter(key => model.available.includes(key) && !['published', 'uncertain'].includes(model.job?.platforms?.[key]?.state));
 }
 async function submit(model, view, action, platforms = selectedWork(model)) {
   if (model.pending || !platforms.length || !model.copy) return;
@@ -193,14 +216,21 @@ function changeCopy(model, platform, field, value) {
 function invalidCopy(model) {
   if (!model.copy) return '正在读取文案…';
   for (const key of selectedWork(model)) {
-    const copy = model.copy[key];
-    if (!copy.body.trim()) return names[key] + ' 正文不能为空。';
-    if (key === 'xhs' && !copy.title.trim()) return '请填写小红书标题。';
-    if (key === 'xhs' && copy.title.length > 20) return '小红书标题需控制在 20 字以内。';
-    if (key === 'xhs' && copy.tags.length > 5) return '小红书话题最多 5 个。';
-    if (key === 'xhs' && copy.tags.some(tag => tag.length > 20 || !/^[\p{L}\p{N}_-]+$/u.test(tag))) return '话题名称使用 20 字以内的文字、数字或下划线。';
-    const rendered = key === 'xhs' ? copy.body + (copy.tags.length ? '\n\n' + copy.tags.map(tag => '#' + tag).join(' ') : '') : copy.body;
-    if (key === 'xhs' && rendered.length > 1000) return '小红书正文和话题合计需控制在 1,000 字以内。';
+    const copy = model.copy[key], limit = model.limits[key] || {};
+    if (!usablePart(copy, key)) return '正在读取' + names[key] + '文案…';
+    if (!copy.body.trim()) return names[key] + '正文不能为空。';
+    if (key !== 'x') {
+      if (!copy.title.trim()) return '请填写' + names[key] + '标题。';
+      if (limit.min_title && copy.title.length < limit.min_title) return names[key] + '标题至少 ' + limit.min_title + ' 字。';
+      if (limit.title_alphanumeric && !/^[\p{L}\p{N}]+$/u.test(copy.title)) return names[key] + '短标题仅使用文字和数字。';
+      if (limit.title && copy.title.length > limit.title) return names[key] + '标题请控制在 ' + limit.title + ' 字以内。';
+      if (limit.min_tags && copy.tags.length < limit.min_tags) return names[key] + '至少填写 ' + limit.min_tags + ' 个话题。';
+      if (limit.tags != null && copy.tags.length > limit.tags) return names[key] + '话题最多 ' + limit.tags + ' 个。';
+      if (copy.tags.some(tag => tag.length > 20 || !/^[\p{L}\p{N}_-]+$/u.test(tag))) return '话题名称使用 20 字以内的文字、数字或下划线。';
+    }
+    const prefix = key !== 'x' && limit.body_includes_title && copy.body.split('\n')[0].trim() !== copy.title.trim() ? copy.title + '\n\n' : '';
+    const rendered = key === 'x' ? copy.body : prefix + copy.body + (copy.tags.length && !limit.body_excludes_tags ? '\n\n' + copy.tags.map(tag => '#' + tag).join(' ') : '');
+    if (key !== 'x' && limit.body && rendered.length > limit.body) return names[key] + '正文和话题合计请控制在 ' + limit.body + ' 字以内。';
     if (key === 'x' && Array.from(copy.body).length > 2500) return 'X 正文过长，请先精简文案。';
   }
   return '';
@@ -241,6 +271,51 @@ function platformRow(platform) {
   row.append(heading, message, controls);
   return {row, status, message, open, retry, link};
 }
+function buildPlatformEditors(panel) {
+  const selection = panel.querySelector('.publish-selection');
+  const tabs = panel.querySelector('.publish-tabs');
+  const editors = panel.querySelector('.publish-editors');
+  selection.replaceChildren();
+  tabs.replaceChildren();
+  editors.replaceChildren();
+  const fields = {};
+  for (const [key, name] of Object.entries(names)) {
+    const choice = document.createElement('label');
+    choice.className = 'publish-target-choice';
+    const target = document.createElement('input');
+    target.className = 'publish-target'; target.type = 'checkbox'; target.dataset.platform = key;
+    const caption = document.createElement('span'); caption.textContent = name;
+    choice.append(target, caption); selection.append(choice);
+    const tab = document.createElement('button');
+    tab.className = 'publish-tab'; tab.type = 'button'; tab.dataset.platform = key;
+    tab.setAttribute('role', 'tab'); tab.textContent = name; tabs.append(tab);
+    const editor = document.createElement('div');
+    editor.className = 'publish-editor'; editor.dataset.editor = key; editor.hidden = true;
+    editor.setAttribute('role', 'tabpanel'); editor.setAttribute('aria-label', name + '文案');
+    const values = {};
+    for (const field of key === 'x' ? ['body'] : ['title','body','tags']) {
+      const label = document.createElement('label');
+      label.className = 'publish-field' + (field === 'title' ? ' publish-title-field' : field === 'tags' ? ' publish-tags-field' : '');
+      const text = document.createElement('span'); text.className = field === 'tags' ? '' : 'sr-only';
+      text.textContent = field === 'title' ? name + '标题' : field === 'body' ? name + '正文' : '话题';
+      const input = document.createElement(field === 'body' ? 'textarea' : 'input');
+      if (field === 'body') input.rows = 6; else input.type = 'text';
+      input.dataset.copy = key + '-' + field; input.spellcheck = false;
+      input.setAttribute('aria-label', name + (field === 'title' ? '标题' : field === 'body' ? '正文' : '话题，使用空格分隔'));
+      if (field === 'title') input.placeholder = key === 'channels' ? '短标题' : '标题';
+      if (field === 'tags') input.placeholder = '#游戏开发 #AI';
+      label.append(text, input); values[field] = input;
+      if (field === 'title') {
+        const count = document.createElement('span');
+        count.className = 'publish-title-count'; count.dataset.platform = key; count.setAttribute('aria-live','polite');
+        label.append(count);
+      }
+      editor.append(label);
+    }
+    fields[key] = values; editors.append(editor);
+  }
+  return fields;
+}
 export function mountPublisher(detail, entry, options) {
   const model = makeModel(entry, options.edition);
   model.notify = options.inform;
@@ -257,9 +332,8 @@ export function mountPublisher(detail, entry, options) {
   const local = query('.publish-local');
   const copyButton = query('.publish-copy');
   const legacy = query('.publish-legacy');
-  const fields = {x: {body: query('[data-copy="x-body"]')},
-    xhs: {title: query('[data-copy="xhs-title"]'), body: query('[data-copy="xhs-body"]'), tags: query('[data-copy="xhs-tags"]')}};
-  const rows = {x: platformRow('x'), xhs: platformRow('xhs')};
+  const fields = buildPlatformEditors(panel);
+  const rows = Object.fromEntries(platforms.map(key => [key, platformRow(key)]));
   results.replaceChildren(...Object.values(rows).map(item => item.row));
   panel.id = 'publish-' + entry.id;
   opener.setAttribute('aria-controls', panel.id);
@@ -280,7 +354,8 @@ export function mountPublisher(detail, entry, options) {
     for (const target of detail.querySelectorAll('.publish-target')) {
       const key = target.dataset.platform;
       target.checked = model.selected.includes(key);
-      target.disabled = locked;
+      target.disabled = locked || !model.available.includes(key);
+      target.closest('label').hidden = !model.available.includes(key) && !model.job?.platforms?.[key];
     }
     for (const button of detail.querySelectorAll('.publish-tab')) {
       const key = button.dataset.platform;
@@ -294,12 +369,15 @@ export function mountPublisher(detail, entry, options) {
       for (const [field, node] of Object.entries(values)) {
         const value = model.copy?.[key]?.[field];
         updateField(node, field === 'tags' ? (value || []).map(tag => '#' + tag.replace(/^#/, '')).join(' ') : value || '');
-        node.disabled = locked || !model.copy || ['published', 'uncertain'].includes(model.job?.platforms?.[key]?.state);
+        node.disabled = locked || !usablePart(model.copy?.[key], key) || ['published', 'uncertain'].includes(model.job?.platforms?.[key]?.state);
       }
     }
-    const titleLength = (model.copy?.xhs?.title || '').length;
-    setText(query('.publish-title-count'), titleLength + '/20');
-    query('.publish-title-count').dataset.over = String(titleLength > 20);
+    for (const counter of detail.querySelectorAll('.publish-title-count')) {
+      const key = counter.dataset.platform, length = (model.copy?.[key]?.title || '').length;
+      const max = model.limits[key]?.title;
+      setText(counter, length + (max ? '/' + max : ''));
+      counter.dataset.over = String(Boolean(max && length > max));
+    }
     const invalid = invalidCopy(model);
     setText(notice, model.message || (model.loading ? '正在读取文案与发布进度…' : invalid || workspaceNotice(model)));
     notice.hidden = !notice.textContent;
@@ -308,10 +386,11 @@ export function mountPublisher(detail, entry, options) {
     check.disabled = model.pending || model.loading;
     local.hidden = !model.disconnected || localHost;
     legacy.hidden = !model.disconnected;
-    copyButton.disabled = !model.copy;
+    copyButton.disabled = !usablePart(model.copy?.[tab], tab);
     main.disabled = locked || unavailable || Boolean(invalid) || !selected.length;
     main.textContent = model.pending ? '正在提交…' : busy ? '正在处理…' : allDone ? '已发布'
-      : '发布到 ' + selected.map(key => names[key]).join(' 和 ');
+      : selected.length > 2 ? '发布到 ' + selected.length + ' 个平台' : '发布到 ' + selected.map(key => names[key]).join(' 和 ');
+    main.setAttribute('aria-label', main.textContent + (selected.length > 2 ? '：' + selected.map(key => names[key]).join('、') : ''));
     if (hasUncertain && !selected.length && !allDone) main.textContent = '请先核对平台结果';
     prepare.disabled = locked || unavailable || Boolean(invalid) || !selected.length;
     prepare.hidden = allDone || hasUncertain && !selected.length;
@@ -376,7 +455,7 @@ export function mountPublisher(detail, entry, options) {
   });
   for (const target of detail.querySelectorAll('.publish-target')) {
     target.addEventListener('change', () => {
-      const selected = [...detail.querySelectorAll('.publish-target:checked')].map(node => node.dataset.platform);
+      const selected = [...detail.querySelectorAll('.publish-target:checked:not(:disabled)')].map(node => node.dataset.platform);
       if (!selected.length) { target.checked = true; return; }
       model.selected = selected;
       preferences = [...selected];
@@ -387,7 +466,17 @@ export function mountPublisher(detail, entry, options) {
   }
   const tabs = [...detail.querySelectorAll('.publish-tab')];
   for (const button of tabs) {
-    button.addEventListener('click', () => { model.tab = button.dataset.platform; persist(model); view.render(); });
+    button.addEventListener('click', () => {
+      if (model.tab === button.dataset.platform) return;
+      model.tab = button.dataset.platform; persist(model); view.render();
+      const editor = query('[data-editor="' + model.tab + '"]');
+      if (!reducedMotion.matches) {
+        editor.getAnimations().forEach(animation => animation.cancel());
+        editor.animate([{opacity:.65,transform:'translateY(2px)'},{opacity:1,transform:'none'}],
+          {duration:145,easing:'cubic-bezier(.16,1,.3,1)'});
+      }
+      button.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+    });
     button.addEventListener('keydown', event => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
@@ -414,7 +503,8 @@ export function mountPublisher(detail, entry, options) {
     const key = firstTab(model);
     const copy = model.copy?.[key];
     if (!copy) return;
-    const text = key === 'x' ? copy.body : [copy.title, copy.body,
+    const title = key !== 'x' && copy.body.split('\n')[0].trim() !== copy.title.trim() ? copy.title : '';
+    const text = key === 'x' ? copy.body : [title, copy.body,
       copy.tags.map(tag => '#' + tag).join(' ')].filter(Boolean).join('\n\n');
     if (await options.copyBody(text)) {
       setText(copyButton, '已复制');

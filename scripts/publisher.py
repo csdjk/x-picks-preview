@@ -1,6 +1,8 @@
-"""Durable, user-triggered publishing jobs for X and Xiaohongshu."""
+"""Durable, user-triggered publishing jobs across supported social platforms."""
 import copy
 import hashlib
+import io
+from functools import lru_cache
 import json
 import os
 import queue
@@ -12,21 +14,62 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from zipfile import ZipFile
 
 from batch import EVENT, digest, require, timestamp
 from draft_bridge import ego_browser, find_entry, prepare_request
-from platform_copy import default_copy, validate_copy
+from platform_copy import default_copy, validate_copy, PLATFORM_ORDER, PLATFORM_NAMES, PLATFORM_LIMITS, source_credit
 
 PROJECT = Path(__file__).resolve().parents[1]
-PLATFORMS = {"x", "xhs"}
+PLATFORMS = set(PLATFORM_ORDER)
 BUSY = {"queued", "preparing", "publishing"}
 FINAL_LOCK = {"published", "uncertain"}
 STATES = BUSY | FINAL_LOCK | {"ready", "login", "user_editing", "error", "cancelled"}
 RETRYABLE = {"error", "login", "user_editing", "cancelled"}
-MAX_JOB_BYTES = 40000
+MAX_JOB_BYTES = 120000
 WORKSPACE_STATES = {"running", "closed", "waiting_user", "cleanup_pending"}
+
+RESULT_HOSTS = {
+    "x": {"x.com", "www.x.com"},
+    "xhs": {"www.xiaohongshu.com", "creator.xiaohongshu.com"},
+    "douyin": {"www.douyin.com", "creator.douyin.com"},
+    "kuaishou": {"www.kuaishou.com", "cp.kuaishou.com"},
+    "bilibili": {"www.bilibili.com", "member.bilibili.com", "b23.tv"},
+    "channels": {"channels.weixin.qq.com"},
+}
+
+
+def result_url(platform, value):
+    if not isinstance(value, str) or len(value) > 2048 or re.search(r"[\x00-\x20\\]", value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme == "https" and parsed.netloc in RESULT_HOSTS.get(platform, set()) and parsed.path.startswith("/"):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+@lru_cache(maxsize=128)
+def _animated_gif(archive, name, expected):
+    from PIL import Image
+    with ZipFile(archive) as source:
+        data = source.read(name)
+    require(hashlib.sha256(data).hexdigest() == expected, "动图校验失败，请重新准备。")
+    with Image.open(io.BytesIO(data)) as picture:
+        return getattr(picture, "n_frames", 1) > 1
+
+
+def available_platforms(entry, archives=None, edition=None):
+    media = entry.get("media") or {}
+    video = bool(media.get("preview_video") or media.get("type") == "video")
+    if not video and media.get("type") == "gif" and archives and edition:
+        archive, _, assets = find_entry(Path(archives), edition[:10], entry["id"], edition)
+        video = _animated_gif(str(archive), media["path"], assets[media["path"]])
+    return list(PLATFORM_ORDER if video else PLATFORM_ORDER[:2])
+
 
 def atomic_json(file, value):
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -72,6 +115,52 @@ def archive_entry(archives, edition, event):
     day = identity(edition, event)
     return find_entry(archives, day, event, edition)[1]
 
+
+def douyin_covers(source, cache):
+    """Keep the complete original cover inside Douyin's fixed native crop ratios."""
+    from PIL import Image, ImageOps
+
+    source, cache = Path(source), Path(cache)
+    fingerprint = digest(source)
+    variants = {"vertical": (3, 4), "horizontal": (4, 3)}
+    targets = {direction: cache / f"{fingerprint}-dy-cover-v1-{direction}-{ratio[0]}x{ratio[1]}.png"
+               for direction, ratio in variants.items()}
+    pending_variants = []
+    for direction, target in targets.items():
+        try:
+            with Image.open(target) as cached:
+                width, height = cached.size
+                x, y = variants[direction]
+                require(cached.format == "PNG" and width * y == height * x and max(width, height) <= 1440,
+                        "封面缓存格式无效。")
+                cached.verify()
+        except (OSError, ValueError, SyntaxError):
+            pending_variants.append(direction)
+    if pending_variants:
+        cache.mkdir(parents=True, exist_ok=True)
+        with Image.open(source) as original:
+            picture = ImageOps.exif_transpose(original).convert("RGBA")
+        for direction in pending_variants:
+            x, y = variants[direction]
+            # Exact integer aspect ratio, with no source enlargement. Only large
+            # images shrink; the added canvas keeps all four edges and attribution.
+            unit = min(max((picture.width + x - 1) // x, (picture.height + y - 1) // y), 1440 // max(x, y))
+            size = (x * unit, y * unit)
+            contained = picture.copy()
+            contained.thumbnail(size, Image.Resampling.LANCZOS)
+            canvas = Image.new("RGB", size, (0, 0, 0))
+            position = ((size[0] - contained.width) // 2, (size[1] - contained.height) // 2)
+            canvas.paste(contained, position, contained.getchannel("A"))
+            target = targets[direction]
+            pending = target.with_suffix(".tmp")
+            try:
+                canvas.save(pending, format="PNG")
+                os.replace(pending, target)
+            finally:
+                pending.unlink(missing_ok=True)
+    return {"cover_file_" + direction: str(target) for direction, target in targets.items()}
+
+
 def media_for_job(archives, cache, job):
     key = (job["edition"][:10], job["event"], job["edition"])
     link = f"xpicks-draft://compose/{key[0]}/{key[1]}?edition={quote(key[2], safe='')}&source={job['source_nonce']}"
@@ -89,19 +178,34 @@ def media_for_job(archives, cache, job):
                 require(hashlib.sha256(data).hexdigest() == assets[name], "封面校验失败，请重新准备。")
                 target.write_bytes(data)
             cover = str(target)
+    converted_gif = None
+    if original["mime"] == "image/gif" and any(p != "x" for p in job["requested"]):
+        converted_gif = compatible_gif(Path(original["media_file"]), cache)
     result = {}
     for platform in job["requested"]:
         part = job["copy"][platform]
         data = {"text": part["body"], "media_file": original["media_file"], "mime": original["mime"],
                 "cover_file": cover, "draft_key": "/".join(key)}
-        if platform == "xhs":
+        if platform != "x":
             data.update(title=part["title"], tags=part["tags"],
                         ai_generated=(entry.get("media") or {}).get("ai_generated") is True or entry["id"] == "salesforce-blip3d-chair-pbr-dec07")
-            if not data["media_file"]:
-                data["media_file"] = str(text_card(cache, part))
-                data["mime"] = "image/png"
-            elif data["mime"] == "image/gif":
-                data["media_file"], data["mime"] = compatible_gif(Path(data["media_file"]), cache)
+            if converted_gif:
+                data["media_file"], data["mime"] = converted_gif
+        if platform == "xhs" and not data["media_file"]:
+            data["media_file"] = str(text_card(cache, part))
+            data["mime"] = "image/png"
+        if platform in PLATFORM_ORDER[2:]:
+            require(data["media_file"] and data["mime"] == "video/mp4", PLATFORM_NAMES[platform] + "需要视频素材，请选择带视频的选题。")
+            data.update(source_credit(entry))
+            if platform == "douyin" and cover:
+                data.update(douyin_covers(cover, cache))
+            if platform == "bilibili":
+                source_url = data["source_url"]
+                if len(source_url) > 200:
+                    alternate = (entry.get("showcase") or {}).get("post")
+                    if isinstance(alternate, str) and len(alternate) <= 200:
+                        data["source_url"] = source_credit({"media": {"source": alternate}})["source_url"]
+                require(data["source_url"] and len(data["source_url"]) <= 200, "B站转载须有可核实且不超过200字的素材来源。")
         result[platform] = data
     return result
 
@@ -181,7 +285,7 @@ def run_browser(request, notify, root):
             lines.put(None)
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
-        deadline, finished, result = time.monotonic() + (60 if request["action"] == "cleanup" else 900), False, None
+        deadline, finished, result = time.monotonic() + (60 if request["action"] == "cleanup" else max(900, 300 * len(request.get("platforms", [])))), False, None
         try:
             while not finished:
                 if time.monotonic() > deadline:
@@ -325,12 +429,14 @@ class Publisher:
         entry = self.loader(self.archives, edition, event)
         with self.lock:
             job = self._find(edition, event, job_id)
-            selected_copy = {**default_copy(entry), **(copy.deepcopy(job["copy"]) if job else {})}
+            selected_copy = {**default_copy(entry, PLATFORM_ORDER), **(copy.deepcopy(job["copy"]) if job else {})}
             media = entry.get("media")
             return {"entry": {"id": event, "edition": edition, "media": {
                         "type": "video" if media and (media.get("preview_video") or media["type"] == "video") else ("image" if media else "text"),
                         "filename": media.get("filename", "") if media else ""}},
-                    "copy": selected_copy, "job": public_job(job) if job else None}
+                    "copy": selected_copy, "job": public_job(job) if job else None,
+                    "available_platforms": available_platforms(entry, self.archives, edition),
+                    "platform_limits": copy.deepcopy(PLATFORM_LIMITS)}
 
     def submit(self, payload):
         require(isinstance(payload, dict) and not set(payload) - {"action", "edition", "event", "platforms", "copy", "job_id", "source_nonce"}, "发布请求格式无效。")
@@ -338,7 +444,7 @@ class Publisher:
         require(action in {"prepare", "publish", "retry", "open", "cancel"}, "未知的发布操作。")
         identity(edition, event)
         platforms = payload.get("platforms", [])
-        require(isinstance(platforms, list) and 1 <= len(platforms) <= 2 and all(isinstance(p, str) and p in PLATFORMS for p in platforms) and len(set(platforms)) == len(platforms), "请选择发布平台。")
+        require(isinstance(platforms, list) and 1 <= len(platforms) <= len(PLATFORMS) and all(isinstance(p, str) and p in PLATFORMS for p in platforms) and len(set(platforms)) == len(platforms), "请选择发布平台。")
         nonce = payload.get("source_nonce", "")
         require(isinstance(nonce, str) and re.fullmatch(r"[a-f0-9]{32}", nonce), "请从当前选题页重新操作。")
         entry = self.loader(self.archives, edition, event)
@@ -358,6 +464,12 @@ class Publisher:
                 if job and self.active == job["id"]:
                     return public_job(job)
                 raise ValueError("另一个选题正在处理，完成后即可发布这一条。")
+            if action in {"prepare", "publish", "retry"}:
+                available = available_platforms(entry, self.archives, edition)
+                for platform in platforms:
+                    prior = (job or {}).get("platforms", {}).get(platform, {})
+                    if prior.get("state") not in FINAL_LOCK:
+                        require(platform in available, PLATFORM_NAMES[platform] + "需要视频素材，请选择带视频的选题。")
             provided = payload.get("copy") if "copy" in payload else None
             if "copy" not in payload:
                 provided = copy.deepcopy(job["copy"]) if job else {}
@@ -424,7 +536,7 @@ class Publisher:
                     return
                 previous.update(state=state, message=str(event.get("message", ""))[:300], can_retry=state in RETRYABLE)
                 url = event.get("url")
-                if isinstance(url, str) and re.fullmatch(r"https://(?:x\.com|www\.xiaohongshu\.com|creator\.xiaohongshu\.com)/[^\s]*", url):
+                if result_url(platform, url):
                     previous["url"] = url
                 job["state"] = job_state(job)
                 self._save(job)
@@ -437,7 +549,7 @@ class Publisher:
             # Opening a submitted result needs no media and must never prepare or submit again.
             needs_media = action != "open" or any(snapshot["platforms"][p]["state"] not in FINAL_LOCK for p in snapshot["requested"])
             media = self.materialize(self.archives, self.cache, snapshot) if needs_media else {
-                p: {"text": snapshot["copy"][p]["body"], **({"title": snapshot["copy"][p]["title"], "tags": snapshot["copy"][p]["tags"]} if p == "xhs" else {})} for p in snapshot["requested"]}
+                p: {"text": snapshot["copy"][p]["body"], **({"title": snapshot["copy"][p]["title"], "tags": snapshot["copy"][p]["tags"]} if p != "x" else {})} for p in snapshot["requested"]}
             request = {"action": "open" if action == "open" else snapshot["intent"],
                        "source_nonce": snapshot["source_nonce"],
                        "source_key": "publish:" + snapshot["edition"] + "/" + snapshot["event"], "workspace_file": str(self.root / "workspace.json"),

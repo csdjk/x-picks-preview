@@ -286,7 +286,7 @@ def research(work, job, exclusions, rules):
     ffmpeg = shutil.which("ffmpeg") or "未发现，请用可用的真实素材核验工具"
     ffprobe = shutil.which("ffprobe") or "未发现"
     browser = shutil.which("ego-browser") or "未发现，请使用可核验的公开来源"
-    prompt = f"""手动再生成独立一期 X 与小红书选题。同日旧批已满也要重新选 {DAILY_TARGET} 条。全程只备稿，不发布、排程、创建 GitHub 发行包或修改项目。
+    prompt = f"""手动再生成独立一期多平台选题，基础稿分别提供 X 与小红书版本。同日旧批已满也要重新选 {DAILY_TARGET} 条。全程只备稿，不发布、排程、创建 GitHub 发行包或修改项目。
 本次实际工作目录为 {work}，每次执行命令先明确切到该绝对路径。Python 可执行文件为 {python}。
 FFmpeg：{ffmpeg}。ffprobe：{ffprobe}。Ego Browser：{browser}。路径有空格时在 PowerShell 使用 & 和单引号执行。
 技能参考副本为 {references / 'SKILL.md'}；在本次工作目录运行 {sources / 'discover.py'}、{sources / 'pool.py'}，
@@ -302,7 +302,7 @@ GitHub 项目及有已核实主项目仓库的游戏、AI 作品，文案末行�
 X 正文放在 text 文件；每稿另填 xhs={{title,body,tags}}，独立标题不超过20个UTF-16单位，正文连同追加话题不超过1000单位，最多5个不同话题名称，不带井号。
 两边都写像推荐给朋友的简短分享，惊喜落在可核实的动作、结果或用途上，短行之间空一行。保留作者归属与条件，不虚构亲测、夸大效果或诱导互动。两份正文末行遵循同一GitHub优先规则。
 每个附件显式填写 media.ai_generated 布尔值，只有一手说明或实际模型输出明确证明附件含AI生成内容时才为true，不能从scope=ai或工具界面推断。无法确认须继续核实，保留原素材、画幅、署名和来源证据。
-使用 batch.py build 的 v7 selection 格式；历史v6包可回读，但不能省去新交付的xhs和媒体标记。定时选题、换批与网站部署不授权社交平台发布，只有用户在工具中的明确发布点击才能提交。
+使用 batch.py build 的 v7 selection 格式；历史v6包可回读，但不能省去新交付的xhs和媒体标记。发布层按已审定基础稿适配抖音、快手、B站和视频号，原片和封面复用，不因扩平台重复制作或下载；外部作品保留作者来源，不声明原创，主项目源码优先GitHub。定时选题、换批与网站部署不授权社交平台发布，只有用户在工具中的明确发布点击才能提交。
 
 清单引用的原片与封面按去重后的实际文件字节累计，总计须小于等于 {MAX_SITE_BYTES - MAX_MANIFEST_BYTES} 字节。
 优先保留原画质、看点完整且精短的演示，在 {DAILY_TARGET} 个名额间统筹容量；超额时用另一件合格作品替换，仍须补足数量。

@@ -323,10 +323,11 @@ button svg, a svg, summary svg, .section-title svg, .body-head svg { display: bl
 .publish-target:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 3px; }
 .publish-target:disabled + span { cursor: default; }
 .publish-edit-head { justify-content: space-between; margin: 0 0 8px; min-height: 31px; }
-.publish-tabs { display: flex; align-items: center; gap: 3px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: #0d0c10; }
-.publish-tab { padding: 5px 9px; border: 0; border-radius: 5px; background: transparent; color: var(--quiet); font-size: 12px; }
+.publish-tabs { min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: thin; display: flex; align-items: center; gap: 3px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: #0d0c10; }
+.publish-tab { flex: none; white-space: nowrap; padding: 5px 9px; border: 0; border-radius: 5px; background: transparent; color: var(--quiet); font-size: 12px; }
 .publish-tab[aria-selected=true] { background: #2c2935; color: var(--ink); }
-.publish-edit-head .publish-copy { min-height: 29px; padding: 0 9px; font-weight: 500; }
+.publish-edit-head .publish-copy { flex: none; min-height: 29px; padding: 0 9px; font-weight: 500; }
+.publish-editors { min-width: 0; }
 .publish-editor { display: grid; gap: 8px; min-width: 0; }
 .publish-field { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 11px; border: 1px solid var(--line); border-radius: 8px; background: #0d0d10; }
 .publish-field:focus-within { border-color: var(--accent-line); outline: 1px solid var(--accent-line); }

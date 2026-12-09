@@ -1,5 +1,17 @@
 """Platform-specific copy with conservative defaults for historical editions."""
 import re
+from urllib.parse import urlsplit
+
+PLATFORM_ORDER = ("x", "xhs", "douyin", "kuaishou", "bilibili", "channels")
+PLATFORM_NAMES = {"x": "X", "xhs": "小红书", "douyin": "抖音", "kuaishou": "快手", "bilibili": "B站", "channels": "视频号"}
+PLATFORM_LIMITS = {
+    "x": {"title": 0, "body": 2500, "tags": 0},
+    "xhs": {"title": 20, "body": 1000, "tags": 5},
+    "douyin": {"title": 30, "body": 1000, "tags": 5},
+    "kuaishou": {"title": 30, "body": 500, "tags": 5, "body_includes_title": True},
+    "bilibili": {"title": 80, "body": 2000, "tags": 10, "min_tags": 1, "body_excludes_tags": True},
+    "channels": {"title": 16, "body": 1000, "tags": 5, "min_title": 6, "title_alphanumeric": True},
+}
 
 # Editorial titles for the currently published edition; new editions supply xhs in their selection.
 TITLES = {
@@ -71,17 +83,166 @@ def xhs_copy(entry, supplied=None):
     return validate_xhs({"title": TITLES.get(entry["id"]) or short_title(entry),
                          "body": entry["body"], "tags": tags})
 
+def source_credit(entry):
+    media, showcase = entry.get("media") or {}, entry.get("showcase") or {}
+    def web_url(value):
+        if not isinstance(value, str) or re.search(r"[\x00-\x20]", value):
+            return ""
+        try:
+            url = urlsplit(value)
+            return value if url.scheme in {"http", "https"} and url.hostname and not url.username and not url.password else ""
+        except ValueError:
+            return ""
+    source = web_url(media.get("source")) or web_url(showcase.get("post")) or web_url(entry.get("url"))
+    author = ""
+    post = web_url(showcase.get("post")) or source
+    if post:
+        url = urlsplit(post)
+        match = re.fullmatch(r"/([A-Za-z0-9_]{1,15})/status/\d+/?", url.path)
+        if url.hostname in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} and match:
+            author = "@" + match[1]
+    return {"source_url": source, "source_author": author, "original": False}
+
+
+def fit_title(text, limit):
+    text = re.sub(r"\s+", " ", text).strip()
+    if length(text) <= limit:
+        return text
+    simpler = re.sub(r"竟然|居然|直接|真的|原来|突然", "", text)
+    if length(simpler) <= limit:
+        return simpler
+    for part in re.split(r"[，。！？：,!?;；]", simpler):
+        if 5 <= length(part.strip()) <= limit:
+            return part.strip()
+    result = ""
+    for char in simpler:
+        if length(result + char) > limit - 1:
+            break
+        result += char
+    return result + "…"
+
+
+def channels_title(text):
+    clean = "".join(char for char in text if char.isalnum())
+    if length(clean) > 16:
+        clean = re.sub(r"竟然|居然|直接|真的|原来|突然", "", clean)
+    if length(clean) < 6:
+        clean += "作品效果演示"
+    result = ""
+    for char in clean:
+        if length(result + char) > 16:
+            break
+        result += char
+    return result
+
+
+def validate_video_copy(value, platform):
+    if platform not in PLATFORM_ORDER[2:]:
+        raise ValueError("未知的发布平台。")
+    name, limits = PLATFORM_NAMES[platform], PLATFORM_LIMITS[platform]
+    if not isinstance(value, dict) or set(value) != {"title", "body", "tags"}:
+        raise ValueError(name + "文案须含标题、正文和话题。")
+    title, body, tags = value["title"], value["body"], value["tags"]
+    if not isinstance(title, str) or not title.strip() or re.search(r"[\x00-\x1f]", title) or length(title) > limits["title"]:
+        raise ValueError(f"{name}标题请控制在{limits['title']}字以内。")
+    if platform == "channels" and (length(title.strip()) < 6 or not title.strip().isalnum()):
+        raise ValueError("视频号短标题请填写6到16字，只使用文字和数字。")
+    if not isinstance(body, str) or not body.strip() or "\x00" in body:
+        raise ValueError("请填写" + name + "正文。")
+    if platform == "bilibili" and tags == []:
+        raise ValueError("请为B站填写至少1个标签。")
+    if not isinstance(tags, list) or len(tags) > limits["tags"]:
+        raise ValueError(f"{name}话题最多{limits['tags']}个。")
+    if any(not isinstance(tag, str) or not re.fullmatch(r"[\w\u3400-\u9fff-]{1,20}", tag) or length(tag) > 20 for tag in tags) or len(set(tags)) != len(tags):
+        raise ValueError("话题只填写名称，不含井号、空格或链接。")
+    rendered = body
+    if platform == "kuaishou" and body.splitlines()[0].strip() != title.strip():
+        rendered = title + "\n\n" + body
+    if tags and platform != "bilibili":
+        rendered += "\n\n" + " ".join("#" + tag for tag in tags)
+    if length(rendered) > limits["body"]:
+        raise ValueError(f"{name}正文和话题请控制在{limits['body']}字以内。")
+    return {"title": title.strip(), "body": body.strip(), "tags": list(tags)}
+
+
+def video_copy(entry, platform):
+    supplied = (entry.get("platform_copy") or {}).get(platform)
+    if supplied is not None:
+        return validate_video_copy(supplied, platform)
+    base = xhs_copy(entry)
+    title = (channels_title(base["title"]) if platform == "channels" else
+             fit_title(entry["title"] if platform == "bilibili" else base["title"], PLATFORM_LIMITS[platform]["title"]))
+    tags = list(base["tags"])[:PLATFORM_LIMITS[platform]["tags"]]
+    if platform == "bilibili" and not tags:
+        tags = ["AI" if entry.get("scope") == "ai" else "游戏开发"]
+    credit = source_credit(entry)
+    repository = entry.get("repository")
+    main_url = repository.get("url") if isinstance(repository, dict) else repository if isinstance(repository, str) else None
+    main_url = main_url or entry.get("url")
+    paragraphs = [value.strip() for value in re.split(r"\n\s*\n", base["body"]) if value.strip()]
+    if not main_url:
+        main_url = next((value for value in reversed(paragraphs) if re.fullmatch(r"https?://\S+", value)), None)
+    body_lines = []
+    for paragraph in paragraphs:
+        kept = [line for line in paragraph.splitlines() if not re.fullmatch(r"https?://\S+", line.strip())]
+        if kept:
+            body_lines.append("\n".join(kept))
+    if platform in {"douyin", "kuaishou", "channels"}:
+        body_lines = body_lines[:3]
+    attribution = []
+    if credit["source_author"]:
+        attribution.append("原作者：" + credit["source_author"])
+    if credit["source_url"] and credit["source_url"] != main_url:
+        attribution.append("素材来源：" + credit["source_url"])
+    tail = "\n".join(attribution)
+    if main_url:
+        tail = (tail + "\n\n" if tail else "") + main_url
+    suffix = "\n\n" + tail if tail else ""
+    topics = "\n\n" + " ".join("#" + tag for tag in tags) if tags and platform != "bilibili" else ""
+    prefix = title + "\n\n" if platform == "kuaishou" else ""
+    budget = PLATFORM_LIMITS[platform]["body"] - length(prefix + suffix + topics)
+    if budget <= 0:
+        raise ValueError(PLATFORM_NAMES[platform] + "来源信息过长，请精简后重试。")
+    kept = []
+    for paragraph in body_lines or [base["title"]]:
+        candidate = "\n\n".join(kept + [paragraph])
+        if length(candidate) <= budget:
+            kept.append(paragraph)
+            continue
+        for sentence in re.findall(r"[^。！？!?\n]+[。！？!?]?", paragraph):
+            candidate = "\n\n".join(kept + [sentence.strip()])
+            if length(candidate) <= budget:
+                kept.append(sentence.strip())
+            else:
+                break
+        break
+    if not kept:
+        kept = [fit_title(base["title"], budget)]
+    return validate_video_copy({"title": title, "body": "\n\n".join(kept) + suffix, "tags": tags}, platform)
+
+
 def default_copy(entry, platforms=("x", "xhs")):
-    return {platform: ({"body": entry["body"]} if platform == "x" else xhs_copy(entry)) for platform in platforms}
+    result = {}
+    for platform in platforms:
+        if platform not in PLATFORM_ORDER:
+            raise ValueError("未知的发布平台。")
+        result[platform] = ({"body": entry["body"]} if platform == "x" else xhs_copy(entry)
+                            if platform == "xhs" else video_copy(entry, platform))
+    return result
+
 
 def validate_copy(value, platforms):
-    if not isinstance(value, dict) or set(value) - {"x", "xhs"}:
+    if not isinstance(value, dict) or set(value) - set(PLATFORM_ORDER):
         raise ValueError("发布文案格式无效。")
     result = {}
     for platform in platforms:
         part = value.get(platform)
         if platform == "xhs":
             result[platform] = validate_xhs(part)
+        elif platform in PLATFORM_ORDER[2:]:
+            result[platform] = validate_video_copy(part, platform)
+        elif platform != "x":
+            raise ValueError("未知的发布平台。")
         elif not isinstance(part, dict) or set(part) != {"body"} or not isinstance(part["body"], str) or not part["body"].strip() or len(part["body"]) > 2500 or "\x00" in part["body"]:
             raise ValueError("X 正文为空或过长。")
         else:

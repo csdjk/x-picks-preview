@@ -1,5 +1,5 @@
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
-import {mountPublisher} from "./publisher.js?v=2";
+import {mountPublisher} from "./publisher.js?v=3";
 
 const scopeLabels = {game: '游戏与开发', ai: 'AI', github: 'GitHub'};
 const mediaLabels = {image: '图片', video: '视频', gif: 'GIF', text: '纯文本'};

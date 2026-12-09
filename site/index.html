@@ -6,9 +6,9 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=18">
+  <link rel="stylesheet" href="style.css?v=19">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=20"></script>
+  <script type="module" src="app.js?v=21"></script>
   <script type="module" src="regenerate.js?v=1"></script>
 </head>
 <body>
@@ -114,23 +114,9 @@
       </div>
       <section class="publish-panel" hidden aria-label="发布到平台">
         <div class="publish-heading"><h3>发布</h3><span class="publish-media"></span><button class="publish-close secondary" type="button" aria-label="收起发布面板" title="收起">×</button></div>
-        <div class="publish-selection" role="group" aria-label="选择发布平台">
-          <span>发布到</span>
-          <label class="publish-target-choice"><input class="publish-target" data-platform="x" type="checkbox" checked><span>X</span></label>
-          <label class="publish-target-choice"><input class="publish-target" data-platform="xhs" type="checkbox" checked><span>小红书</span></label>
-        </div>
-        <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案">
-          <button class="publish-tab" type="button" role="tab" data-platform="x" aria-selected="false" tabindex="-1">X 文案</button>
-          <button class="publish-tab" type="button" role="tab" data-platform="xhs" aria-selected="true">小红书文案</button>
-        </div><button class="publish-copy secondary" type="button">复制</button></div>
-        <div class="publish-editor" data-editor="x" role="tabpanel" aria-label="X 文案" hidden>
-          <label class="publish-field"><span class="sr-only">X 正文</span><textarea data-copy="x-body" rows="6" spellcheck="false" aria-label="X 正文"></textarea></label>
-        </div>
-        <div class="publish-editor" data-editor="xhs" role="tabpanel" aria-label="小红书文案">
-          <label class="publish-field publish-title-field"><span class="sr-only">小红书标题</span><input data-copy="xhs-title" type="text" placeholder="标题" aria-label="小红书标题" spellcheck="false"><span class="publish-title-count" aria-live="polite">0/20</span></label>
-          <label class="publish-field"><span class="sr-only">小红书正文</span><textarea data-copy="xhs-body" rows="6" spellcheck="false" aria-label="小红书正文"></textarea></label>
-          <label class="publish-field publish-tags-field"><span>话题</span><input data-copy="xhs-tags" type="text" placeholder="#游戏开发 #AI" aria-label="小红书话题，使用空格分隔" spellcheck="false"></label>
-        </div>
+        <div class="publish-selection" role="group" aria-label="选择发布平台"></div>
+        <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案"></div><button class="publish-copy secondary" type="button">复制</button></div>
+        <div class="publish-editors"></div>
         <p class="publish-notice" role="status" aria-live="polite" hidden></p>
         <div class="publish-results" aria-label="各平台发布状态" aria-live="polite" hidden></div>
         <div class="publish-footer">

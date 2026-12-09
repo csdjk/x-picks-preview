@@ -279,10 +279,10 @@ class PublisherHttpTests(unittest.TestCase):
                 self.assert_message(body, "发布请求含重复字段。")
         self.assert_no_work()
 
-    def test_body_limit_is_20000_utf8_bytes(self):
+    def test_body_limit_is_120000_utf8_bytes(self):
         data = encode(PAYLOAD)
         self.assertGreater(len(data), len(data.decode("utf-8")))
-        accepted = data + b" " * (20000 - len(data))
+        accepted = data + b" " * (120000 - len(data))
         status, _, body = self.request("POST", headers=self.headers, body=accepted)
         self.assertEqual(status, 202)
         self.assertEqual(json.loads(body), self.job)
@@ -295,7 +295,7 @@ class PublisherHttpTests(unittest.TestCase):
 
     def test_missing_invalid_length_and_transfer_encoding_never_reach_publisher(self):
         cases = [
-            ({"Content-Length": length}, b"") for length in ("0", "-1", "invalid", "20001")
+            ({"Content-Length": length}, b"") for length in ("0", "-1", "invalid", "120001")
         ] + [
             ({"Transfer-Encoding": "chunked"}, b"0\r\n\r\n"),
             ({"Transfer-Encoding": "identity"}, encode(PAYLOAD)),

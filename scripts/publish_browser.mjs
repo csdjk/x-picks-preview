@@ -3,14 +3,38 @@ import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {prepareX, publishX} from './x_draft.mjs';
 import {prepareXhs, publishXhs} from './xhs_publish.mjs';
+import {prepareDouyin, publishDouyin} from './douyin_publish.mjs';
+import {prepareKuaishou, publishKuaishou} from './kuaishou_publish.mjs';
+import {prepareBilibili, publishBilibili} from './bilibili_publish.mjs';
+import {prepareChannels, publishChannels} from './channels_publish.mjs';
 import {openTaskWorkspace, saveTaskWorkspace, finishTaskWorkspace, cleanupTaskWorkspace, hasTaskControl} from './task_space.mjs';
 
-const originFor = {x: 'https://x.com', xhs: 'https://creator.xiaohongshu.com'};
-const reviewFor = {x: 'https://x.com/home', xhs: 'https://creator.xiaohongshu.com/'};
-const methods = {x: {prepare: prepareX, publish: publishX}, xhs: {prepare: prepareXhs, publish: publishXhs}};
+const originsFor = {
+  x: ['https://x.com'], xhs: ['https://creator.xiaohongshu.com','https://www.xiaohongshu.com'],
+  douyin: ['https://creator.douyin.com','https://www.douyin.com'],
+  kuaishou: ['https://cp.kuaishou.com','https://www.kuaishou.com'],
+  bilibili: ['https://member.bilibili.com','https://www.bilibili.com'],
+  channels: ['https://channels.weixin.qq.com'],
+};
+const reviewFor = {x:'https://x.com/home',xhs:'https://creator.xiaohongshu.com/',
+  douyin:'https://creator.douyin.com/creator-micro/content/manage',
+  kuaishou:'https://cp.kuaishou.com/article/manage/video',
+  bilibili:'https://member.bilibili.com/platform/upload-manager/article',
+  channels:'https://channels.weixin.qq.com/platform/post/list'};
+const methods = {
+  x:{prepare:prepareX,publish:publishX},xhs:{prepare:prepareXhs,publish:publishXhs},
+  douyin:{prepare:prepareDouyin,publish:publishDouyin},kuaishou:{prepare:prepareKuaishou,publish:publishKuaishou},
+  bilibili:{prepare:prepareBilibili,publish:publishBilibili},channels:{prepare:prepareChannels,publish:publishChannels},
+};
+const platformURL = (platform, value) => {
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password && originsFor[platform].includes(url.origin);
+  } catch { return false; }
+};
 const output = event => console.log('PUBLISH_EVENT ' + JSON.stringify(event));
 const needsUser = report => ['login', 'user_editing', 'uncertain'].includes(report?.state)
-  || /验证码|安全验证|二次验证|登录|手动接管|控制权|user.?control|space.*(?:inactive|unassigned)/i.test(report?.message || '');
+  || /验证码|安全验证|二次验证|登录|手动接管|控制权|通知权限|浏览器权限|permission.?prompt|requires? (?:user|manual)|user.?control|space.*(?:inactive|unassigned)/i.test(report?.message || '');
 
 async function cancelled(filename) {
   try { return JSON.parse(await readFile(filename, 'utf8')).cancel === true; }
@@ -21,8 +45,9 @@ function verifyRequest(data) {
   if (!data || !['prepare', 'publish', 'open'].includes(data.action) || !path.isAbsolute(data.workspace_file || '')
       || !path.isAbsolute(data.cancel_file || '') || typeof data.draft_key !== 'string'
       || !/^[a-f0-9]{32}$/.test(data.source_nonce || '') || !Array.isArray(data.platforms)
-      || !data.platforms.length || data.platforms.length > 2 || new Set(data.platforms).size !== data.platforms.length
+      || !data.platforms.length || data.platforms.length > Object.keys(methods).length || new Set(data.platforms).size !== data.platforms.length
       || data.platforms.some(p => !methods[p]) || (data.action === 'publish' && data.confirm_publish !== true)
+      || !data.copy || !data.revisions || data.platforms.some(p => !data.copy[p])
       || !data.actions || Object.keys(data.actions).length !== data.platforms.length
       || data.platforms.some(p => !['prepare', 'publish', 'open'].includes(data.actions[p])
         || (data.actions[p] === 'publish' && data.confirm_publish !== true)
@@ -35,11 +60,10 @@ async function selectPage(task, state, data, platform, save) {
   const key = data.draft_key + '/' + platform + '/' + (data.revisions[platform] || 0);
   const tabs = await task.tabs();
   const previous = state.drafts[key];
-  const tab = previous && tabs.find(tab => tab.targetId === previous.target && (
-    tab.url.startsWith(originFor[platform] + '/') || (platform === 'xhs' && tab.url.startsWith('https://www.xiaohongshu.com/'))));
+  const tab = previous && tabs.find(tab => tab.targetId === previous.target && platformURL(platform, tab.url));
   if (tab) {
     const page = tab.label ? task.page(tab.label) : await task.adopt(tab.page);
-    return {page, draft: previous, saveDraft: () => save(data.workspace_file, state)};
+    return {page, draft: previous, resumeDraft: previous.resumeDraft, saveDraft: () => save(data.workspace_file, state)};
   }
   const submitted = previous?.submission_started || previous?.published;
   if (data.action !== 'open' && submitted) return {draft: previous, locked: true};
@@ -48,10 +72,14 @@ async function selectPage(task, state, data, platform, save) {
   const page = blank ? task.page(blank.label) : await task.newPage();
   const target = (await task.tabs()).find(tab => tab.label === page.label)?.targetId;
   if (!target) throw new Error('没有找到平台编辑标签页。');
-  const draft = submitted ? {...previous, target} : {target, token: randomUUID(), ready: false};
+  const restore = !submitted && ['douyin','kuaishou'].includes(platform)
+    ? (previous?.ready ? previous : previous?.resumeDraft) : null;
+  const resumeDraft = restore ? {...restore, resumeDraft: undefined} : undefined;
+  const draft = submitted ? {...previous, target} : {target, token: randomUUID(), ready: false,
+    ...(resumeDraft ? {resumeDraft} : {})};
   state.drafts[key] = draft;
   await save(data.workspace_file, state);
-  return {page, draft, created: true, saveDraft: () => save(data.workspace_file, state)};
+  return {page, draft, created: true, resumeDraft, saveDraft: () => save(data.workspace_file, state)};
 }
 
 export async function runPublish(data, {
@@ -94,7 +122,7 @@ export async function runPublish(data, {
             report(platform, value);
             if (needsUser(value)) { retainRemaining(index + 1, '请先完成当前平台的操作，再继续。'); break; }
           } else if ((await context.page.url()) === 'about:blank') {
-            await context.page.goto(context.draft.url || reviewFor[platform]);
+            await context.page.goto(platformURL(platform, context.draft.url) ? context.draft.url : reviewFor[platform]);
           }
           if (!await control(state)) { retainRemaining(index); break; }
           await context.page.cdp('Page.bringToFront', {});
@@ -165,7 +193,7 @@ export async function runCleanup(data, {cleanup = cleanupTaskWorkspace} = {}) {
 if (globalThis.xPicksPublishRequest) {
   try {
     const filename = globalThis.xPicksPublishRequest;
-    if (!path.isAbsolute(filename) || (await stat(filename)).size > 40000) throw new Error('本机发布请求无效。');
+    if (!path.isAbsolute(filename) || (await stat(filename)).size > 120000) throw new Error('本机发布请求无效。');
     const request = JSON.parse(await readFile(filename, 'utf8'));
     const result = request.action === 'cleanup' ? await runCleanup(request) : await runPublish(request);
     console.log('PUBLISH_RESULT ' + JSON.stringify(result));
