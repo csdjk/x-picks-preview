@@ -140,7 +140,7 @@ def project_repository(candidate):
 
 
 def preferred_project_link(source, candidate, body):
-    """Use the reviewed project website in both the published entry and its draft."""
+    """Keep the reviewed work page for source checks; accept its verified repository in copy."""
     website = source.get("official_website") or candidate.get("official_website")
     if not website:
         return candidate, body
@@ -149,10 +149,27 @@ def preferred_project_link(source, candidate, body):
     match = source.get("work_match", candidate.get("work_match"))
     require(isinstance(match, dict) and match.get("work_url") == website,
             "请在 work_match 中核对与该代表帖一致的项目官网")
-    old_url = candidate["url"]
+    repository = project_repository(candidate) if candidate.get("content_kind") != "original_summary" else None
+    preferred = repository["url"] if repository else website
     text, separator, last_line = body.rpartition("\n")
-    require(separator and last_line in (old_url, website), "正文末行须单列已核实的旧入口或项目官网")
-    return {**candidate, "url": website}, text + separator + website
+    require(separator and last_line in (candidate["url"], website, preferred),
+            "正文末行须单列已核实的旧入口、项目官网或上游仓库")
+    return {**candidate, "url": website}, text + separator + preferred
+
+
+def posting_entry(entry):
+    """Choose the reviewed upstream for publishing without changing work/media evidence."""
+    repository = entry.get("repository")
+    if not repository or entry.get("original"):
+        return entry
+    validate_repository(entry)
+    url = repository["url"]
+    text, separator, last_line = entry["body"].rpartition("\n")
+    require(separator and text.strip() and last_line in (entry["url"], url),
+            "正文末行须单列已核实的作品入口或上游仓库")
+    sources = [{"kind": "official", "label": "项目仓库", "url": url},
+               *(link for link in entry["sources"] if link["url"].lower() != url.lower())]
+    return {**entry, "url": url, "body": text + separator + url, "sources": sources}
 
 
 def validate_repository(entry):
@@ -479,6 +496,8 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
             prior = previous.get(event)
             if prior and "repository" not in prior:
                 prior = {**prior, "repository": repository}
+            entry = posting_entry(entry)
+            prior = posting_entry(prior) if prior else None
             entry["showcase"] = reviewed_showcase(source, candidate, entry, paths, prior)
             items.append(entry)
     def ranking(entry):

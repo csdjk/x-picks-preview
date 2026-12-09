@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from batch import collect_sources, preferred_project_link, previous_items, project_repository, validate_repository
+from batch import collect_sources, posting_entry, preferred_project_link, previous_items, project_repository, validate_repository
 from visual_review import discovery_links, rank, reviewed_showcase, validate_showcase
 
 
@@ -60,21 +60,76 @@ class VisualReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             project_repository({**game, "github_repo": "https://github.com/topics/shader"})
 
-    def test_reviewed_website_leads_draft_and_source_list(self):
+    def test_repository_leads_copy_while_work_match_keeps_the_reviewed_website(self):
+        from media_identity import check_source_match
         repo = "https://github.com/studio/demo"
         site = "https://studio.github.io/demo/"
-        candidate = {"scope": "github", "url": repo, "post": self.candidate["post"]}
-        draft = f"项目开源了。\n\n{repo}"
-        self.assertEqual(preferred_project_link({}, candidate, draft), (candidate, draft))
-        source = {"official_website": site, "work_match": {"work_url": site}}
-        reviewed, body = preferred_project_link(source, candidate, draft)
-        sources = collect_sources(source, reviewed, project_repository(candidate))
-        self.assertEqual((reviewed["url"], body), (site, f"项目开源了。\n\n{site}"))
-        self.assertEqual([s["url"] for s in sources], [site, repo, candidate["post"]])
-        for changed, text in (({**source, "work_match": {"work_url": repo}}, draft),
+        post = self.candidate["post"]
+        match = {"work_url": site, "post": post, "post_work": "Demo", "page_work": "Demo",
+                 "basis": "作者原帖与官网展示同一个项目。", "post_video": "none"}
+        source = {"official_website": site, "work_match": match}
+        for scope in ("github", "ai", "game"):
+            for old_url, ending in ((repo, repo), (site, site), (site, repo)):
+                with self.subTest(scope=scope, old_url=old_url, ending=ending):
+                    candidate = {"scope": scope, "url": old_url, "post": post, "github_repo": repo}
+                    original = copy.deepcopy(candidate)
+                    reviewed, body = preferred_project_link(source, candidate, f"项目开源了！\n\n{ending}")
+                    check_source_match(reviewed, source)
+                    entry = {"scope": scope, "url": reviewed["url"], "body": body, "original": False,
+                             "repository": project_repository(candidate),
+                             "sources": collect_sources(source, reviewed, project_repository(candidate)),
+                             "media": {"source": site, "sha256": "unchanged"}}
+                    snapshot = copy.deepcopy(entry)
+                    published = posting_entry(entry)
+                    self.assertEqual(candidate, original)
+                    self.assertEqual(entry, snapshot)
+                    self.assertEqual(reviewed["url"], site)
+                    self.assertEqual((published["url"], published["body"]), (repo, f"项目开源了！\n\n{repo}"))
+                    self.assertEqual([s["url"] for s in published["sources"]], [repo, site, post])
+                    self.assertEqual(published["sources"][0]["kind"], "official")
+                    self.assertEqual(published["media"], entry["media"])
+                    self.assertEqual(posting_entry(published), published)
+        for changed, text in (({**source, "work_match": {**match, "work_url": repo}}, f"正文\n\n{repo}"),
                               (source, "正文\n\nhttps://example.com/unrelated")):
             with self.subTest(changed=changed, text=text), self.assertRaises(ValueError):
                 preferred_project_link(changed, candidate, text)
+
+    def test_existing_github_project_without_website_override_is_migrated_explicitly(self):
+        repo = "https://github.com/SalesforceAIResearch/BLIP-3D"
+        site = "https://weikaih04.github.io/blip3d/"
+        candidate = {"scope": "ai", "url": site, "github_repo": repo}
+        draft = f"只给一张椅子照片，就能绕到背后看！\n\n{site}"
+        reviewed, body = preferred_project_link({}, candidate, draft)
+        self.assertEqual((reviewed, body), (candidate, draft))
+        entry = {"scope": "ai", "url": site, "body": body, "original": False,
+                 "repository": project_repository(candidate), "sources": collect_sources({}, candidate, project_repository(candidate))}
+        result = posting_entry(entry)
+        self.assertEqual(result["body"], draft.rpartition("\n")[0] + "\n" + repo)
+        self.assertEqual(result["sources"][1], {"kind": "official", "label": "官方来源", "url": site})
+        new_draft = result["body"]
+        reviewed_new, body_new = preferred_project_link({}, candidate, new_draft)
+        self.assertEqual(reviewed_new["url"], site)
+        self.assertEqual(posting_entry({**entry, "body": body_new}), result)
+        with self.assertRaises(ValueError):
+            posting_entry({**entry, "body": "正文\n\nhttps://github.com/dependency/unrelated"})
+
+    def test_website_and_reference_only_entries_keep_their_original_destination(self):
+        old = "https://example.org/old"
+        site = "https://studio.github.io/demo/"
+        candidate = {"scope": "game", "url": old}
+        source = {"official_website": site, "work_match": {"work_url": site},
+                  "sources": [{"kind": "evidence", "label": "参考依赖", "url": "https://github.com/dependency/library"}]}
+        reviewed, body = preferred_project_link(source, candidate, f"可以试试这个玩法！\n\n{old}")
+        self.assertEqual((reviewed["url"], body), (site, f"可以试试这个玩法！\n\n{site}"))
+        self.assertIsNone(project_repository(reviewed))
+        entry = {"scope": "game", "url": site, "body": body, "original": False,
+                 "repository": None, "sources": collect_sources(source, reviewed)}
+        self.assertEqual(posting_entry(entry), entry)
+        legacy = {key: value for key, value in entry.items() if key != "repository"}
+        self.assertEqual(posting_entry(legacy), legacy)
+        original = {**entry, "original": True, "repository": {"url": "https://github.com/studio/demo",
+                                                               "domain": "game", "stars": None}}
+        self.assertEqual(posting_entry(original), original)
 
     def test_repo_refresh_preserves_original_view_sample(self):
         self.candidate.update(views_post=self.candidate["post"], views_observed="2026-12-08T08:00:00+08:00")

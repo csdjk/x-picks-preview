@@ -295,6 +295,7 @@ FFmpeg：{ffmpeg}。ffprobe：{ffprobe}。Ego Browser：{browser}。路径有空
 先读取 {work / 'excluded.json'}（event、原帖数字 ID、作品地址、素材 SHA）及 {work / 'feedback-rules.json'}，严格排除同看点、
 同一原帖、同一作品和旧素材。另查近 30 天候选/已发。用实际游戏、AI 和 GitHub 频道、作者原帖与一手资源，
 按技能的发现、来源、实际浏览量、画面、分辨率和评分标准核实。优先复用既有选题专用 Ego 后台页，保持用户当前焦点，不新开用户可见的 Space，不触碰发帖草稿；没有合适页面时回读可核验的公开来源并记录访问限制。
+GitHub 项目及有已核实主项目仓库的游戏、AI 作品，文案末行优先 github_repo；非 GitHub 项目优先官网。候选 url/work_match.work_url 保留真实核验入口，不把依赖库、参考仓库或 github.io 网站当作主仓库。
 视觉作品核实原片/封面；按原有规则核查可用纯文字说明的技术突破。{DAILY_TARGET} 条均使用短行中文文案与准确来源，按现有 batch.py build 的 selection 格式，
 清单引用的原片与封面按去重后的实际文件字节累计，总计须小于等于 {MAX_SITE_BYTES - MAX_MANIFEST_BYTES} 字节。
 优先保留原画质、看点完整且精短的演示，在 {DAILY_TARGET} 个名额间统筹容量；超额时用另一件合格作品替换，仍须补足数量。

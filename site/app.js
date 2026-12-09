@@ -227,15 +227,17 @@ function sourcesFor(entry) {
 }
 
 function projectPageLink(link, entry) {
-  if (!entry.repository || !entry.url || entry.original) return;
-  const host = new URL(entry.url).hostname.replace(/^www\./, '');
-  if (['x.com', 'twitter.com'].includes(host)) return;
-  if (host === 'github.com') return;
+  if (!entry.repository || entry.original) return;
+  const project = [{url: entry.url}, ...sourcesFor(entry).filter(source => source.kind === 'official')]
+    .find(source => source.url && !['github.com', 'x.com', 'twitter.com'].includes(
+      new URL(source.url).hostname.replace(/^www\./, '')));
+  if (!project) return;
+  const host = new URL(project.url).hostname.replace(/^www\./, '');
   const labels = {'huggingface.co': '项目页', 'arxiv.org': '论文页'};
   const label = labels[host] || '项目官网';
-  link.href = entry.url;
+  link.href = project.url;
   link.textContent = label + ' ↗';
-  link.title = entry.url;
+  link.title = project.url;
   link.hidden = false;
 }
 
