@@ -22,7 +22,7 @@ async function harness(t) {
     }
   });
   const source = (await readFile(new URL('../site/publisher.js', import.meta.url), 'utf8'))
-    .replace(/from '\.\/publication-history\.js\?v=1'/, 'from ' + JSON.stringify(historyURL))
+    .replace(/from '\.\/publication-history\.js\?v=\d+'/, 'from ' + JSON.stringify(historyURL))
     + '\nexport {makeModel, selectedWork, platformReport, active, applyReport, draw, submit, platformAction};\n';
   const publisher = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
   return {history, publisher};
@@ -131,7 +131,7 @@ test('a platform retry can resume a different job in the same edition without se
   model.selected = ['xhs'];
   model.loaded = true;
   history.ingestPublication({event: entry.id, edition: 'same',
-    platforms: {xhs: {state: 'error', intent: 'publish', job_id: 'failed-job', edition: 'same', updated_at: 110}},
+    platforms: {xhs: {state: 'error', intent: 'publish', can_retry: true, job_id: 'failed-job', edition: 'same', updated_at: 110}},
     publish_targets: ['xhs'], updated_at: 110});
   const calls = [];
   globalThis.fetch = async (url, options) => {
@@ -146,4 +146,46 @@ test('a platform retry can resume a different job in the same edition without se
   assert.equal(calls[1].job_id, 'failed-job');
   assert.equal(model.pending, false);
   assert.equal(model.routing, false);
+});
+
+test('blocked platform resumes its own approved job without resending completed or uncertain platforms', async t => {
+  const {history, publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'same');
+  const multiCopy = {...structuredClone(copy), bilibili: {title: 'B 站草稿', body: '视频说明', tags: ['游戏']}};
+  const blocked = {state: 'blocked', can_retry: true, intent: 'publish', blocked_by: 'kuaishou',
+    message: '任务 Space 的控制权已交给你，B 站尚未执行。', job_id: 'blocked-job', edition: 'same', updated_at: 110};
+  model.job = {id: 'blocked-job', event: entry.id, edition: 'same', state: 'partial', updated_at: 110,
+    platforms: {x: published, xhs: {state: 'uncertain', updated_at: 110}, bilibili: blocked}};
+  model.copy = multiCopy; model.loaded = true; model.selected = ['x', 'xhs', 'bilibili'];
+  history.ingestPublication({event: entry.id, edition: 'same', platforms: model.job.platforms,
+    publish_targets: model.selected, updated_at: 110});
+  assert.deepEqual(p.selectedWork(model), ['bilibili']);
+  assert.equal(p.active(model), false);
+  assert.equal(p.platformReport(model, 'bilibili').message, blocked.message);
+  const calls = [];
+  globalThis.fetch = async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    return {ok: true, json: async () => ({copy: multiCopy, job: model.job})};
+  };
+  await p.platformAction(model, {markSource: () => 'source'}, 'retry', 'bilibili');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, 'retry');
+  assert.equal(calls[0].job_id, 'blocked-job');
+  assert.deepEqual(calls[0].platforms, ['bilibili']);
+});
+
+test('a stale retry click cannot resubmit a published or uncertain platform', async t => {
+  const {publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'same');
+  model.copy = structuredClone(copy); model.loaded = true;
+  const calls = [];
+  globalThis.fetch = async () => {calls.push('unexpected retry'); throw new Error('unexpected');};
+  for (const state of ['published', 'uncertain']) {
+    model.job = {id: 'job', event: entry.id, edition: 'same', state: 'partial',
+      platforms: {xhs: {state, can_retry: true, intent: 'publish'}}};
+    await p.platformAction(model, {markSource: () => 'source'}, 'retry', 'xhs');
+  }
+  model.job.platforms.xhs = {state: 'blocked', can_retry: false, intent: 'publish'};
+  await p.platformAction(model, {markSource: () => 'source'}, 'retry', 'xhs');
+  assert.deepEqual(calls, []);
 });

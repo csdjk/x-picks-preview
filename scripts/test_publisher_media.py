@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 from PIL import Image, ImageChops, ImageDraw
 from platform_copy import PLATFORM_ORDER, default_copy
-from publisher import available_platforms, media_for_job, douyin_covers
+from publisher import available_platforms, media_for_job, douyin_covers, channels_covers, bilibili_cover
 
 
 EDITION = "2026-12-09T20:58:29+08:00"
@@ -68,10 +68,14 @@ class PlatformMediaTests(unittest.TestCase):
         self.assertEqual({data["cover_file"] for data in result.values()}, {str(cover_path)})
         self.assertEqual(hashlib.sha256(cover_path.read_bytes()).hexdigest(), cover_sha)
         for platform, data in result.items():
-            if platform == "douyin":
+            if platform in {"douyin", "channels"}:
                 for key in ("cover_file_vertical", "cover_file_horizontal"):
                     self.assertTrue(Path(data[key]).is_file())
                     self.assertNotEqual(data[key], str(cover_path))
+            elif platform == "bilibili":
+                self.assertTrue(Path(data["cover_file_horizontal"]).is_file())
+                self.assertEqual(data["cover_layout"]["kind"], "bilibili-shared-4x3-16x9-v1")
+                self.assertNotIn("cover_file_vertical", data)
             else:
                 self.assertNotIn("cover_file_vertical", data)
                 self.assertNotIn("cover_file_horizontal", data)
@@ -81,6 +85,55 @@ class PlatformMediaTests(unittest.TestCase):
             self.assertEqual(result[platform]["source_url"], POST)
             self.assertEqual(result[platform]["source_author"], "@artist")
         self.assertEqual(video_path.read_bytes(), b"verified-original-video-fixture")
+
+    def test_channels_covers_avoid_native_height_resampling_and_keep_the_whole_image(self):
+        source = self.root / "channels-source.png"
+        picture = Image.new("RGB", (1920, 1080), (90, 140, 180))
+        ImageDraw.Draw(picture).rectangle((0, 0, 1919, 1079), outline=(255, 20, 20), width=8)
+        picture.save(source)
+        original_bytes = source.read_bytes()
+        result = channels_covers(source, self.cache)
+        for direction, size in [("vertical", (810, 1080)), ("horizontal", (1440, 1080))]:
+            target = Path(result["cover_file_" + direction])
+            stamp = target.stat().st_mtime_ns
+            with Image.open(target) as padded:
+                self.assertEqual(padded.size, size)
+                expected = picture.copy()
+                expected.thumbnail(size, Image.Resampling.LANCZOS)
+                left, top = (size[0]-expected.width)//2, (size[1]-expected.height)//2
+                recovered = padded.crop((left, top, left+expected.width, top+expected.height))
+                self.assertIsNone(ImageChops.difference(expected, recovered).getbbox())
+            self.assertEqual(channels_covers(source, self.cache), result)
+            self.assertEqual(target.stat().st_mtime_ns, stamp)
+        self.assertEqual(source.read_bytes(), original_bytes)
+
+    def test_bilibili_cover_keeps_all_source_edges_in_both_native_crops(self):
+        for size in [(80, 120), (120, 120), (160, 90)]:
+            with self.subTest(size=size):
+                source = self.root / f"cover-{size[0]}-{size[1]}.png"
+                picture = Image.new("RGB", size, (90, 140, 180))
+                pen = ImageDraw.Draw(picture)
+                pen.rectangle((0, 0, size[0]-1, size[1]-1), outline=(255, 20, 20), width=2)
+                picture.save(source)
+                result = bilibili_cover(source, self.cache)
+                target = Path(result["cover_file_horizontal"])
+                stamp = target.stat().st_mtime_ns
+                with Image.open(target) as padded:
+                    w, h = padded.size
+                    self.assertEqual(w * 3, h * 4)
+                    self.assertLessEqual(w, 1440)
+                    safe_h = w * 9 // 16
+                    top = (h - safe_h) // 2
+                    # One-pixel centering parity is permitted, but no source pixel is cropped.
+                    recovered = padded.crop(((w-size[0])//2, (h-size[1])//2,
+                                             (w-size[0])//2+size[0], (h-size[1])//2+size[1]))
+                    self.assertIsNone(ImageChops.difference(picture, recovered).getbbox())
+                    self.assertGreaterEqual((h-size[1])//2, top)
+                    self.assertLessEqual((h-size[1])//2+size[1], top+safe_h)
+                self.assertEqual(result["cover_layout"]["source_sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
+                self.assertEqual(result["cover_layout"]["sha256"], hashlib.sha256(target.read_bytes()).hexdigest())
+                self.assertEqual(bilibili_cover(source, self.cache), result)
+                self.assertEqual(target.stat().st_mtime_ns, stamp)
 
     def test_animation_capability_comes_from_verified_frames_not_gif_extension(self):
         for animated in (False, True):

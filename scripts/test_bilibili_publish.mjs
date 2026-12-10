@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {prepareBilibili,publishBilibili,validateBilibiliInput,BILIBILI_ENTRY_URL,BILIBILI_SELECTORS} from './bilibili_publish.mjs';
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import crypto from 'node:crypto';
+import {prepareBilibili,publishBilibili,validateBilibiliInput,inspectBilibili,BILIBILI_ENTRY_URL,BILIBILI_SELECTORS} from './bilibili_publish.mjs';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'xpicks-bilibili-'));
 const media=path.join(dir,'sample.mp4');fs.writeFileSync(media,'private adapter fixture');
 test.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
@@ -207,5 +210,344 @@ test('foreign, unmatched or stale success cannot resolve a submitted job',async(
   assert.equal((await publishBilibili(input,ctx)).state,'uncertain');
   Object.assign(ctx.page.state,{success:true,receiptTitle:input.title,receiptSignature:'new-proof',...change});
   assert.equal((await publishBilibili(input,ctx)).state,'uncertain');assert.equal(submissions(ctx.page),1);
+ }
+});
+
+// Sanitized native markup fixtures exercise the actual parser, not FakePage state.
+const domRequire=createRequire(import.meta.url);
+const {parseHTML}=domRequire(process.env.X_PICKS_DOM_TEST_MODULE||
+  fileURLToPath(new URL('../../Temp/x-picks-ui-dom-test/node_modules/linkedom',import.meta.url)));
+async function inspectMarkup(html,setup=()=>{}) {
+ const {window}=parseHTML(html);
+ const hidden=el=>{for(let p=el;p?.nodeType===1;p=p.parentElement)if(p.hasAttribute('hidden')||p.style.display==='none'||p.style.visibility==='hidden')return true;return false;};
+ const style=el=>({display:hidden(el)?'none':el.style.display||'block',visibility:el.style.visibility||'visible',pointerEvents:el.style.pointerEvents||'auto'});
+ window.getComputedStyle=style;
+ window.HTMLElement.prototype.getBoundingClientRect=function(){return {width:hidden(this)?0:100,height:hidden(this)?0:30,left:0,top:0,right:100,bottom:30};};
+ for(const input of window.document.querySelectorAll('input'))input.checked=input.hasAttribute('checked');
+ setup(window.document);
+ const values={window,document:window.document,getComputedStyle:style,location:new URL(BILIBILI_ENTRY_URL)};
+ const before=Object.fromEntries(Object.keys(values).map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+ for(const [key,value] of Object.entries(values))Object.defineProperty(globalThis,key,{value,writable:true,configurable:true});
+ try {return {state:await inspectBilibili({evaluate:async(fn,arg)=>fn(arg)}),document:window.document};}
+ finally {for(const [key,descriptor] of Object.entries(before)){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];}}
+}
+const markup=name=>fs.readFileSync(new URL('fixtures/bilibili/'+name+'.html',import.meta.url),'utf8');
+test('actual native zero-percent upload is busy and its labels are not selected tags',async()=>{
+ const {state}=await inspectMarkup(markup('uploading'));
+ assert.equal(state.hasEditor,true);assert.equal(state.hasStatement,true);
+ assert.equal(state.uploadBusy,true);assert.equal(state.mediaReady,false);
+ assert.deepEqual(state.fileNames,['sample']);assert.deepEqual(state.tags,[]);
+ assert.equal(state.hasCategory,true);assert.equal(state.category,'游戏');
+ assert.equal(state.coverReady,false);assert.equal(state.coverSignature,'');
+});
+test('actual completed upload reads native auto tags, Quill copy and span submit',async()=>{
+ const {state,document}=await inspectMarkup(markup('uploaded'),doc=>{
+  doc.querySelector('.archive-info-editor[editor_id="desc_at_editor"] .ql-editor').innerHTML='<p>只保留简介</p><p><br></p><p>第二段！</p>';
+  doc.body.insertAdjacentHTML('beforeend','<textarea placeholder="填写简介">aaaaaaaa</textarea><div class="ql-clipboard" contenteditable="true">ignore me</div>');
+ });
+ assert.equal(state.uploadBusy,false);assert.equal(state.mediaReady,true);
+ assert.deepEqual(state.tags,['生活记录','记录','学习']);
+ assert.equal(state.text,'只保留简介\n\n第二段！');
+ assert.equal(state.submitEnabled,true);
+ assert.equal(document.querySelector('[data-xpicks-bilibili-publish]').className,'submit-add');
+});
+test('native statement selection is read from its value, never the visible option list',async()=>{
+ const {state}=await inspectMarkup(markup('uploaded'),doc=>{
+  doc.querySelector('.creation-statement-container input').value='含AI生成内容';
+  doc.querySelector('.bcc-select-list-wrap').style.display='';
+ });
+ assert.equal(state.statement,'含AI生成内容');assert.equal(state.aiDeclared,true);
+ assert.notEqual(state.copyright,'original');
+});
+test('native category is scoped to the partition control instead of unrelated selects',async()=>{
+ const {state}=await inspectMarkup(markup('uploaded'),doc=>{
+  doc.body.insertAdjacentHTML('beforeend','<p class="select-item-cont">其他下拉值</p>');
+ });
+ assert.equal(state.hasCategory,true);assert.equal(state.category,'游戏');
+});
+test('new native disabled submit cannot be clicked',async()=>{
+ const {state}=await inspectMarkup(markup('uploaded'),doc=>doc.querySelector('.submit-add').classList.add('disabled'));
+ assert.equal(state.submitEnabled,false);
+});
+test('draft edits during durable submit persistence stop the only click',async()=>{
+ const {ctx,input}=await ready();const save=ctx.saveDraft;
+ ctx.saveDraft=async()=>{await save();if(ctx.draft.submission_started)ctx.page.state.title='用户刚修改的标题';};
+ assert.equal((await publishBilibili(input,ctx)).state,'uncertain');
+ assert.equal(submissions(ctx.page),0);
+ assert.equal(ctx.draft.submission_started,true);
+ assert.equal((await publishBilibili(input,ctx)).state,'uncertain');
+ assert.equal(submissions(ctx.page),0);
+});
+
+class NativePage extends FakePage {
+ constructor(){super({statement:'',hasStatement:false,editRevision:0,settingsSafe:true});}
+ async setInputFiles(selector,files) {
+  await super.setInputFiles(selector,files);
+  if(selector===BILIBILI_SELECTORS.upload)Object.assign(this.state,{hasStatement:true,copyright:'',hasSource:false,category:'游戏',tags:['生活记录','记录','学习'],...this.nativeAfterUpload});
+ }
+ async evaluate(fn,arg){
+  if(String(fn).includes('data-xpicks-bilibili-remove-tag')){this.removeTag=arg;return this.state.tags.includes(arg);}
+  return super.evaluate(fn,arg);
+ }
+ async click(selector){
+  if(selector===BILIBILI_SELECTORS.statement||selector===BILIBILI_SELECTORS.category){this.actions.push('click:'+selector);return;}
+  if(selector==='[data-xpicks-bilibili-remove-tag=true]'){
+   this.actions.push('remove-tag:'+this.removeTag);
+   this.state.tags.splice(this.state.tags.indexOf(this.removeTag),1);this.afterMutation?.('remove-tag');return;
+  }
+  await super.click(selector);
+  if(['含AI生成内容','内容为转载'].includes(this.pending)){
+   this.state.statement=this.pending;this.state.aiDeclared=this.pending==='含AI生成内容';
+   this.state.copyright=this.pending==='内容为转载'?'repost':'';
+  }
+  if(['游戏','人工智能','科技数码'].includes(this.pending))this.state.category=this.pending;
+ }
+}
+const nativeData=()=>({...data(),text:data().text+'\n\n素材来源：'+data().source_url});
+test('modern native statement flow replaces automatic tags with exactly the approved tags',async()=>{
+ const page=new NativePage(),input=nativeData(),{ctx}=context(page);
+ assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+ assert.equal(page.state.statement,'内容为转载');assert.equal(page.state.hasSource,false);
+ assert.deepEqual(page.state.tags,input.tags);
+ assert.deepEqual(page.actions.filter(v=>v.startsWith('remove-tag:')),['remove-tag:生活记录','remove-tag:记录','remove-tag:学习']);
+ assert.equal(submissions(page),0);
+});
+test('modern AI declaration keeps source and selects AI only when game tags are absent',async()=>{
+ for(const [tags,category] of [[['图形开发'],'人工智能'],[['游戏开发'],'游戏']]){
+  const input={...nativeData(),ai_generated:true,tags};const page=new NativePage(),{ctx}=context(page);
+  assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+  assert.equal(page.state.category,category);assert.equal(page.state.statement,'含AI生成内容');
+  assert.equal(page.state.copyright,'');assert.ok(page.state.text.includes(input.source_url));
+ }
+});
+test('native metadata is preserved when a trusted edit happened during upload',async()=>{
+ const page=new NativePage();page.nativeAfterUpload={editRevision:1,tags:['用户选择的标签']};
+ const {ctx}=context(page);
+ assert.equal((await prepareBilibili(nativeData(),ctx)).state,'user_editing');
+ assert.deepEqual(page.state.tags,['用户选择的标签']);
+ assert.equal(page.actions.some(v=>v.startsWith('fill:')||v.startsWith('remove-tag:')),false);
+});
+test('concurrent native user changes are not overwritten while removing auto tags',async()=>{
+ const page=new NativePage();page.afterMutation=stage=>{if(stage==='remove-tag')page.state.title='用户输入的新标题';};
+ const {ctx}=context(page);
+ assert.equal((await prepareBilibili(nativeData(),ctx)).state,'user_editing');
+ assert.equal(page.state.title,'用户输入的新标题');assert.equal(submissions(page),0);
+});
+test('native statement workflow refuses source-less sharing copy before claiming it is ready',async()=>{
+ const page=new NativePage(),{ctx}=context(page);
+ assert.equal((await prepareBilibili(data(),ctx)).state,'error');
+ assert.equal(submissions(page),0);
+});
+
+test('derived dual-ratio cover requires matching source, checksum and PNG dimensions',()=>{
+ const source=path.join(dir,'source.png'),derived=path.join(dir,'safe-cover.png');
+ fs.writeFileSync(source,Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAAD0lEQVR4nGNgGAWjgDoAAAJMAAF39xgkAAAAAElFTkSuQmCC','base64'));fs.copyFileSync(source,derived);
+ const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+ const manifest={kind:'bilibili-shared-4x3-16x9-v1',source_sha256:sha(source),sha256:sha(derived),width:16,height:12};
+ const input={...data(),cover_file:source,cover_file_horizontal:derived,cover_layout:manifest};
+ const approved=validateBilibiliInput(input);
+ assert.deepEqual(approved.cover_layout,manifest);
+ for(const patch of [{kind:'unknown'},{width:32},{height:16},{sha256:'a'.repeat(64)},{source_sha256:'b'.repeat(64)}]){
+  assert.throws(()=>validateBilibiliInput({...input,cover_layout:{...manifest,...patch}}),/封面校验/);
+ }
+ fs.appendFileSync(derived,'changed bytes');
+ assert.throws(()=>validateBilibiliInput(input),/封面校验/);
+});
+test('saved native cover reads the actual background image without adopting its add icon',async()=>{
+ const html=markup('uploaded').replace(/<div class="cover-main">[\s\S]*?<\/div><\/div><\/div><\/div>/,
+  '<div class="cover-main"><div class="cover-slot"><div class="cover-img" style="background-image:url(https://archive.biliimg.com/bfs/archive/example.jpg)">封面设置</div></div></div>');
+ const {state}=await inspectMarkup(html);
+ assert.match(state.coverSignature,/archive\.biliimg\.com/);
+});
+
+test('requests without derived cover retain the exact pre-upgrade request fingerprint',()=>{
+ const input=data(),stat=fs.statSync(input.media_file);
+ const legacy=crypto.createHash('sha256').update(JSON.stringify([input.draft_key,input.title,input.text,input.tags,input.source_url,input.media_file,stat.size,stat.mtimeMs,'',false])).digest('hex');
+ assert.equal(validateBilibiliInput(input).request_hash,legacy);
+});
+test('adding derived cover can only upgrade an exact owned unmodified pre-cover request',async()=>{
+ const source=path.join(dir,'upgrade-source.png'),derived=path.join(dir,'upgrade-safe.png');
+ fs.writeFileSync(source,Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAAD0lEQVR4nGNgGAWjgDoAAAJMAAF39xgkAAAAAElFTkSuQmCC','base64'));fs.copyFileSync(source,derived);
+ const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+ const original={...data(),cover_file:source},upgrade={...original,cover_file_horizontal:derived,
+  cover_layout:{kind:'bilibili-shared-4x3-16x9-v1',source_sha256:sha(source),sha256:sha(derived),width:16,height:12}};
+ for(const mutation of [null,'token','copy','cover_done','cover_in_progress','modal','started','old-hash']) {
+  const {ctx}=await ready(original);ctx.draft.ready=false;delete ctx.draft.bilibili.cover_done;
+  const oldHash=ctx.draft.bilibili.request_hash;
+  if(mutation==='token')ctx.page.state.token='different';
+  if(mutation==='copy')ctx.page.state.text='用户修改';
+  if(mutation==='cover_done')ctx.draft.bilibili.cover_done=true;
+  if(mutation==='cover_in_progress')ctx.draft.bilibili.cover_in_progress=true;
+  if(mutation==='modal')ctx.page.state.coverOpen=true;
+  if(mutation==='started')ctx.draft.submission_started=true;
+  if(mutation==='old-hash')ctx.draft.bilibili.request_hash='mismatch';
+  ctx.page.actions=[];
+  await prepareBilibili(upgrade,ctx);
+  assert.equal(ctx.draft.bilibili.request_hash,mutation==='old-hash'?'mismatch':mutation?oldHash:validateBilibiliInput(upgrade).request_hash,mutation||'safe upgrade');
+  assert.equal(submissions(ctx.page),0);
+ }
+});
+
+test('completed paste with clipboard-restoration failure is acknowledged without a second paste',async()=>{
+ const page=new NativePage(),evaluate=page.evaluate.bind(page);
+ page.evaluate=async(fn,arg)=>String(fn).includes("tagName==='TEXTAREA'")?false:evaluate(fn,arg);
+ page.keyboard.paste=async({text})=>{page.actions.push('paste');page.state.text=text;
+  throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');};
+ const {ctx}=context(page),input=nativeData();
+ assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+ assert.equal(page.actions.filter(v=>v==='paste').length,1);
+ assert.equal(ctx.draft.bilibili.pending_operation,undefined);
+ assert.equal(ctx.draft.bilibili.body_done,true);
+ assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+ assert.equal(page.actions.filter(v=>v==='paste').length,1);
+});
+test('native asynchronous field commits are awaited without repeating their action',async()=>{
+ for(const field of ['title','text','tags','statement','category']){
+  const page=new NativePage(),input={...nativeData(),tags:['图形开发'],ai_generated:true};
+  const fill=page.fill.bind(page),press=page.press.bind(page),click=page.click.bind(page);
+  const defer=async(action)=>{const before=structuredClone(page.state[field]);await action();const after=structuredClone(page.state[field]);
+   if(JSON.stringify(before)!==JSON.stringify(after)){page.state[field]=before;setTimeout(()=>{page.state[field]=after;},100);}};
+  if(field==='title'||field==='text')page.fill=async(selector,value)=>defer(()=>fill(selector,value));
+  if(field==='tags')page.press=async(selector,key)=>defer(()=>press(selector,key));
+  if(field==='statement'||field==='category')page.click=async(selector)=>defer(()=>click(selector));
+  const {ctx}=context(page);assert.equal((await prepareBilibili(input,ctx)).state,'ready',field);
+  assert.equal(ctx.draft.bilibili.pending_operation,undefined,field);
+ }
+});
+test('a pending exact completed operation resumes read-only, while unrelated edits remain protected',async()=>{
+ for(const foreign of [false,true]){
+  const {ctx,input}=await ready();ctx.draft.ready=false;ctx.draft.bilibili.body_done=false;
+  ctx.draft.bilibili.last.text='';
+  ctx.draft.bilibili.pending_operation={key:'body',token:ctx.draft.token,request_hash:ctx.draft.bilibili.request_hash,
+   before:structuredClone(ctx.draft.bilibili.last),allow:['text'],expected:{text:input.text},complete:{body_done:true}};
+  if(foreign)ctx.page.state.coverSignature='user-replaced-cover';
+  ctx.page.actions=[];
+  const result=await prepareBilibili(input,ctx);
+  assert.equal(result.state,foreign?'user_editing':'ready');
+  assert.deepEqual(ctx.page.actions,[]);
+  assert.equal(ctx.draft.bilibili.body_done,!foreign);
+ }
+});
+test('legacy interrupted paste can be acknowledged only as the exact approved body on the same draft',async()=>{
+ for(const changed of [null,'text','token','settingsSignature']){
+  const {ctx,input}=await ready();ctx.draft.ready=false;ctx.draft.bilibili.body_done=false;ctx.draft.bilibili.last.text='';
+  if(changed)ctx.page.state[changed]='user-change';
+  ctx.page.actions=[];
+  assert.equal((await prepareBilibili(input,ctx)).state,changed?'user_editing':'ready');
+  assert.deepEqual(ctx.page.actions,[]);
+ }
+});
+
+function nativeCoverData() {
+ const source=path.join(dir,'native-source.png'),derived=path.join(dir,'native-cover.png');
+ fs.writeFileSync(source,Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAAD0lEQVR4nGNgGAWjgDoAAAJMAAF39xgkAAAAAElFTkSuQmCC','base64'));fs.copyFileSync(source,derived);
+ const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+ return {...nativeData(),cover_file:source,cover_file_horizontal:derived,
+  cover_layout:{kind:'bilibili-shared-4x3-16x9-v1',source_sha256:sha(source),sha256:sha(derived),width:16,height:12}};
+}
+class NativeCoverPage extends NativePage {
+ constructor(){super();this.preview=['before-a','before-b'];this.coverUploads=0;this.coverSaves=0;this.coverOpens=0;}
+ async evaluate(fn,arg){
+  const source=String(fn);
+  if(source.includes('const canvases=')&&source.includes('Promise.all'))return [...this.preview];
+  if(source.includes('window.__xpicksBilibiliCoverSave')&&arg?.previews){this.coverReceipt={...arg};return true;}
+  if(source.includes('const item=window.__xpicksBilibiliCoverSave'))return this.coverReceipt?structuredClone(this.coverReceipt):null;
+  return super.evaluate(fn,arg);
+ }
+ async setInputFiles(selector,files){
+  if(selector===BILIBILI_SELECTORS.coverFile){this.actions.push('native-cover-upload');this.coverUploads++;
+   this.preview=['verified-a','verified-b'];this.state.userCoverSelected=true;return;}
+  return super.setInputFiles(selector,files);
+ }
+ async click(selector){
+  if(selector==='.cover-editor .button.submit'){
+   this.actions.push('native-cover-save');this.coverSaves++;
+   this.state.coverSignature='saved-cover-signature';this.state.coverReady=true;this.state.coverOpen=false;
+   Object.assign(this.coverReceipt,{saved_signature:this.state.coverSignature,observed_at:Date.now()});
+   if(this.failAfterSave)throw new Error('native save result interrupted');
+   return;
+  }
+  if(selector==='[data-xpicks-bilibili-choice="true"]'&&['封面设置','添加封面'].includes(this.pending)){
+   this.coverOpens++;if(this.failOpening){this.failOpening=false;throw new Error('opening was interrupted');}
+   this.actions.push('native-cover-open');this.state.coverOpen=true;return;
+  }
+  return super.click(selector);
+ }
+}
+test('native cover saves only after verified preview and retains its bound save receipt',async()=>{
+ const page=new NativeCoverPage(),{ctx}=context(page),input=nativeCoverData();
+ assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+ assert.equal(page.coverUploads,1);assert.equal(page.coverSaves,1);
+ assert.equal(ctx.draft.bilibili.cover_operation,undefined);
+ assert.deepEqual(ctx.draft.bilibili.cover_receipt.previews,['verified-a','verified-b']);
+ assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+ assert.equal(page.coverUploads,1);assert.equal(page.coverSaves,1);
+});
+test('interrupted native cover opening can resume only from its unchanged pre-open snapshot',async()=>{
+ const page=new NativeCoverPage();page.failOpening=true;
+ const {ctx}=context(page),input=nativeCoverData();
+ assert.equal((await prepareBilibili(input,ctx)).state,'user_editing');
+ assert.equal(ctx.draft.bilibili.cover_operation.stage,'opening');
+ assert.equal(page.coverUploads,0);
+ assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+ assert.equal(page.coverOpens,2);assert.equal(page.coverUploads,1);assert.equal(page.coverSaves,1);
+});
+test('a native cover save is reconciled read-only and never confirmed twice after an exception',async()=>{
+ const page=new NativeCoverPage();page.failAfterSave=true;
+ const {ctx}=context(page),input=nativeCoverData();
+ assert.equal((await prepareBilibili(input,ctx)).state,'user_editing');
+ assert.equal(ctx.draft.bilibili.cover_operation.stage,'saving');
+ assert.equal(page.coverSaves,1);
+ assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+ assert.equal(page.coverUploads,1);assert.equal(page.coverSaves,1);
+});
+test('mismatched native save receipt preserves the editor instead of repeating confirmation',async()=>{
+ const page=new NativeCoverPage();page.failAfterSave=true;
+ const {ctx}=context(page),input=nativeCoverData();
+ await prepareBilibili(input,ctx);
+ page.coverReceipt.previews=['other','preview'];
+ assert.equal((await prepareBilibili(input,ctx)).state,'user_editing');
+ assert.equal(page.coverUploads,1);assert.equal(page.coverSaves,1);
+ assert.notEqual(ctx.draft.bilibili.cover_done,true);
+});
+
+test('recovery waits for the already saved native background image without another retry click',async()=>{
+ const page=new NativeCoverPage();page.failAfterSave=true;
+ const {ctx}=context(page),input=nativeCoverData();
+ await prepareBilibili(input,ctx);page.state.coverReady=false;
+ page.onWait=source=>{if(source.includes('__xpicksBilibiliCover'))page.state.coverReady=true;};
+ assert.equal((await prepareBilibili(input,ctx)).state,'ready');
+ assert.equal(page.coverUploads,1);assert.equal(page.coverSaves,1);
+});
+
+for(const phase of ['click','receipt wait','locked receipt read']) {
+ test('native control interruption during '+phase+' remains structured after the Bilibili submit lock',async()=>{
+  const {ctx,input}=await ready(),failure=new Error('Browser permission prompt requires user action.');
+  if(phase==='click')ctx.page.beforeSubmit=()=>{throw failure;};
+  if(phase==='receipt wait')ctx.page.onWait=src=>{if(src.includes('投稿成功'))throw failure;};
+  if(phase==='locked receipt read') {
+   assert.equal((await publishBilibili(input,ctx)).state,'uncertain');
+   const evaluate=ctx.page.evaluate.bind(ctx.page);
+   ctx.page.evaluate=async(fn,arg)=>{if(String(fn).includes('const categoryNode'))throw failure;return evaluate(fn,arg);};
+  }
+  const outcome=await publishBilibili(input,ctx);
+  assert.equal(outcome.state,'uncertain');assert.equal(outcome.workspace_blocked,true);assert.equal(outcome.control_required,true);
+  assert.equal(ctx.draft.submission_started,true);assert.equal(ctx.draft.published,undefined);assert.equal(submissions(ctx.page),1);
+  assert.equal((await publishBilibili(input,ctx)).state,'uncertain');assert.equal(submissions(ctx.page),1);
+ });
+}
+test('native permission interruption during Bilibili upload wait stops before mutating the draft',async()=>{
+ const {ctx}=context();
+ ctx.page.onWait=src=>{if(src.includes('上传完成'))throw new Error('EGO_USER_CONTROL: control lost');};
+ const outcome=await prepareBilibili(data(),ctx);
+ assert.equal(outcome.workspace_blocked,true);assert.equal(outcome.control_required,true);
+ assert.equal(ctx.page.actions.includes('paste'),false);assert.equal(ctx.draft.submission_started,undefined);
+});
+test('platform verification and ordinary Bilibili submit errors remain local uncertainties',async()=>{
+ for(const message of ['安全验证需要完成','receipt interrupted','media upload permission denied']) {
+  const {ctx,input}=await ready();ctx.page.beforeSubmit=()=>{throw new Error(message);};
+  const outcome=await publishBilibili(input,ctx);
+  assert.equal(outcome.state,'uncertain');assert.equal(outcome.workspace_blocked,undefined);assert.equal(outcome.control_required,undefined);
+  assert.equal(ctx.draft.submission_started,true);assert.equal(submissions(ctx.page),1);
  }
 });

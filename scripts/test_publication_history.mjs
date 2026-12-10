@@ -253,3 +253,21 @@ test('records for different events cannot overwrite each other', async t => {
   const next = m.mergePublication(first, record({event: 'unrelated'}));
   assert.equal(next, first);
 });
+
+test('unattempted blocked platforms remain visible in history and cannot complete the plan', async t => {
+  const {module: m} = await harness(t);
+  const blocked = {state: 'blocked', can_retry: true, intent: 'publish', blocked_by: 'kuaishou',
+    message: '任务 Space 需要你处理，视频号尚未执行。', job_id: 'remaining', edition: 'later', updated_at: at + 60};
+  const value = m.mergePublication(null, record({publish_targets: ['x', 'channels'],
+    platforms: {x: receipt(), channels: blocked}, updated_at: at + 60}));
+  assert.equal(value.completed, false);
+  assert.equal(value.has_success, true);
+  assert.equal(value.platforms.channels.state, 'blocked');
+  assert.equal(value.platforms.channels.can_retry, true);
+  assert.equal(value.platforms.channels.blocked_by, 'kuaishou');
+  assert.equal(value.platforms.channels.message, blocked.message);
+  const resumed = m.mergePublication(value, record({platforms: {channels: {...blocked, state: 'preparing', updated_at: at + 61}},
+    updated_at: at + 61}));
+  assert.equal(resumed.platforms.channels.state, 'preparing');
+  assert.equal(resumed.platforms.x.state, 'published');
+});

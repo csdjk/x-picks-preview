@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {prepareChannels,publishChannels,validateChannelsInput,CHANNELS_ENTRY_URL,CHANNELS_SELECTORS} from './channels_publish.mjs';
+import {deflateSync,inflateSync} from 'node:zlib';
+import crypto from 'node:crypto';
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {prepareChannels,publishChannels,validateChannelsInput,inspectChannels,inspectChannelsCover,clickChannels,CHANNELS_ENTRY_URL,CHANNELS_SELECTORS} from './channels_publish.mjs';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'xpicks-channels-'));
 const media=path.join(dir,'sample.mp4'),cover=path.join(dir,'sample.jpg');
 fs.writeFileSync(media,'video fixture');fs.writeFileSync(cover,'image fixture');
@@ -25,17 +29,27 @@ class FakePage {
   async evaluate(fn,request) {
     if(!request?.mode)throw new Error('Unexpected DOM request');
     switch(request.mode) {
-      case 'inspect':return structuredClone(this.state);
+      case 'inspect':
+        if(this.state.mediaReady&&this.state.covers.landscape.loaded&&this.state.covers.portrait.loaded&&this.state.errors[0]==='视频与默认封面仍在处理中')this.state.errors=[];
+        return structuredClone(this.state);
       case 'token':this.state.token=request.token;return true;
       case 'choice':this.pending=request.text;return this.missingChoice!==request.text;
       case 'coverEntry':this.pendingSlot=request.slot;return !this.missingCoverEntry&&this.state.coverSlots[request.slot];
       case 'coverFile':return !this.missingCoverFile&&this.state.coverOpen;
       case 'coverConfirm':this.confirmCrop=!!request.crop;return !this.missingCoverConfirm;
+      case 'coverDirect':return request.slot===this.state.coverRecommendationSlot&&!this.missingCoverDirect;
+      case 'coverProof':return this.coverNoProof?null:structuredClone(this.nativeCoverProof||null);
       default:return true;
     }
   }
   async goto(url){this.actions.push(['goto',url]);this.state.url=url;this.state.isChannels=true;}
-  async waitForFunction(){return true;}
+  async waitForFunction(fn,request){
+    if(request?.mode==='waitInitialCovers'&&(this.uploadPending||this.state.initialCoversReady===false||!this.state.covers.landscape.loaded||!this.state.covers.portrait.loaded)) {
+      if(this.failInitialCoverWait)throw new Error('EGO_USER_CONTROL: control is with user');
+      this.state.errors=['视频与默认封面仍在处理中'];
+    }
+    return true;
+  }
   async focus(selector){this.actions.push(['focus',selector]);}
   async fill(selector,value){this.actions.push(['fill',selector,value]);assert.equal(selector,CHANNELS_SELECTORS.title);this.state.title=value;this.afterMutation?.('title');}
   syncCover(){this.state.coverSignature=JSON.stringify(this.state.covers);}
@@ -46,6 +60,17 @@ class FakePage {
     if(selector===CHANNELS_SELECTORS.coverFile) {
       this.state.coverDialogPreview={...image('custom:'+this.pendingSlot),source:'data:image/jpeg;base64,'+fs.readFileSync(files[0]).toString('base64'),completeFrame:!this.coverClipped};
       if(this.needsCrop)this.state.cropOpen=true;
+      const bytes=fs.readFileSync(files[0]);
+      if(bytes.subarray(0,8).toString('hex')==='89504e470d0a1a0a') {
+        const width=bytes.readUInt32BE(16),height=bytes.readUInt32BE(20),parts=[];
+        for(let offset=8;offset+12<=bytes.length;){const length=bytes.readUInt32BE(offset);if(bytes.subarray(offset+4,offset+8).toString()==='IDAT')parts.push(bytes.subarray(offset+8,offset+8+length));offset+=length+12;}
+        const raw=inflateSync(Buffer.concat(parts)),rgba=Buffer.alloc(width*height*4);
+        for(let y=0;y<height;y++)raw.copy(rgba,y*width*4,y*(width*4+1)+1,(y+1)*(width*4+1));
+        const info=fs.statSync(files[0]),file={name:path.basename(files[0]),size:info.size,lastModified:Math.trunc(info.mtimeMs)};
+        this.nativeCoverProof={width,height,pixel_sha256:crypto.createHash('sha256').update(rgba).digest('hex'),
+          completeFrame:!this.coverClipped,slot:this.pendingSlot,files:[file]};
+        this.state.coverUploadFiles=[file];
+      }
       return;
     }
     assert.equal(selector,CHANNELS_SELECTORS.upload);
@@ -63,7 +88,16 @@ class FakePage {
       if(['含AI生成内容','内容为转载'].includes(this.pending)){this.state.contentLabel=this.pending;this.afterMutation?.('label');}
       return;
     }
-    if(selector===CHANNELS_SELECTORS.coverEntry){this.state.coverOpen=true;this.state.coverDialogPreview=image('auto:'+this.pendingSlot);return;}
+    if(selector===CHANNELS_SELECTORS.coverEntry){
+      if(this.recommendPortrait&&this.pendingSlot==='portrait'){
+        this.state.coverRecommendationOpen=true;this.state.coverRecommendationSlot=this.wrongRecommendedSlot?'landscape':'portrait';return;
+      }
+      this.state.coverOpen=true;this.state.coverSlot=this.pendingSlot;this.state.coverDialogPreview=image('auto:'+this.pendingSlot);return;
+    }
+    if(selector===CHANNELS_SELECTORS.coverDirect){
+      this.state.coverRecommendationOpen=false;this.state.coverRecommendationSlot='';
+      this.state.coverOpen=true;this.state.coverSlot=this.pendingSlot;this.state.coverDialogPreview=image('auto:'+this.pendingSlot);return;
+    }
     if(selector===CHANNELS_SELECTORS.coverConfirm) {
       if(this.confirmCrop){this.state.cropOpen=false;return;}
       if(this.coverSaveError)throw new Error('Cover save interrupted');
@@ -223,10 +257,22 @@ test('navigation, disappearing buttons, unrelated receipts and interrupted click
     assert.equal((await prepareChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),1);
   }
 });
-test('failed durable writes prevent the final click and do not clear the uncertainty lock',async()=>{
-  const {ctx,input}=await ready();ctx.saveDraft=async()=>{throw new Error('Disk full');};
-  assert.equal((await publishChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),0);
-  assert.equal((await publishChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),0);
+test('throwing or false durable writes prevent the final click and keep the uncertainty lock',async()=>{
+  for(const save of [async()=>{throw new Error('Disk full');},async()=>false]) {
+    const {ctx,input}=await ready();ctx.saveDraft=save;
+    assert.equal((await publishChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),0);
+    assert.equal((await publishChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),0);
+  }
+});
+test('edits and native blockers during durable write stop before the only final click',async()=>{
+  for(const patch of [{text:'用户刚修改的正文'},{title:'用户刚修改短标题'},{schedule:'scheduled'},
+    {mediaReady:false},{submitEnabled:false},{blockedDialog:true},{token:'lost'}]) {
+    const {ctx,input}=await ready(),save=ctx.saveDraft;
+    ctx.saveDraft=async()=>{const value=await save();Object.assign(ctx.page.state,patch);return value;};
+    assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+    assert.equal(submitted(ctx.page),0);
+    assert.equal(ctx.draft.submission_started,true);
+  }
 });
 test('stale success, disabled buttons, busy processing or open dialogs cannot submit',async()=>{
   for(const patch of [{success:true,receiptSignature:'old'},{submitEnabled:false},{uploadBusy:true},{mediaReady:false},{coverOpen:true},{cropOpen:true},{errors:['上传失败']}]) {
@@ -244,4 +290,441 @@ test('a preassigned random job token is claimed only on a fresh empty page',asyn
   const {ctx}=context();ctx.draft.token='preassigned-random-job-token';
   assert.equal((await prepareChannels(data(),ctx)).state,'ready');
   assert.equal(ctx.page.state.token,'preassigned-random-job-token');
+});
+
+// Run the actual rendered-DOM parser, independently of the adapter's FakePage.
+// linkedom is the existing test-only dependency shared with the UI DOM tests.
+const domRequire=createRequire(import.meta.url);
+const {parseHTML}=domRequire(process.env.X_PICKS_DOM_TEST_MODULE||
+  fileURLToPath(new URL('../../Temp/x-picks-ui-dom-test/node_modules/linkedom',import.meta.url)));
+async function inspectMarkup(html,options={}) {
+  const {window}=parseHTML('<html><body>'+(options.shadow?'<wujie-app></wujie-app>':html)+'</body></html>');
+  if(options.shadow)window.document.querySelector('wujie-app').attachShadow({mode:'open'}).innerHTML=html;
+  const style=el=>({display:el.hasAttribute('hidden')?'none':el.style.display||'block',
+    visibility:el.style.visibility||'visible',objectFit:'contain',clipPath:'none',transform:'none',
+    overflow:'visible',overflowX:'visible',overflowY:'visible'});
+  window.getComputedStyle=style;window.innerWidth=1280;window.innerHeight=900;
+  window.HTMLElement.prototype.getBoundingClientRect=function(){
+    let hidden=false;for(let el=this;el;el=el.parentElement)if(el.hasAttribute('hidden')||el.style.display==='none')hidden=true;
+    return {width:hidden?0:100,height:hidden?0:30,left:0,top:0,right:100,bottom:30};
+  };
+  const roots=[window.document,...[...window.document.querySelectorAll('*')].map(el=>el.shadowRoot).filter(Boolean)];
+  for(const root of roots) {
+    for(const input of root.querySelectorAll('input'))input.checked=input.hasAttribute('checked');
+    for(const img of root.querySelectorAll('img'))Object.assign(img,{complete:true,naturalWidth:320,naturalHeight:240});
+    for(const video of root.querySelectorAll('video'))Object.assign(video,{src:video.getAttribute('src')||'',currentSrc:video.getAttribute('src')||'',readyState:4});
+  }
+  const values={window,document:window.document,getComputedStyle:style,
+    location:new URL(options.url||'https://channels.weixin.qq.com/platform/post/create')};
+  const previous=Object.fromEntries(Object.keys(values).map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const [key,value] of Object.entries(values))Object.defineProperty(globalThis,key,{value,writable:true,configurable:true});
+  try {const page={evaluate:async(fn,arg)=>fn(arg)};return options.run?await options.run(page,window):await inspectChannels(page);}
+  finally {for(const [key,descriptor] of Object.entries(previous)){
+    if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];
+  }}
+}
+test('rendered native 不定时 radio means immediate publishing, never scheduled',async()=>{
+  const state=await inspectMarkup('<label><input type="radio" name="schedule" checked>不定时</label><label><input type="radio" name="schedule">定时</label>');
+  assert.equal(state.schedule,'immediate');
+  assert.deepEqual(JSON.parse(state.settingsSignature)[3],[['schedule',true],['schedule',false]]);
+});
+test('rendered selected schedule or explicit date remains scheduled',async()=>{
+  for(const html of [
+    '<label><input type="radio" name="schedule">不定时</label><label><input type="radio" name="schedule" checked>定时</label>',
+    '<label><input type="radio" checked>不定时</label><input placeholder="请选择时间" value="2026-12-11 18:00">',
+    '<label><input type="radio" checked>定时发表</label>',
+  ])assert.equal((await inspectMarkup(html)).schedule,'scheduled');
+});
+test('rendered immediate variants are exact and unselected radios stay unknown',async()=>{
+  for(const label of ['立即发表','立即发布','立即发送']) {
+    assert.equal((await inspectMarkup('<label><input type="radio" checked>'+label+'</label>')).schedule,'immediate');
+  }
+  for(const html of [
+    '<label><input type="radio">不定时</label><label><input type="radio">定时</label>',
+    '<label><input type="checkbox" checked>接收定时提醒</label>',
+    '<div hidden><label><input type="radio" checked>定时</label></div>',
+  ])assert.equal((await inspectMarkup(html)).schedule,'unknown');
+});
+test('an actual unchecked schedule checkbox can express immediate mode',async()=>{
+  assert.equal((await inspectMarkup('<label><input type="checkbox">定时发表</label>')).schedule,'immediate');
+  assert.equal((await inspectMarkup('<label><input type="checkbox" checked>定时发表</label>')).schedule,'scheduled');
+});
+
+function nativeComposer(extra='') {
+  // Reduced from the live 2026-12-10 shadow DOM; media and account data removed.
+  return '<div class="post-create-wrap"><div class="post-edit-wrap material-edit-wrap"><div class="form">'+
+    '<div class="form-item"><div class="label">封面预览</div><div class="cover-preview-wrap">'+
+    '<div class="vertical-cover-wrap"><img src="https://example.invalid/portrait.jpg"></div>'+
+    '<div class="horizon-cover-wrap"><img src="https://example.invalid/share.jpg"></div></div></div>'+
+    '<div class="form-item"><div class="label">视频描述</div><div class="post-desc-box">'+
+    '<div class="input-editor" contenteditable="" data-placeholder="添加描述"><p>第一行</p><p><br></p><p>第二行<br>第三行</p></div></div></div>'+
+    '<div class="form-item"><div class="label"><span>短标题</span></div><input placeholder="填写短标题有机会获得更多流量"></div>'+
+    '<div class="form-item"><div class="label">位置</div><div class="position-display"><span class="location-name">示例城市</span></div></div>'+
+    '<div class="post-time-wrap"><div class="form-item"><div class="label">定时发表</div>'+
+    '<label><input type="radio" checked>不定时</label><label><input type="radio">定时</label></div></div>'+
+    '<div class="form-item post-with-mark-tag"><div class="label"><span>视频标注</span></div>'+
+    '<div class="mark-tag-select"><div class="select-display"><span>含AI生成内容</span></div></div></div>'+
+    extra+'<div class="form-btns"><button>保存草稿</button><button>发表</button></div></div>'+
+    '<video src="blob:https://channels.weixin.qq.com/fixture-video"></video></div></div>';
+}
+test('actual blank contenteditable attribute is read from the verified shadow composer',async()=>{
+  const state=await inspectMarkup(nativeComposer(),{shadow:true});
+  assert.equal(state.hasEditor,true);
+  assert.equal(state.text,'第一行\n\n第二行\n第三行');
+  assert.equal(state.mediaReady,true);
+  assert.equal(state.composerVariant,'desktop-video-20261210');
+  assert.equal(state.original,'not_requested');
+  assert.equal(state.visibility,'platform_default');
+  assert.equal(state.schedule,'immediate');
+  assert.deepEqual(state.nativeChoices,[['位置','示例城市']]);
+});
+test('native default settings are limited to the exact complete verified composer',async()=>{
+  for(const [html,options] of [
+    [nativeComposer(),{url:'https://channels.weixin.qq.com/platform/post/edit'}],
+    [nativeComposer().replace('material-edit-wrap','other-editor'),{}],
+    [nativeComposer().replace('class="horizon-cover-wrap"','class="unknown-cover"'),{}],
+    [nativeComposer('<div class="form-item"><div class="label">可见范围</div><button>仅自己</button></div>'),{}],
+    [nativeComposer().replace('contenteditable=""','contenteditable="false"'),{}],
+  ]) {
+    const state=await inspectMarkup(html,options);
+    assert.equal(state.composerVariant,'');
+    assert.equal(state.original,'unknown');
+    assert.equal(state.visibility,'unknown');
+  }
+});
+test('explicit originality and restricted visibility override native defaults',async()=>{
+  const state=await inspectMarkup(nativeComposer('<label><input type="checkbox" checked>声明原创</label><select><option selected>仅自己</option></select>'));
+  assert.equal(state.original,'yes');
+  assert.equal(state.visibility,'restricted');
+});
+test('native selected location is signed so later edits change the settings snapshot',async()=>{
+  const before=await inspectMarkup(nativeComposer()),after=await inspectMarkup(nativeComposer().replace('示例城市','不显示位置'));
+  assert.notEqual(before.settingsSignature,after.settingsSignature);
+});
+
+test('Wujie locator no-input failure uses one native mouse click only after actual DOM hit tests agree',async()=>{
+  await inspectMarkup(nativeComposer(),{shadow:true,run:async(page,window)=>{
+    await inspectChannels(page);
+    const host=window.document.querySelector('wujie-app'),root=host.shadowRoot;
+    const target=root.querySelector(CHANNELS_SELECTORS.publish);
+    // The live Wujie child reports a backing Document instead of its real root.
+    target.getRootNode=()=>({nodeType:9});
+    root.elementFromPoint=()=>target;window.document.elementFromPoint=()=>host;
+    let attempts=0,clicks=0;
+    page.click=async()=>{attempts++;throw new Error('Locator matched 1 elements, but none can receive input; <wujie-app> intercepts pointer events');};
+    page.mouse={click:async(x,y)=>{clicks++;assert.equal(x,50);assert.equal(y,15);}};
+    await clickChannels(page,CHANNELS_SELECTORS.publish);
+    assert.equal(attempts,1);assert.equal(clicks,1);
+    root.elementFromPoint=()=>root.querySelector('.label');
+    await assert.rejects(()=>clickChannels(page,CHANNELS_SELECTORS.publish),/none can receive/);
+    assert.equal(clicks,1);
+    root.elementFromPoint=()=>target;window.document.elementFromPoint=()=>window.document.body;
+    await assert.rejects(()=>clickChannels(page,CHANNELS_SELECTORS.publish),/none can receive/);
+    assert.equal(clicks,1);
+  }});
+});
+test('generic click timeouts, permissions and uncertain dispatch never receive a mouse retry',async()=>{
+  for(const message of ['page.click timed out','user control active','permission prompt',
+    'Locator matched 1 elements, but none can receive input; <div> intercepts pointer events']) {
+    let clicks=0,inspects=0;
+    const page={click:async()=>{throw new Error(message);},evaluate:async()=>{inspects++;return {x:1,y:1};},mouse:{click:async()=>clicks++}};
+    await assert.rejects(()=>clickChannels(page,CHANNELS_SELECTORS.publish));
+    assert.equal(clicks,0);assert.equal(inspects,0);
+  }
+});
+
+function pngHeader(width,height,colour=0) {
+  const crc=bytes=>{let value=0xffffffff;for(const byte of bytes){value^=byte;for(let bit=0;bit<8;bit++)value=value&1?(value>>>1)^0xedb88320:value>>>1;}return (value^0xffffffff)>>>0;};
+  const chunk=(type,data)=>{const label=Buffer.from(type),out=Buffer.alloc(data.length+12);out.writeUInt32BE(data.length,0);label.copy(out,4);data.copy(out,8);out.writeUInt32BE(crc(Buffer.concat([label,data])),data.length+8);return out;};
+  const header=Buffer.alloc(13);header.writeUInt32BE(width,0);header.writeUInt32BE(height,4);header[8]=8;header[9]=6;
+  const stride=width*4,raw=Buffer.alloc(height*(stride+1));
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++){raw[y*(stride+1)+1+x*4]=colour;raw[y*(stride+1)+4+x*4]=255;}
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',header),chunk('IDAT',deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]);
+}
+test('paired complete-frame covers bind both exact files and reject a missing or wrong-ratio side',()=>{
+  const portrait=path.join(dir,'portrait.png'),landscape=path.join(dir,'landscape.png');
+  fs.writeFileSync(portrait,pngHeader(1080,1440));fs.writeFileSync(landscape,pngHeader(1440,1080));
+  const input={...data(),cover_file_vertical:portrait,cover_file_horizontal:landscape};
+  const first=validateChannelsInput(input);
+  assert.equal(first.coverFiles.portrait,portrait);assert.equal(first.coverFiles.landscape,landscape);
+  assert.equal(first.coverInfo.length,2);
+  assert.throws(()=>validateChannelsInput({...input,cover_file_horizontal:''}),/完整/);
+  assert.throws(()=>validateChannelsInput({...input,cover_file_horizontal:portrait}),/比例/);
+  const before=fs.statSync(landscape);fs.writeFileSync(landscape,pngHeader(1440,1080,1));
+  fs.utimesSync(landscape,before.atime,before.mtime);
+  assert.notEqual(validateChannelsInput(input).request_hash,first.request_hash);
+});
+test('each native cover slot receives its own aspect-specific approved file',async()=>{
+  const portrait=path.join(dir,'ready-portrait.png'),landscape=path.join(dir,'ready-landscape.png');
+  fs.writeFileSync(portrait,pngHeader(1080,1440));fs.writeFileSync(landscape,pngHeader(1440,1080));
+  const input={...data(),cover_file_vertical:portrait,cover_file_horizontal:landscape};
+  const {ctx}=await ready(input);
+  const actual=ctx.page.actions.filter(([name,selector])=>name==='upload'&&selector===CHANNELS_SELECTORS.coverFile).map(row=>row[2][0]);
+  assert.deepEqual(actual,[landscape,portrait]);
+});
+
+test('an exact legacy owned upload may add derived covers before any cover action',async()=>{
+  const portrait=path.join(dir,'migration-portrait.png'),landscape=path.join(dir,'migration-landscape.png');
+  fs.writeFileSync(portrait,pngHeader(1080,1440));fs.writeFileSync(landscape,pngHeader(1440,1080));
+  const page=new FakePage();page.uploadPending=true;
+  const {ctx}=context(page),legacy=data();
+  assert.equal((await prepareChannels(legacy,ctx)).state,'user_editing');
+  const oldHash=ctx.draft.channels.request_hash;
+  const paired={...legacy,cover_file_vertical:portrait,cover_file_horizontal:landscape};
+  Object.assign(page.state,{mediaReady:true,uploadBusy:false,errors:[]});page.uploadPending=false;
+  assert.equal((await prepareChannels(paired,ctx)).state,'ready');
+  assert.notEqual(ctx.draft.channels.request_hash,oldHash);
+  assert.equal(uploads(page),1);
+});
+test('derived-cover migration never admits changed copy, source, native edits or started cover/submission',async()=>{
+  const portrait=path.join(dir,'migration-block-portrait.png'),landscape=path.join(dir,'migration-block-landscape.png');
+  fs.writeFileSync(portrait,pngHeader(1080,1440));fs.writeFileSync(landscape,pngHeader(1440,1080));
+  const replacement=path.join(dir,'other-video.mp4');fs.writeFileSync(replacement,'different video');
+  for(const change of ['copy','video','cover','native','cover_pending','cover_done','submission']) {
+    const page=new FakePage();page.uploadPending=true;
+    const {ctx}=context(page),legacy=data();await prepareChannels(legacy,ctx);
+    const oldHash=ctx.draft.channels.request_hash;
+    const paired={...legacy,cover_file_vertical:portrait,cover_file_horizontal:landscape};
+    if(change==='copy')paired.text='其他推荐文字';
+    if(change==='video')paired.media_file=replacement;
+    if(change==='cover')paired.cover_file=portrait;
+    if(change==='native')page.state.text='用户在平台修改了正文';
+    if(change==='cover_pending')ctx.draft.channels.cover_in_progress={slot:'landscape'};
+    if(change==='cover_done')ctx.draft.channels.covers_done={landscape:true};
+    if(change==='submission')ctx.draft.submission_started=true;
+    Object.assign(page.state,{mediaReady:true,uploadBusy:false,errors:[]});page.actions=[];
+    const out=await prepareChannels(paired,ctx);
+    assert.ok(['user_editing','uncertain'].includes(out.state),change);
+    assert.equal(ctx.draft.channels.request_hash,oldHash,change);
+    assert.deepEqual(page.actions,[],change);
+  }
+});
+
+test('completed paste with clipboard restoration warning is reconciled without another paste',async()=>{
+  const page=new FakePage(),paste=page.keyboard.paste;
+  page.keyboard.paste=async options=>{await paste(options);throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');};
+  const {ctx}=context(page);
+  assert.equal((await prepareChannels(data(),ctx)).state,'ready');
+  assert.equal(page.actions.filter(([name])=>name==='paste').length,1);
+  assert.equal(ctx.draft.channels.body_done,true);assert.equal(ctx.draft.channels.pending_copy,undefined);
+});
+test('an interrupted copy operation only resumes after its exact result is visible and unrelated fields are unchanged',async()=>{
+  for(const change of ['exact','empty','different','other-field']) {
+    const page=new FakePage(),paste=page.keyboard.paste;
+    page.keyboard.paste=async options=>{await paste(options);throw new Error('transport interrupted');};
+    const {ctx}=context(page);
+    assert.equal((await prepareChannels(data(),ctx)).state,'user_editing');
+    assert.equal(ctx.draft.channels.pending_copy.kind,'text');
+    if(change==='empty')page.state.text='';
+    if(change==='different')page.state.text='用户改写';
+    if(change==='other-field')page.state.title='用户修改标题';
+    const count=page.actions.filter(([name])=>name==='paste').length;
+    assert.equal((await prepareChannels(data(),ctx)).state,change==='exact'?'ready':'user_editing');
+    assert.equal(page.actions.filter(([name])=>name==='paste').length,count);
+  }
+});
+
+function pairedInput(label) {
+  const portrait=path.join(dir,label+'-portrait.png'),landscape=path.join(dir,label+'-landscape.png');
+  fs.writeFileSync(portrait,pngHeader(12,16));fs.writeFileSync(landscape,pngHeader(16,12));
+  return {...data(),cover_file_vertical:portrait,cover_file_horizontal:landscape};
+}
+test('an interrupted cover opening resumes only the same untouched owned editor',async()=>{
+  for(const changed of [false,true]) {
+    const page=new FakePage(),{ctx}=context(page),input=pairedInput('opening-'+changed);
+    let first=true;
+    page.beforeClick=selector=>{if(selector===CHANNELS_SELECTORS.coverEntry&&first){first=false;throw new Error('Opening interrupted before input');}};
+    assert.equal((await prepareChannels(input,ctx)).state,'user_editing');
+    assert.equal(ctx.draft.channels.cover_in_progress.stage,'opening');
+    page.beforeClick=null;
+    if(changed)page.state.text='用户新正文';
+    const count=page.actions.length;
+    assert.equal((await prepareChannels(input,ctx)).state,changed?'user_editing':'ready');
+    if(changed)assert.equal(page.actions.length,count);
+  }
+});
+test('an exact already-uploaded owned cover resumes without selecting that file again',async()=>{
+  const page=new FakePage(),{ctx}=context(page),input=pairedInput('uploaded'),upload=page.setInputFiles.bind(page);
+  let first=true;
+  page.setInputFiles=async(selector,files)=>{await upload(selector,files);if(selector===CHANNELS_SELECTORS.coverFile&&first){first=false;throw new Error('Transport interrupted after upload');}};
+  assert.equal((await prepareChannels(input,ctx)).state,'user_editing');
+  assert.equal(ctx.draft.channels.cover_in_progress.stage,'uploading');
+  assert.equal((await prepareChannels(input,ctx)).state,'ready');
+  assert.equal(page.actions.filter(([name,selector])=>name==='upload'&&selector===CHANNELS_SELECTORS.coverFile).length,2);
+});
+test('missing, replaced or cropped pending native cover is never re-uploaded or confirmed',async()=>{
+  for(const change of ['missing','file','pixels','frame']) {
+    const page=new FakePage(),{ctx}=context(page),input=pairedInput('changed-'+change),upload=page.setInputFiles.bind(page);
+    page.setInputFiles=async(selector,files)=>{await upload(selector,files);if(selector===CHANNELS_SELECTORS.coverFile)throw new Error('Transport interrupted after upload');};
+    await prepareChannels(input,ctx);
+    if(change==='missing')page.nativeCoverProof=null;
+    if(change==='file')page.nativeCoverProof.files[0].name='user-image.png';
+    if(change==='pixels')page.nativeCoverProof.pixel_sha256='0'.repeat(64);
+    if(change==='frame')page.nativeCoverProof.completeFrame=false;
+    const count=page.actions.length;
+    assert.equal((await prepareChannels(input,ctx)).state,'user_editing');
+    assert.equal(page.actions.length,count);
+  }
+});
+test('a saved cover is reconciled from a fresh selected image without clicking confirmation twice',async()=>{
+  const page=new FakePage(),{ctx}=context(page),input=pairedInput('saved'),click=page.click.bind(page);
+  let first=true;
+  page.click=async selector=>{await click(selector);if(selector===CHANNELS_SELECTORS.coverConfirm&&first){first=false;throw new Error('Transport interrupted after native save');}};
+  assert.equal((await prepareChannels(input,ctx)).state,'user_editing');
+  assert.equal(ctx.draft.channels.cover_in_progress.stage,'saving');
+  assert.equal((await prepareChannels(input,ctx)).state,'ready');
+  assert.equal(page.actions.filter(([name,selector])=>name==='click'&&selector===CHANNELS_SELECTORS.coverConfirm).length,2);
+});
+test('a pending save with an open editor or unrelated cover changes is never clicked again',async()=>{
+  for(const change of ['open','other-cover','missing-proof']) {
+    const page=new FakePage(),{ctx}=context(page),input=pairedInput('save-block-'+change),click=page.click.bind(page);
+    page.click=async selector=>{
+      if(selector===CHANNELS_SELECTORS.coverConfirm){if(change!=='open')await click(selector);throw new Error('Save interrupted');}
+      return click(selector);
+    };
+    await prepareChannels(input,ctx);
+    if(change==='other-cover'){page.state.covers.portrait=image('user-cover');page.syncCover();}
+    if(change==='missing-proof')delete ctx.draft.channels.cover_in_progress.verified;
+    const count=page.actions.length;
+    assert.equal((await prepareChannels(input,ctx)).state,'user_editing');
+    assert.equal(page.actions.length,count);
+  }
+});
+test('real visible croppie canvas proves exact pixels and tolerates only subpixel rounding',async()=>{
+  const html='<div class="weui-desktop-dialog"><h3 class="weui-desktop-dialog__title">编辑分享卡片</h3>'+
+    '<div class="cr-boundary"><canvas class="cr-image" width="4" height="3"></canvas><div class="cr-viewport"></div></div>'+
+    '<div class="single-cover-uploader-wrap"><input type="file" accept="image/png"></div>'+
+    '<div style="display:none"><div class="weui-desktop-dialog"><h3>裁剪封面图</h3><canvas class="cr-image"></canvas></div></div>'+
+    '<button>取消</button><button>确认</button></div>';
+  await inspectMarkup(html,{shadow:true,run:async(page,window)=>{
+    const root=window.document.querySelector('wujie-app').shadowRoot,canvas=root.querySelector('canvas.cr-image'),viewport=root.querySelector('.cr-viewport');
+    const rgba=new Uint8ClampedArray(4*3*4).fill(200);
+    canvas.width=4;canvas.height=3;canvas.getContext=()=>({getImageData:()=>({data:rgba})});
+    canvas.getBoundingClientRect=()=>({left:49.984,top:49.988,right:450.016,bottom:350.012,width:400.032,height:300.024});
+    viewport.getBoundingClientRect=()=>({left:50,top:50,right:450,bottom:350,width:400,height:300});
+    root.querySelector('input[type=file]').files=[{name:'approved-share.png',size:123,lastModified:1000}];
+    const state=await inspectChannels(page);
+    assert.equal(state.cropOpen,false);assert.equal(state.coverOpen,true);assert.equal(state.coverCanvas.completeFrame,true);
+    assert.ok(state.coverDialogPreview.signature.length<500);
+    const proof=await inspectChannelsCover(page);
+    assert.equal(proof.pixel_sha256,crypto.createHash('sha256').update(rgba).digest('hex'));
+    assert.equal(proof.slot,'landscape');assert.equal(proof.files[0].name,'approved-share.png');
+    canvas.getBoundingClientRect=()=>({left:49.8,top:50,right:450.2,bottom:350,width:400.4,height:300});
+    assert.equal(await inspectChannelsCover(page),null);
+  }});
+});
+
+test('a final native mouse fallback rechecks approval after the locator delay',async()=>{
+  let clicks=0;
+  const page={click:async()=>{throw new Error('Locator matched 1 elements, but none can receive input; <wujie-app> intercepts pointer events');},
+    evaluate:async()=>({x:10,y:20}),mouse:{click:async()=>clicks++}};
+  await assert.rejects(()=>clickChannels(page,CHANNELS_SELECTORS.publish,async()=>false),/草稿发生变化/);
+  assert.equal(clicks,0);
+  await clickChannels(page,CHANNELS_SELECTORS.publish,async()=>true);
+  assert.equal(clicks,1);
+});
+
+test('native clearing input.files after decoding still accepts exact approved complete canvas pixels',async()=>{
+  const page=new FakePage(),{ctx}=context(page),input=pairedInput('cleared-input'),upload=page.setInputFiles.bind(page);
+  page.setInputFiles=async(selector,files)=>{await upload(selector,files);if(selector===CHANNELS_SELECTORS.coverFile){page.nativeCoverProof.files=[];page.state.coverUploadFiles=[];}};
+  assert.equal((await prepareChannels(input,ctx)).state,'ready');
+  assert.equal(ctx.draft.channels.last_cover_upload,undefined);
+  assert.equal(page.actions.filter(([name,selector])=>name==='upload'&&selector===CHANNELS_SELECTORS.coverFile).length,2);
+});
+
+test('browser-level interruptions remain structured even after the durable submission boundary',async()=>{
+  for(const point of ['prepare','click','receipt','reconcile']) {
+    const message='EGO_USER_CONTROL: control is with user; do not retry';
+    let ctx,input=data();
+    if(point==='prepare') {
+      ({ctx}=context());ctx.page.evaluate=async()=>{throw new Error(message);};
+      const out=await prepareChannels(input,ctx);
+      assert.equal(out.workspace_blocked,true);assert.equal(out.control_required,true);continue;
+    }
+    ({ctx,input}=await ready());
+    if(point==='click')ctx.page.beforeClick=selector=>{if(selector===CHANNELS_SELECTORS.publish)throw new Error(message);};
+    if(point==='receipt')ctx.page.waitForFunction=async()=>{throw new Error(message);};
+    if(point==='reconcile'){ctx.draft.submission_started=true;ctx.page.evaluate=async()=>{throw new Error(message);};}
+    const out=await publishChannels(input,ctx);
+    assert.equal(out.state,'uncertain');assert.equal(out.workspace_blocked,true);assert.equal(out.control_required,true);
+    assert.equal(ctx.draft.submission_started,true);
+  }
+});
+test('ordinary missing receipt stays uncertain without blocking independent platforms',async()=>{
+  const {ctx,input}=await ready(),out=await publishChannels(input,ctx);
+  assert.equal(out.state,'uncertain');assert.equal(out.workspace_blocked,undefined);assert.equal(out.control_required,undefined);
+});
+
+test('native default covers finish and stabilize before the first copy baseline is recorded',async()=>{
+  const page=new FakePage(),upload=page.setInputFiles.bind(page);
+  page.setInputFiles=async(selector,files)=>{
+    await upload(selector,files);
+    if(selector===CHANNELS_SELECTORS.upload){page.state.covers={landscape:image('',false),portrait:image('',false)};page.state.initialCoversReady=false;page.syncCover();}
+  };
+  let waits=0;
+  page.waitForFunction=async(fn,request)=>{
+    if(request?.mode==='waitInitialCovers') {
+      page.state.covers={landscape:image('https://finder.video.qq.com/first-landscape'),portrait:image('https://finder.video.qq.com/first-portrait')};
+      page.state.initialCoversReady=true;page.syncCover();
+    }
+    if(request?.mode==='waitStableInitialCovers'&&waits++===0) {
+      page.state.covers={landscape:image('https://finder.video.qq.com/final-landscape'),portrait:image('https://finder.video.qq.com/final-portrait')};page.syncCover();
+    }
+  };
+  const {ctx}=context(page);
+  assert.equal((await prepareChannels(data(),ctx)).state,'ready');
+  assert.equal(waits,2);
+  assert.equal(page.actions.filter(([name])=>name==='paste').length,1);
+});
+test('incomplete default covers retain upload progress without writing text or adopting a baseline',async()=>{
+  const page=new FakePage(),upload=page.setInputFiles.bind(page);
+  page.setInputFiles=async(selector,files)=>{await upload(selector,files);if(selector===CHANNELS_SELECTORS.upload){page.state.covers.portrait=image('',false);page.syncCover();}};
+  const {ctx}=context(page);
+  assert.equal((await prepareChannels(data(),ctx)).state,'user_editing');
+  assert.equal(ctx.draft.channels.media_recorded,undefined);
+  assert.equal(page.actions.filter(([name])=>['paste','fill'].includes(name)).length,0);
+  assert.equal(uploads(page),1);
+});
+test('actual selected native video labels are preserved even outside the AI/repost choices',async()=>{
+  const state=await inspectMarkup(nativeComposer().replace('含AI生成内容','内容为自行拍摄'));
+  assert.equal(state.contentLabel,'内容为自行拍摄');
+  const empty=await inspectMarkup(nativeComposer().replace('含AI生成内容','选择视频标注'));
+  assert.equal(empty.contentLabel,'');
+});
+
+test('the owned portrait recommendation uses direct edit and keeps the approved cover',async()=>{
+  const page=new FakePage();page.recommendPortrait=true;
+  const {ctx}=await ready(pairedInput('direct-edit'),page);
+  assert.equal(page.actions.filter(([name,selector])=>name==='click'&&selector===CHANNELS_SELECTORS.coverDirect).length,1);
+  assert.equal(ctx.draft.channels.covers_done.portrait,true);
+});
+test('a recommendation for another slot or without a unique direct-edit button is preserved',async()=>{
+  for(const change of ['wrong-slot','missing-button']) {
+    const page=new FakePage();page.recommendPortrait=true;
+    if(change==='wrong-slot')page.wrongRecommendedSlot=true;else page.missingCoverDirect=true;
+    const {ctx}=context(page),out=await prepareChannels(pairedInput('direct-block-'+change),ctx);
+    assert.equal(out.state,'user_editing');
+    assert.equal(page.actions.filter(([name,selector])=>name==='click'&&selector===CHANNELS_SELECTORS.coverDirect).length,0);
+    assert.equal(ctx.draft.channels.cover_in_progress.slot,'portrait');
+  }
+});
+test('actual native recommendation is associated only with its one open cover slot',async()=>{
+  const popup='<div class="ant-popover"><div class="img-recommend-wrap"><div class="title">使用此素材作为封面？</div>'+
+    '<div class="btn-directly-edit"><button>直接编辑</button></div><div class="btn-use"><button>使用素材</button></div></div></div>';
+  const html=nativeComposer().replace('class="vertical-cover-wrap"','class="vertical-cover-wrap ant-popover-open"')+popup;
+  const state=await inspectMarkup(html,{shadow:true});
+  assert.equal(state.coverRecommendationOpen,true);assert.equal(state.coverRecommendationSlot,'portrait');
+  const ambiguous=await inspectMarkup(html.replace('class="horizon-cover-wrap"','class="horizon-cover-wrap ant-popover-open"'));
+  assert.equal(ambiguous.coverRecommendationSlot,'');
+});
+
+test('a transient not-ready snapshot after the upload wait keeps observing the same upload',async()=>{
+  const page=new FakePage(),upload=page.setInputFiles.bind(page);let reads=0;
+  page.setInputFiles=async(selector,files)=>{await upload(selector,files);if(selector===CHANNELS_SELECTORS.upload)Object.assign(page.state,{mediaReady:false,uploadBusy:true});};
+  page.waitForFunction=async(fn,request)=>{
+    if(request?.mode==='waitInitialCovers'&&++reads===2)Object.assign(page.state,{mediaReady:true,uploadBusy:false});
+  };
+  const {ctx}=context(page);
+  assert.equal((await prepareChannels(data(),ctx)).state,'ready');
+  assert.equal(reads,2);assert.equal(uploads(page),1);
 });

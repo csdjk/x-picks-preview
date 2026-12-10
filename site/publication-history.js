@@ -1,5 +1,5 @@
 const platformKeys = ['x', 'xhs', 'douyin', 'kuaishou', 'bilibili', 'channels'];
-const platformStates = new Set(['queued', 'preparing', 'ready', 'publishing', 'published', 'login', 'user_editing', 'error', 'uncertain', 'cancelled']);
+const platformStates = new Set(['queued', 'preparing', 'ready', 'publishing', 'published', 'login', 'user_editing', 'blocked', 'error', 'uncertain', 'cancelled']);
 const cacheKey = 'x-picks-publication-history-v1';
 const publisherKey = 'x-picks-publisher-v1';
 const inBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';

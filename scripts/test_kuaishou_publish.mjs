@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import vm from 'node:vm';
+import {compactCoverSignature,videoAdapter,shortvideoDOM,inspectVideo,nativeFingerprint,fetchPublicKuaishouVideo} from './shortvideo_common.mjs';
 import {prepareKuaishou as prepare, publishKuaishou as publish, validateKuaishouInput as validate, KUAISHOU_CONFIG as config} from './kuaishou_publish.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpicks-kuaishou-test-'));
@@ -42,13 +45,13 @@ class Page {
   }
   async goto(url) {this.actions.push('goto'); this.state.url = url; this.state.isCreator = true;}
   async waitForSelector() {}
-  async waitForFunction() {}
+  async waitForFunction(fn,arg) {if(this.onWait)await this.onWait(arg,fn);}
   async focus() {}
   async fill(_, value) {this.actions.push('fill'); this.state.title = value;if(this.afterFill)this.afterFill();}
   async setInputFiles() {
     this.actions.push('upload');
     this.state = {...this.state, hasEditor: true, hasTitle: !!config.selectors.title,
-      mediaPresent: true, mediaReady: !this.uploadError, uploadFailed: !!this.uploadError,
+      mediaPresent: true, mediaReady: !this.uploadError, initialMediaReady: !this.uploadError, uploadFailed: !!this.uploadError,
       mediaSignature: this.uploadError ? '' : 'native:video-1',
       errors: this.uploadError ? ['视频上传失败'] : []};
   }
@@ -259,4 +262,367 @@ test('native date reset is explained and user clearing it permits the same resum
   page.state.settingsSignature=settings;
   assert.equal((await prepare(old.data,ctx)).state,'ready');
   assert.equal(page.actions.length,1);assert.equal(ctx.draft.resumeDraft,undefined);
+});
+
+test('native async paste is observed before strict verification without a second paste', async () => {
+  const {ctx}=context();
+  let deferred='';
+  ctx.page.keyboard.paste=async ({text})=>{ctx.page.actions.push('paste');deferred=text;};
+  ctx.page.onWait=async args=>{
+    if(args?.waitFor?.kind==='field'&&args.waitFor.field==='text') {
+      assert.equal(ctx.draft[config.key].operation_pending,'body');
+      assert.equal(ctx.draft[config.key].operation_expected,deferred);
+      ctx.page.state.text=deferred;
+    }
+  };
+  assert.equal((await prepare(input(),ctx)).state,'ready');
+  assert.equal(ctx.page.actions.filter(x=>x==='paste').length,1);
+  assert.equal(ctx.page.state.text,validate(input()).text);
+  assert.equal(ctx.draft[config.key].operation_pending,'');
+});
+
+test('native async hashtags are observed once and keep their own persisted index', async () => {
+  const {ctx}=context();const data={...input(),tags:['游戏开发','AI']};
+  let pending='';
+  ctx.page.keyboard.type=async text=>{ctx.page.actions.push('type');pending=text;};
+  ctx.page.onWait=async args=>{
+    if(args?.waitFor?.kind==='tag') {
+      assert.equal(ctx.draft[config.key].operation_index,ctx.draft[config.key].tags_done);
+      ctx.page.state.text=ctx.draft[config.key].last_text+'\n\n'+pending;
+    }
+  };
+  assert.equal((await prepare(data,ctx)).state,'ready');
+  assert.equal(ctx.page.actions.filter(x=>x==='type').length,2);
+  assert.equal(ctx.draft[config.key].tags_done,2);
+  assert.equal(ctx.page.state.text.match(/#游戏开发/g).length,1);
+  assert.equal(ctx.page.state.text.match(/#AI/g).length,1);
+});
+
+test('an exact completed pending body is checkpointed on retry without appending it again', async () => {
+  const {ctx,data,writes}=await prepared();const record=ctx.draft[config.key];
+  ctx.draft.ready=false;record.body_done=false;record.last_text='';
+  record.operation_pending='body';record.operation_expected=validate(data).text;
+  ctx.page.actions.length=0;
+  assert.equal((await prepare(data,ctx)).state,'ready');
+  assert.deepEqual(ctx.page.actions,[]);
+  assert.equal(record.body_done,true);assert.equal(record.operation_pending,'');
+  assert.equal(writes.at(-1)[config.key].last_text,validate(data).text);
+});
+
+test('an exact completed pending hashtag is adopted once without sending duplicate tag keystrokes', async () => {
+  const {ctx}=context();const data={...input(),tags:['游戏开发','AI']};
+  assert.equal((await prepare(data,ctx)).state,'ready');
+  const record=ctx.draft[config.key];ctx.draft.ready=false;
+  const finalText=ctx.page.state.text;
+  record.tags_done=1;record.last_text=finalText.slice(0,finalText.lastIndexOf('#AI')).trim();
+  record.operation_pending='tag';record.operation_expected='#AI';record.operation_index=1;
+  ctx.page.actions.length=0;
+  assert.equal((await prepare(data,ctx)).state,'ready');
+  assert.deepEqual(ctx.page.actions,[]);assert.equal(record.tags_done,2);
+  assert.equal(ctx.page.state.text,finalText);
+});
+
+test('pending body reconciliation refuses any unrelated change and incomplete user text', async () => {
+  for(const extra of [{text:'未完成或用户修改的正文'},{token:'someone-else'},
+    {mediaSignature:'different-media'},{coverSignature:'["blob:other-cover"]'},{settingsSignature:'private'}]) {
+    const {ctx,data}=await prepared();const record=ctx.draft[config.key];
+    ctx.draft.ready=false;record.body_done=false;record.last_text='';
+    record.operation_pending='body';record.operation_expected=validate(data).text;
+    Object.assign(ctx.page.state,extra);ctx.page.actions.length=0;
+    assert.equal((await prepare(data,ctx)).state,'user_editing');
+    assert.deepEqual(ctx.page.actions,[]);assert.equal(record.operation_pending,'body');
+  }
+});
+
+test('default cover initialization settles before the approved cover and any text mutation', async () => {
+  const {ctx}=context();const order=[];
+  const originalUpload=ctx.page.setInputFiles.bind(ctx.page);
+  ctx.page.setInputFiles=async (...args)=>{
+    await originalUpload(...args);ctx.page.state.initialMediaReady=false;
+    ctx.page.state.coverSignature='["data:sha256:initial-frame"]';
+  };
+  ctx.page.onWait=async args=>{
+    if(args?.waitFor?.kind==='initialMedia') {
+      order.push('initial-cover');ctx.page.state.initialMediaReady=true;
+      ctx.page.state.coverSignature='["blob:native-cover"]';
+    }
+  };
+  const adapter=videoAdapter(config,{cover:async (_,context)=>{
+    order.push('approved-cover');
+    assert.equal(context.page.state.text,'');assert.equal(context.page.state.title,'');
+    context.page.state.coverSignature='["blob:approved-cover"]';
+  }});
+  ctx.page.afterPaste=()=>{order.push('body');assert.equal(ctx.page.state.coverSignature,'["blob:approved-cover"]');};
+  assert.equal((await adapter.prepare(input(),ctx)).state,'ready');
+  assert.deepEqual(order,['initial-cover','approved-cover','body']);
+});
+
+test('a cover still initializing retains upload progress and no text is written until retry', async () => {
+  const {ctx}=context();const originalUpload=ctx.page.setInputFiles.bind(ctx.page);
+  ctx.page.setInputFiles=async (...args)=>{await originalUpload(...args);ctx.page.state.initialMediaReady=false;};
+  assert.equal((await prepare(input(),ctx)).state,'error');
+  assert.equal(ctx.page.actions.includes('paste'),false);
+  ctx.page.state.initialMediaReady=true;
+  assert.equal((await prepare(input(),ctx)).state,'ready');
+  assert.equal(ctx.page.actions.filter(x=>x==='upload').length,1);
+});
+
+test('default-cover tolerance never accepts a later cover replacement during the body write', async () => {
+  const {ctx}=context();
+  ctx.page.afterPaste=()=>{ctx.page.state.coverSignature='["blob:user-cover"]';};
+  assert.equal((await prepare(input(),ctx)).state,'user_editing');
+  assert.equal(ctx.draft[config.key].operation_pending,'body');
+  assert.equal(ctx.draft[config.key].body_done,undefined);
+  assert.notEqual(ctx.draft[config.key].cover_signature,ctx.page.state.coverSignature);
+});
+
+test('legacy data cover signatures migrate only for exact equivalent bytes', async () => {
+  const old='data:image/png;base64,AAABBB';
+  const expected=JSON.stringify(['data:sha256:'+crypto.createHash('sha256').update(old).digest('hex')]);
+  assert.equal(compactCoverSignature(JSON.stringify([old])),expected);
+  assert.equal(compactCoverSignature(JSON.stringify(['null'+old.slice(5)])),expected);
+  assert.notEqual(compactCoverSignature(JSON.stringify(['data:image/png;base64,AAABBC'])),expected);
+  const {ctx,data}=await prepared();
+  ctx.draft[config.key].cover_signature=JSON.stringify(['null'+old.slice(5)]);
+  ctx.page.state.coverSignature=expected;ctx.page.actions.length=0;
+  assert.equal((await prepare(data,ctx)).state,'ready');
+  assert.deepEqual(ctx.page.actions,[]);
+  ctx.page.state.coverSignature='["blob:a-new-cover"]';
+  assert.equal((await prepare(data,ctx)).state,'user_editing');
+  assert.deepEqual(ctx.page.actions,[]);
+});
+
+test('rendered DOM hashes large data covers and waits for a stable native cover before edits', async () => {
+  const data='data:image/png;base64,'+'A'.repeat(1024*1024);
+  let src=data,now=1000;
+  const cover={complete:true,naturalWidth:1280,style:{backgroundImage:''},getAttribute:name=>name==='src'?src:null};
+  const editor={childNodes:[],querySelectorAll:()=>[]};
+  const video={currentSrc:'blob:https://cp.kuaishou.com/video',readyState:2};
+  const file={accept:'video/mp4'};
+  const document={
+    body:{innerText:''},documentElement:{getAttribute:()=> 'owned-token'},
+    querySelector:selector=>selector===config.selectors.editor?editor:selector==='video'?video:null,
+    querySelectorAll:selector=>selector===config.selectors.coverImages?[cover]:selector==='input[type=file]'?[file]:[],
+  };
+  const inspect=vm.runInNewContext('('+shortvideoDOM.toString()+')',{
+    document,window:{},location:{href:config.entryUrl,hostname:config.host,pathname:'/article/publish/video'},
+    crypto:crypto.webcrypto,TextEncoder,URL,Node:{TEXT_NODE:3,ELEMENT_NODE:1},Date:{now:()=>now},
+    getComputedStyle:()=>({pointerEvents:'auto'}),
+  });
+  const first=await inspect(config);
+  assert.equal(first.coverSignature,compactCoverSignature(JSON.stringify([data])));
+  assert.ok(first.coverSignature.length<100,'no base64 is retained in the returned snapshot');
+  assert.equal(first.initialMediaReady,false);
+  assert.equal(await inspect({...config,waitFor:{kind:'initialMedia'}}),false);
+  src='blob:https://cp.kuaishou.com/first-frame';
+  assert.equal(await inspect({...config,waitFor:{kind:'initialMedia'}}),false);
+  now+=300;assert.equal(await inspect({...config,waitFor:{kind:'initialMedia'}}),false);
+  src='blob:https://cp.kuaishou.com/completed-cover';
+  now+=150;assert.equal(await inspect({...config,waitFor:{kind:'initialMedia'}}),false);
+  now+=401;assert.equal(await inspect({...config,waitFor:{kind:'initialMedia'}}),true);
+});
+
+test('a native cover that never stabilizes cannot pass just because its last image loaded', async () => {
+  const {ctx}=context();ctx.page.onWait=async args=>{
+    if(args?.waitFor?.kind==='initialMedia')throw new Error('Timed out waiting for stable cover');
+  };
+  assert.equal((await prepare(input(),ctx)).state,'error');
+  assert.equal(ctx.page.actions.includes('paste'),false);
+  assert.equal(ctx.draft[config.key].media_ready,undefined);
+});
+
+test('explicit completed-paste clipboard warning is reconciled in the same attempt without another paste', async () => {
+  const {ctx}=context();let deferred='';
+  ctx.page.keyboard.paste=async ({text})=>{
+    ctx.page.actions.push('paste');deferred=text;
+    throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');
+  };
+  ctx.page.onWait=async args=>{
+    if(args?.waitFor?.kind==='field'&&args.waitFor.field==='text')ctx.page.state.text=deferred;
+  };
+  assert.equal((await prepare(input(),ctx)).state,'ready');
+  assert.equal(ctx.page.actions.filter(x=>x==='paste').length,1);
+  assert.equal(ctx.draft[config.key].body_done,true);
+  assert.equal(ctx.draft[config.key].operation_pending,'');
+});
+
+test('completed-paste warning still preserves any unrelated user edit instead of accepting it', async () => {
+  for(const edit of [{settingsSignature:'private'},{coverSignature:'["blob:user-cover"]'},{text:'different text'}]) {
+    const {ctx}=context();
+    ctx.page.keyboard.paste=async ({text})=>{
+      ctx.page.actions.push('paste');ctx.page.state.text=text;Object.assign(ctx.page.state,edit);
+      throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');
+    };
+    assert.equal((await prepare(input(),ctx)).state,'user_editing');
+    assert.equal(ctx.page.actions.filter(x=>x==='paste').length,1);
+    assert.equal(ctx.draft[config.key].operation_pending,'body');
+    assert.equal(ctx.draft[config.key].body_done,undefined);
+  }
+});
+
+test('an unknown paste error is not inferred to be a successful paste', async () => {
+  const {ctx}=context();
+  ctx.page.keyboard.paste=async ({text})=>{
+    ctx.page.actions.push('paste');ctx.page.state.text=text;
+    throw new Error('Clipboard service unavailable');
+  };
+  const outcome=await prepare(input(),ctx);
+  assert.equal(outcome.state,'user_editing');
+  assert.equal(outcome.message,'Clipboard service unavailable');
+  assert.equal(ctx.page.actions.filter(x=>x==='paste').length,1);
+  assert.equal(ctx.draft[config.key].operation_pending,'body');
+  assert.equal(ctx.draft[config.key].body_done,undefined);
+});
+
+const publicVideoURL='https://v1-cp.ssrcdn.com/ksc2/visible-fixture-video.mp4?signature=fixture';
+test('public CDN fallback hashes bounded bytes without credentials or automatic redirects', async () => {
+  const bytes=new TextEncoder().encode('approved-public-fixture-video');const calls=[];
+  const result=await fetchPublicKuaishouVideo(publicVideoURL,{fetchImpl:async(url,options)=>{
+    calls.push({url,options});return new Response(bytes,{status:200,headers:{'content-type':'video/mp4','content-length':String(bytes.length)}});
+  }});
+  assert.deepEqual(result,{sha256:crypto.createHash('sha256').update(bytes).digest('hex'),size:bytes.length});
+  assert.equal(calls.length,1);assert.equal(calls[0].url,publicVideoURL);
+  assert.equal(calls[0].options.credentials,'omit');assert.equal(calls[0].options.redirect,'manual');
+  assert.equal(calls[0].options.headers,undefined);assert.ok(calls[0].options.signal);
+});
+
+test('public CDN fallback rejects every unobserved origin, path, port and credential URL before network', async () => {
+  const invalid=[
+    'http://v1-cp.ssrcdn.com/ksc2/demo.mp4',
+    'https://v1-cp.ssrcdn.com.evil.invalid/ksc2/demo.mp4',
+    'https://user:password@v1-cp.ssrcdn.com/ksc2/demo.mp4',
+    'https://v1-cp.ssrcdn.com:8443/ksc2/demo.mp4',
+    'https://v1-cp.ssrcdn.com/api/private',
+    'https://v1-cp.ssrcdn.com/ksc2/nested/demo.mp4',
+    'https://v1-cp.ssrcdn.com/ksc2/demo.jpg',
+    'https://v1-cp.ssrcdn.com/ksc2/demo.mp4#fragment',
+    'https://127.0.0.1/ksc2/demo.mp4',
+  ];
+  for(const url of invalid) {
+    let calls=0;
+    assert.equal(await fetchPublicKuaishouVideo(url,{fetchImpl:async()=>{calls++;throw new Error('must not fetch');}}),null);
+    assert.equal(calls,0);
+  }
+});
+
+test('public CDN fallback only follows a validated same-host media redirect', async () => {
+  const calls=[];const data=new Uint8Array([1,2,3,4]);
+  const result=await fetchPublicKuaishouVideo(publicVideoURL,{fetchImpl:async(url,options)=>{
+    calls.push(url);assert.equal(options.redirect,'manual');
+    return calls.length===1?new Response(null,{status:302,headers:{location:'/ksc2/redirected.mp4?signature=fixture'}})
+      :new Response(data,{status:200,headers:{'content-type':'application/octet-stream'}});
+  }});
+  assert.equal(result.size,4);assert.equal(calls.length,2);
+  assert.equal(calls[1],'https://v1-cp.ssrcdn.com/ksc2/redirected.mp4?signature=fixture');
+  for(const location of ['https://external.invalid/media.mp4','https://secret@v1-cp.ssrcdn.com/ksc2/test.mp4','/account/private']) {
+    let count=0;
+    assert.equal(await fetchPublicKuaishouVideo(publicVideoURL,{fetchImpl:async()=>{
+      count++;return new Response(null,{status:302,headers:{location}});
+    }}),null);
+    assert.equal(count,1,'an unsafe redirect must not be requested');
+  }
+  let loops=0;
+  assert.equal(await fetchPublicKuaishouVideo(publicVideoURL,{fetchImpl:async()=>{
+    loops++;return new Response(null,{status:302,headers:{location:'/ksc2/loop.mp4'}});
+  }}),null);
+  assert.equal(loops,4);
+});
+
+test('public CDN fallback rejects declared and streamed oversize bodies and cancels them', async () => {
+  let cancelled=false,read=false;
+  const tooLarge={status:200,headers:new Headers({'content-length':String(64*1024**2+1)}),
+    body:{cancel:async()=>{cancelled=true;},getReader:()=>{read=true;throw new Error('must not read');}}};
+  assert.equal(await fetchPublicKuaishouVideo(publicVideoURL,{fetchImpl:async()=>tooLarge}),null);
+  assert.equal(cancelled,true);assert.equal(read,false);
+  cancelled=false;let reads=0;const chunk=new Uint8Array(1024**2);
+  const streamed={status:200,headers:new Headers({'content-type':'video/mp4'}),body:{getReader:()=>({
+    read:async()=>{reads++;return {done:false,value:chunk};},cancel:async()=>{cancelled=true;},
+  })}};
+  assert.equal(await fetchPublicKuaishouVideo(publicVideoURL,{fetchImpl:async()=>streamed}),null);
+  assert.equal(reads,65);assert.equal(cancelled,true);
+});
+
+test('public CDN fallback has a total deadline including stalled body reads', async () => {
+  let cancelled=false;
+  const stalled={status:200,headers:new Headers(),body:{getReader:()=>({
+    read:async()=>new Promise(()=>{}),cancel:async()=>{cancelled=true;},
+  })}};
+  assert.equal(await fetchPublicKuaishouVideo(publicVideoURL,{fetchImpl:async()=>stalled,timeoutMs:5}),null);
+  assert.equal(cancelled,true);
+  assert.equal(await fetchPublicKuaishouVideo(publicVideoURL,{fetchImpl:async()=>new Response('not-video',{status:200,headers:{'content-type':'text/html'}})}),null);
+});
+
+test('native fingerprint combines only the observed public video with native browser cover hashes', async () => {
+  const bytes=new Uint8Array([4,3,2,1]);const covers=[{sha256:'a'.repeat(64),size:123}];
+  const page={evaluate:async()=>({available:false,public_video_fallback:{
+    url:publicVideoURL,covers,width:1280,height:720,duration:12.5,
+  }})};
+  const result=await nativeFingerprint(page,config,{fetchImpl:async()=>new Response(bytes,{status:200})});
+  assert.deepEqual(result,{available:true,method:'sha256',platform:'kuaishou',
+    media:{sha256:crypto.createHash('sha256').update(bytes).digest('hex'),size:4},covers,width:1280,height:720,duration:12.5});
+  assert.equal(JSON.stringify(result).includes('signature=fixture'),false,'signed media URLs are not persisted');
+  let calls=0;page.evaluate=async()=>({available:false,public_video_fallback:{
+    url:'https://unobserved.invalid/video.mp4',covers,width:1280,height:720,duration:12.5,
+  }});
+  assert.deepEqual(await nativeFingerprint(page,config,{fetchImpl:async()=>{calls++;}}),{available:false});
+  assert.equal(calls,0);
+});
+
+test('a prepared draft without a restorable fingerprint keeps its editor available but can still publish directly', async () => {
+  const {ctx}=context();ctx.page.fingerprint={available:false};
+  const data=input();const outcome=await prepare(data,ctx);
+  assert.equal(outcome.state,'ready');assert.equal(outcome.keep_draft_workspace,true);
+  assert.match(outcome.message,/编辑页已保留/);assert.equal(ctx.draft.ready,true);
+  ctx.page.publishSuccess=true;
+  assert.equal((await publish(data,ctx)).state,'published');
+  assert.equal(clicks(ctx.page),1);
+});
+
+for (const phase of ['click', 'receipt wait', 'locked receipt read']) {
+  test('native control interruption during ' + phase + ' preserves the submit lock and blocks the workspace', async () => {
+    const {ctx,data} = await prepared();
+    const failure = new Error('Browser permission prompt requires user action.');
+    if (phase === 'click') ctx.page.beforeClick = () => { throw failure; };
+    if (phase === 'receipt wait') ctx.page.onWait = (arg,fn) => {
+      if (String(fn).includes('__xpicksShortvideoReceipt')) throw failure;
+    };
+    if (phase === 'locked receipt read') {
+      assert.equal((await publish(data,ctx)).state,'uncertain');
+      const evaluate = ctx.page.evaluate.bind(ctx.page);
+      ctx.page.evaluate = async (fn,arg) => {
+        if (String(fn).includes('const shortvideoState')) throw failure;
+        return evaluate(fn,arg);
+      };
+    }
+    const outcome = await publish(data,ctx);
+    assert.equal(outcome.state,'uncertain');
+    assert.equal(outcome.workspace_blocked,true);
+    assert.equal(outcome.control_required,true);
+    assert.equal(ctx.draft.submission_started,true);
+    assert.equal(ctx.draft.published,undefined);
+    assert.equal(clicks(ctx.page),1);
+    assert.equal((await publish(data,ctx)).state,'uncertain');
+    assert.equal(clicks(ctx.page),1,'a retry only inspects the receipt, never clicks again');
+  });
+}
+test('a native interruption during media initialization is not swallowed as a timeout',async()=>{
+  const {ctx}=context();
+  ctx.page.onWait=(arg)=>{if(arg?.waitFor?.kind==='initialMedia')throw new Error('EGO_USER_CONTROL: control lost');};
+  const outcome=await prepare(input(),ctx);
+  assert.equal(outcome.state,'user_editing');
+  assert.equal(outcome.workspace_blocked,true);
+  assert.equal(outcome.control_required,true);
+  assert.equal(ctx.page.actions.includes('paste'),false);
+  assert.equal(ctx.draft.submission_started,undefined);
+});
+test('platform verification and ordinary submit errors do not block independent platforms',async()=>{
+  for(const message of ['安全验证需要完成','connection lost after dispatch','media upload permission denied']) {
+    const {ctx,data}=await prepared();ctx.page.beforeClick=()=>{throw new Error(message);};
+    const outcome=await publish(data,ctx);
+    assert.equal(outcome.state,'uncertain');
+    assert.equal(outcome.workspace_blocked,undefined);
+    assert.equal(outcome.control_required,undefined);
+    assert.equal(ctx.draft.submission_started,true);
+    assert.equal(clicks(ctx.page),1);
+  }
 });

@@ -27,8 +27,8 @@ PROJECT = Path(__file__).resolve().parents[1]
 PLATFORMS = set(PLATFORM_ORDER)
 BUSY = {"queued", "preparing", "publishing"}
 FINAL_LOCK = {"published", "uncertain"}
-STATES = BUSY | FINAL_LOCK | {"ready", "login", "user_editing", "error", "cancelled"}
-RETRYABLE = {"error", "login", "user_editing", "cancelled"}
+STATES = BUSY | FINAL_LOCK | {"ready", "login", "user_editing", "blocked", "error", "cancelled"}
+RETRYABLE = {"error", "login", "user_editing", "blocked", "cancelled"}
 MAX_JOB_BYTES = 512000  # Durable entry/media snapshots; the HTTP request limit remains 120000.
 WORKSPACE_STATES = {"running", "closed", "waiting_user", "cleanup_pending"}
 
@@ -125,14 +125,14 @@ def archive_entry(archives, edition, event):
     return find_entry(archives, day, event, edition)[1]
 
 
-def douyin_covers(source, cache):
-    """Keep the complete original cover inside Douyin's fixed native crop ratios."""
+def _native_covers(source, cache, *, prefix, max_height=1440):
+    """Contain all original edges within the platform's verified native limits."""
     from PIL import Image, ImageOps
 
     source, cache = Path(source), Path(cache)
     fingerprint = digest(source)
     variants = {"vertical": (3, 4), "horizontal": (4, 3)}
-    targets = {direction: cache / f"{fingerprint}-dy-cover-v1-{direction}-{ratio[0]}x{ratio[1]}.png"
+    targets = {direction: cache / f"{fingerprint}-{prefix}-cover-v1-{direction}-{ratio[0]}x{ratio[1]}.png"
                for direction, ratio in variants.items()}
     pending_variants = []
     for direction, target in targets.items():
@@ -140,7 +140,7 @@ def douyin_covers(source, cache):
             with Image.open(target) as cached:
                 width, height = cached.size
                 x, y = variants[direction]
-                require(cached.format == "PNG" and width * y == height * x and max(width, height) <= 1440,
+                require(cached.format == "PNG" and width * y == height * x and max(width, height) <= 1440 and height <= max_height,
                         "封面缓存格式无效。")
                 cached.verify()
         except (OSError, ValueError, SyntaxError):
@@ -153,7 +153,7 @@ def douyin_covers(source, cache):
             x, y = variants[direction]
             # Exact integer aspect ratio, with no source enlargement. Only large
             # images shrink; the added canvas keeps all four edges and attribution.
-            unit = min(max((picture.width + x - 1) // x, (picture.height + y - 1) // y), 1440 // max(x, y))
+            unit = min(max((picture.width + x - 1) // x, (picture.height + y - 1) // y), 1440 // max(x, y), max_height // y)
             size = (x * unit, y * unit)
             contained = picture.copy()
             contained.thumbnail(size, Image.Resampling.LANCZOS)
@@ -168,6 +168,57 @@ def douyin_covers(source, cache):
             finally:
                 pending.unlink(missing_ok=True)
     return {"cover_file_" + direction: str(target) for direction, target in targets.items()}
+
+
+def douyin_covers(source, cache):
+    return _native_covers(source, cache, prefix="dy")
+
+
+def channels_covers(source, cache):
+    # The native Channels cropper reduces any upload taller than 1080 px.
+    # Prepare this size ourselves so the complete PNG still matches its pixels.
+    return _native_covers(source, cache, prefix="channels", max_height=1080)
+
+
+def bilibili_cover(source, cache):
+    """Contain the original in the common safe area of Bilibili's 4:3/16:9 crops."""
+    from PIL import Image, ImageOps
+
+    source, cache = Path(source), Path(cache)
+    target = cache / f"{digest(source)}-bili-cover-v1-safe-4x3.png"
+    try:
+        with Image.open(target) as cached:
+            width, height = cached.size
+            require(cached.format == "PNG" and width * 3 == height * 4
+                    and width % 16 == 0 and max(width, height) <= 1440, "封面缓存格式无效。")
+            cached.verify()
+        return {"cover_file_horizontal": str(target),
+                "cover_layout": {"kind": "bilibili-shared-4x3-16x9-v1",
+                                 "source_sha256": digest(source), "sha256": digest(target),
+                                 "width": width, "height": height}}
+    except (OSError, ValueError, SyntaxError):
+        pass
+    cache.mkdir(parents=True, exist_ok=True)
+    with Image.open(source) as original:
+        picture = ImageOps.exif_transpose(original).convert("RGBA")
+    # 16u × 12u is a 4:3 canvas. Its centered 16u × 9u region survives
+    # the native 16:9 crop too; portrait and square sources keep all edges.
+    unit = min(max((picture.width + 15) // 16, (picture.height + 8) // 9), 90)
+    size, safe_size = (16 * unit, 12 * unit), (16 * unit, 9 * unit)
+    picture.thumbnail(safe_size, Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", size, (0, 0, 0))
+    canvas.paste(picture, ((size[0] - picture.width) // 2, (size[1] - picture.height) // 2),
+                 picture.getchannel("A"))
+    pending = target.with_suffix(".tmp")
+    try:
+        canvas.save(pending, format="PNG")
+        os.replace(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return {"cover_file_horizontal": str(target),
+            "cover_layout": {"kind": "bilibili-shared-4x3-16x9-v1",
+                             "source_sha256": digest(source), "sha256": digest(target),
+                             "width": size[0], "height": size[1]}}
 
 
 def media_for_job(archives, cache, job):
@@ -238,6 +289,10 @@ def media_for_job(archives, cache, job):
             data.update(source_credit(entry))
             if platform == "douyin" and cover:
                 data.update(douyin_covers(cover, cache))
+            if platform == "channels" and cover:
+                data.update(channels_covers(cover, cache))
+            if platform == "bilibili" and cover:
+                data.update(bilibili_cover(cover, cache))
             if platform == "bilibili":
                 source_url = data["source_url"]
                 if len(source_url) > 200:
@@ -680,6 +735,11 @@ class Publisher:
                     previous["receipt_edition"], previous["receipt_job_id"] = job["edition"], job["id"]
                 previous.update(state=state, message=str(event.get("message", ""))[:300], can_retry=state in RETRYABLE,
                                 updated_at=time.time())
+                blocked_by = event.get("blocked_by")
+                if state == "blocked" and isinstance(blocked_by, str) and blocked_by in {*PLATFORMS, "workspace"}:
+                    previous["blocked_by"] = blocked_by
+                else:
+                    previous.pop("blocked_by", None)
                 url = event.get("url")
                 if result_url(platform, url) and (not already_published or not previous.get("url")):
                     previous["url"] = url

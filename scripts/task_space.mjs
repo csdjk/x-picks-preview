@@ -107,7 +107,8 @@ function matchingEntry(entries, item) {
   const matches = entries.filter(entry => item.id != null ? String(entry.id) === String(item.id) : entry.name === item.name);
   if (matches.length !== 1) return null;
   const entry = matches[0];
-  if (entry.name !== item.name || String(entry.id) === String(item.sourceId)) return null;
+  if (entry.name !== item.name || String(entry.id) === String(item.sourceId)
+    || item.profileId && entry.profileId !== item.profileId) return null;
   return entry;
 }
 
@@ -133,7 +134,7 @@ export async function saveTaskWorkspace(filename, state) {
   }
   const item = {
     owner: OWNER, key: state.key, id: state.id, name: state.name,
-    sourceId: state.sourceId, phase: state.phase, drafts: state.drafts,
+    sourceId: state.sourceId, profileId: state.profileId, phase: state.phase, drafts: state.drafts,
     updated_at: Date.now(), ...(state.reason ? {reason: state.reason} : {}),
   };
   state.record.taskSpaces = {...state.record.taskSpaces, [state.key]: item};
@@ -143,7 +144,7 @@ export async function saveTaskWorkspace(filename, state) {
 
 function stateFrom(data, record, key, item) {
   return {kind: 'task', filename: data.workspace_file, draftKey: data.draft_key, key,
-    id: item.id, name: item.name, sourceId: item.sourceId, phase: item.phase,
+    id: item.id, name: item.name, sourceId: item.sourceId, profileId: item.profileId, phase: item.phase,
     reason: item.reason, drafts: item.drafts, record};
 }
 
@@ -155,6 +156,9 @@ export async function openTaskWorkspace(data) {
   await source.task.handOff();
   const record = source.state.record;
   const previous = taskRecord(record, key);
+  if (previous?.profileId && previous.profileId !== source.state.profileId) {
+    throw new Error('任务账号与发起发布的浏览器账号不一致，请回到原账号继续。');
+  }
   const entries = await listTaskSpaces();
   let state, task;
   if (previous && previous.phase !== 'closed') {
@@ -163,6 +167,7 @@ export async function openTaskWorkspace(data) {
     const hasName = entries.some(item => item.name === previous.name);
     if (!entry && (hasId || hasName)) throw new Error('上次任务工作区的归属已变化，请先检查该工作区。');
     if (entry && String(entry.id) !== String(source.state.id)) {
+      if (entry.profileId !== source.state.profileId) throw new Error('任务账号与发起发布的浏览器账号不一致，请回到原账号继续。');
       state = stateFrom(data, record, key, previous);
       // A fresh action from the verified source authorizes continuing this task's manual step.
       if (entry.ownership === 'user') task = await claimTaskSpace(entry.id);
@@ -171,18 +176,20 @@ export async function openTaskWorkspace(data) {
       else if (entry.ownership === 'agent') task = await taskSpace(entry.id);
       else throw new Error('任务工作区暂时不由系统控制，请先处理后重试。');
       state.id = entry.id;
+      state.profileId = source.state.profileId;
     }
   }
   if (!task) {
     const item = {
       id: null, name: '选题任务 ' + key.slice(0, 10) + '-' + randomUUID().slice(0, 8),
-      sourceId: source.state.id, phase: 'creating',
+      sourceId: source.state.id, profileId: source.state.profileId, phase: 'creating',
       drafts: {...migratedLocks(record, data.draft_key), ...(previous?.drafts || {})},
     };
     state = stateFrom(data, record, key, item);
     // Persist the unique name first, so a crash between creation and its receipt is recoverable.
     await saveTaskWorkspace(data.workspace_file, state);
-    task = await taskSpace(state.name);
+    // Bind to the verified source account, never the foreground profile of an unrelated task.
+    task = await taskSpace(state.name, {profileId: state.profileId});
     state.id = task.spaceId;
   }
   state.sourceId = source.state.id;

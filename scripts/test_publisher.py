@@ -222,6 +222,73 @@ class PublisherTest(unittest.TestCase):
         self.wait_idle(publisher)
         self.assertEqual(len(runner.calls), 2, "Already published platforms must remain locked")
 
+    def test_workspace_blocked_platform_is_durable_and_retries_only_its_own_approved_intent(self):
+        def interrupted(value, notify, root):
+            notify({"platform": "x", "state": "publishing"})
+            return {"platforms": {
+                "x": {"state": "published", "url": URLS["x"]},
+                "xhs": {"state": "blocked", "blocked_by": "workspace",
+                        "message": "任务 Space 已暂停，恢复控制后可继续。"},
+            }, "workspace": {"state": "waiting_user"}}
+
+        publisher, runner = self.create(interrupted)
+        started = publisher.submit(request())
+        self.wait_idle(publisher)
+        item = self.status(publisher)["job"]["platforms"]["xhs"]
+        self.assertEqual(item["state"], "blocked")
+        self.assertEqual(item["blocked_by"], "workspace")
+        self.assertTrue(item["can_retry"])
+        self.assertEqual(self.persisted(publisher, started["id"])["platforms"]["xhs"], item)
+        restarted, resumed = self.create(root=publisher.root)
+        self.wait_idle(restarted)
+        self.assertEqual(resumed.calls, [], "A service restart must not authorize a resume")
+        self.assertEqual(self.status(restarted)["job"]["platforms"]["xhs"], item)
+        restarted.submit(request("retry", include_copy=False, job_id=started["id"]))
+        self.wait_idle(restarted)
+        self.assertEqual(resumed.calls[0]["platforms"], ["xhs"])
+        self.assertEqual(resumed.calls[0]["actions"], {"xhs": "publish"})
+        self.assertEqual(self.status(restarted)["job"]["platforms"]["xhs"]["state"], "published")
+        self.assertNotIn("blocked_by", self.status(restarted)["job"]["platforms"]["xhs"])
+        self.assertFalse(self.status(restarted)["job"]["platforms"]["x"]["can_retry"])
+
+    def test_blocked_preparation_retry_never_gains_publish_authorization(self):
+        def blocked(value, notify, root):
+            return {"platforms": {"x": {
+                "state": "blocked", "blocked_by": "channels", "message": "视频号：浏览器需要处理权限。"
+            }}, "workspace": {"state": "waiting_user"}}
+
+        publisher, runner = self.create(blocked)
+        started = publisher.submit(request("prepare", ("x",)))
+        self.wait_idle(publisher)
+        self.assertEqual(self.status(publisher)["job"]["platforms"]["x"]["blocked_by"], "channels")
+        publisher.submit(request("retry", ("x",), include_copy=False, job_id=started["id"]))
+        self.wait_idle(publisher)
+        self.assertEqual(runner.calls[-1]["actions"], {"x": "prepare"})
+        self.assertFalse(runner.calls[-1]["confirm_publish"])
+        self.assertEqual(self.status(publisher)["job"]["platforms"]["x"]["state"], "ready")
+
+    def test_blocked_report_cannot_remove_a_submission_lock_or_inject_invalid_provenance(self):
+        def partial(value, notify, root):
+            notify({"platform": "x", "state": "publishing"})
+            notify({"platform": "x", "state": "uncertain", "message": "提交结果待核对。"})
+            return {"platforms": {
+                "x": {"state": "blocked", "blocked_by": "workspace"},
+                "xhs": {"state": "blocked", "blocked_by": {"invalid": True}, "message": "浏览器需要处理权限。"},
+            }, "workspace": {"state": "waiting_user"}}
+
+        publisher, runner = self.create(partial)
+        started = publisher.submit(request())
+        self.wait_idle(publisher)
+        job = self.status(publisher)["job"]
+        self.assertEqual(job["platforms"]["x"]["state"], "uncertain")
+        self.assertFalse(job["platforms"]["x"]["can_retry"])
+        self.assertEqual(job["platforms"]["xhs"]["state"], "blocked")
+        self.assertNotIn("blocked_by", job["platforms"]["xhs"])
+        publisher.submit(request("retry", include_copy=False, job_id=started["id"]))
+        self.wait_idle(publisher)
+        self.assertEqual(runner.calls[-1]["platforms"], ["xhs"])
+        self.assertEqual(self.status(publisher)["job"]["platforms"]["x"]["state"], "uncertain")
+
     def test_repeated_inflight_clicks_merge_and_cannot_replace_copy(self):
         entered, release = self.gate()
 

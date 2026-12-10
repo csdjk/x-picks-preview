@@ -7,7 +7,13 @@ import crypto from 'node:crypto';
 export const cleanText = value => String(value ?? '').replace(/\r\n?/g, '\n')
   .replace(/\u200b/g, '').replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').trim();
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const completedPasteWarning = error => String(error?.message || '').trim()
+  === 'The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.';
 const needsHuman = error => /permission|权限|通知|选择设备|chooser|captcha|verification|验证码|安全验证|实名认证|已有其他作者声明|EGO_.*(?:CONTROL|USER|INACTIVE)|user control|inactive|unassigned/i.test(String(error?.message || error || ''));
+// Keep the runner informed even when a submit lock requires an uncertain result.
+const workspaceInterrupted = error => /通知权限|浏览器权限|permission.?prompt|browser.{0,30}permission|EGO_.*(?:CONTROL|USER|INACTIVE)|user.?control|control.{0,20}(?:user|lost)|控制权|手动接管|space.*(?:inactive|unassigned)/i.test(String(error?.message || error || ''));
+const interruption = error => workspaceInterrupted(error) ? {workspace_blocked:true,control_required:true} : {};
+const ordinaryTimeout = error => { if (workspaceInterrupted(error)) throw error; };
 const result = (state, message, url) => ({state, ...(message ? {message} : {}), ...(url ? {url} : {})});
 export const changed = name => result('user_editing', name + '草稿已有修改，已完整保留，请先查看。');
 const fileInfo = (file, label, extensions, limit) => {
@@ -51,14 +57,21 @@ export function validateVideoInput(data, config) {
 }
 
 // The return value contains only rendered form values, stable media paths and our receipt marker.
-export async function inspectVideo(page, config) {
-  return page.evaluate(config => {
+export async function shortvideoDOM(config) {
     const shortvideoState = true;
     const visible = e => !!e && e.getAttribute('aria-hidden') !== 'true'
       && e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true});
     const clean = v => String(v ?? '').replace(/\r\n?/g, '\n').replace(/\u200b/g, '')
       .replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').trim();
-    const stableURL = value => { if (!value) return ''; try { const u = new URL(value, location.href); return u.protocol === 'blob:' ? u.href : u.origin + u.pathname; } catch { return value || ''; } };
+    const stableURL = async value => {
+      if (!value) return '';
+      if (value.startsWith('data:')) {
+        const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+        return 'data:sha256:' + [...new Uint8Array(hash)].map(n => n.toString(16).padStart(2, '0')).join('');
+      }
+      try { const u = new URL(value, location.href); return u.protocol === 'blob:' ? u.href : u.origin + u.pathname; }
+      catch { return value || ''; }
+    };
     const editor = document.querySelector(config.selectors.editor);
     const title = config.selectors.title ? document.querySelector(config.selectors.title) : null;
     const readChildren = element => {
@@ -93,7 +106,10 @@ export async function inspectVideo(page, config) {
       .filter(visible).map(e => clean(e.innerText)).filter(t => /失败|错误|异常|不支持|不能为空|超过|超出|至少|请填写/.test(t));
     if (uploadFailed) errorTexts.push(config.name + '视频上传失败，已保留当前页面。');
     const coverNodes = [...document.querySelectorAll(config.selectors.coverImages)];
-    const covers = coverNodes.map(e => stableURL(e.getAttribute('src') || e.style.backgroundImage || ''));
+    const coverSources = coverNodes.map(e => e.getAttribute('src') || e.style.backgroundImage || '');
+    const covers = await Promise.all(coverSources.map(stableURL));
+    const initialMediaReady = coverNodes.length >= (config.key === 'douyin' ? 2 : 1)
+      && coverNodes.every((e, i) => e.complete && e.naturalWidth > 0 && coverSources[i] && !coverSources[i].startsWith('data:'));
     const coverOpen = [...document.querySelectorAll(config.selectors.coverModal)].some(visible);
     const declarations = config.key === 'douyin'
       ? [...document.querySelectorAll('[class^="selectText-"]')].filter(visible).map(e => clean(e.innerText))
@@ -116,17 +132,49 @@ export async function inspectVideo(page, config) {
     const hasSavedDraft = /还有上次未发布的视频|继续编辑上次|发现未发布的草稿|恢复草稿/.test(screen);
     const mediaReady = !!(videoURL && video?.readyState >= 2 && !uploadBusy && !uploadFailed);
     const receipt = window.__xpicksShortvideoReceipt;
-    return {shortvideoState, url: location.href, isCreator: location.hostname === config.host, login, blocked,
+    const state = {shortvideoState, url: location.href, isCreator: location.hostname === config.host, login, blocked,
       token: document.documentElement.getAttribute('data-xpicks-' + config.key + '-token') || '',
       title: clean(title?.value), text: body, hasEditor: !!editor, hasTitle: !!title,
       mediaPresent: !!(videoURL || uploadBusy || uploadFailed), mediaReady, uploadBusy, uploadFailed,
-      mediaSignature: stableURL(videoURL), coverSignature: JSON.stringify(covers),
+      mediaSignature: await stableURL(videoURL), coverSignature: JSON.stringify(covers), initialMediaReady,
       settingsSignature: JSON.stringify([declaration, checks, otherValues, selections]),
       declaration, coverOpen, hasSavedDraft, submitEnabled, settingsSafe, errors: errorTexts, uploadAvailable: !!upload,
       receipt: receipt && receipt.platform === config.key ? {key: receipt.key, success: receipt.success,
         observed_at: receipt.observed_at, url: receipt.url || ''} : null};
-  }, config);
+    const waiting = config.waitFor;
+    if (waiting) {
+      if (login || blocked || errorTexts.length) return true;
+      if (waiting.kind === 'field') return state[waiting.field] === waiting.expected;
+      if (waiting.kind === 'tag') return state.text.startsWith(waiting.before)
+        && state.text.slice(waiting.before.length).trim() === waiting.expected;
+      if (waiting.kind === 'initialMedia') {
+        if (!mediaReady || !initialMediaReady || coverOpen) { delete window.__xpicksMediaStability; return false; }
+        const signature = JSON.stringify([config.key,state.token,state.mediaSignature,state.coverSignature,state.settingsSignature]);
+        const previous = window.__xpicksMediaStability;
+        if (!previous || previous.signature !== signature) {
+          window.__xpicksMediaStability = {signature,since:Date.now()}; return false;
+        }
+        return Date.now() - previous.since >= 400;
+      }
+    }
+    return state;
 }
+export const inspectVideo = (page, config) => page.evaluate(shortvideoDOM, config);
+
+// Old workspaces stored data URLs as "nullimage/..." through URL.origin.
+// Only an exact byte-equivalent signature is migrated; a new blob or image is
+// never treated as equivalent to an old cover merely because it looks similar.
+export function compactCoverSignature(value) {
+  try {
+    const parts = JSON.parse(value);
+    if (!Array.isArray(parts) || parts.some(part => typeof part !== 'string')) return value;
+    return JSON.stringify(parts.map(part => {
+      const data = part.startsWith('nullimage/') ? 'data:' + part.slice(4) : part;
+      return data.startsWith('data:image/') ? 'data:sha256:' + crypto.createHash('sha256').update(data).digest('hex') : part;
+    }));
+  } catch { return value; }
+}
+const sameCover = (a,b) => compactCoverSignature(a) === compactCoverSignature(b);
 
 export async function checkpoint(ctx, config, state) {
   const record = ctx.draft[config.key];
@@ -134,7 +182,7 @@ export async function checkpoint(ctx, config, state) {
     record.last_title = state.title;
     record.last_text = state.text;
     record.media_signature = state.mediaSignature;
-    record.cover_signature = state.coverSignature;
+    record.cover_signature = compactCoverSignature(state.coverSignature);
     record.settings_signature = state.settingsSignature;
   }
   if (await ctx.saveDraft() === false) throw new Error('草稿状态未能保存，已停止操作。');
@@ -145,7 +193,7 @@ export function unchanged(state, draft, config, strict = true) {
   return !!x && !!draft.token && state.token === draft.token
     && state.title === (x.last_title ?? '') && state.text === (x.last_text ?? '')
     && (!strict || state.mediaSignature === (x.media_signature ?? '')
-      && state.coverSignature === (x.cover_signature ?? '')
+      && sameCover(state.coverSignature, x.cover_signature ?? '')
       && state.settingsSignature === (x.settings_signature ?? ''));
 }
 
@@ -162,11 +210,11 @@ function unchangedFields(state, draft, config, allowed = []) {
   if (!x || state.token !== draft.token) return false;
   return [['title','last_title'],['text','last_text'],['mediaSignature','media_signature'],
     ['coverSignature','cover_signature'],['settingsSignature','settings_signature']]
-    .every(([field, saved]) => allowed.includes(field) || state[field] === x[saved]);
+    .every(([field, saved]) => allowed.includes(field) || (field === 'coverSignature' ? sameCover(state[field], x[saved]) : state[field] === x[saved]));
 }
 function sameSnapshot(a, b) {
   return ['token','title','text','mediaSignature','coverSignature','settingsSignature','mediaReady','submitEnabled','settingsSafe']
-    .every(key => a[key] === b[key]);
+    .every(key => key === 'coverSignature' ? sameCover(a[key],b[key]) : a[key] === b[key]);
 }
 
 export async function markExact(page, selector, label, marker) {
@@ -195,9 +243,53 @@ async function waitForMedia(page, config) {
       const v = document.querySelector('video'), text = document.body.innerText;
       return /上传失败|上传异常|安全验证|验证码/.test(text)
         || !!((v?.currentSrc || v?.src) && v.readyState >= 2 && !/上传过程中请不要|文件解析中|取消上传|\d+\s*%\s*上传中|转码中/.test(text));
-    }, undefined, {timeout: Math.min(30000, Math.max(1000, end - Date.now()))}).catch(() => {});
+    }, undefined, {timeout: Math.min(30000, Math.max(1000, end - Date.now()))}).catch(ordinaryTimeout);
   } while (Date.now() < end);
   return inspectVideo(page, config);
+}
+
+async function waitForNativeState(page, config, waiting, timeout = 10000) {
+  let completed = true;
+  try { await page.waitForFunction(shortvideoDOM, {...config,waitFor:waiting}, {timeout}); }
+  catch (error) { if (workspaceInterrupted(error) || needsHuman(error)) throw error; completed = false; }
+  const state = await inspectVideo(page, config);
+  return waiting.kind === 'initialMedia' ? {...state,initialMediaStable:completed} : state;
+}
+
+function clearPending(record) {
+  record.operation_pending = '';
+  delete record.operation_expected;
+  delete record.operation_index;
+}
+async function beginPending(ctx, config, kind, expected, index) {
+  const record = ctx.draft[config.key];
+  record.operation_pending = kind;
+  record.operation_expected = expected;
+  if (index === undefined) delete record.operation_index; else record.operation_index = index;
+  await checkpoint(ctx,config);
+}
+async function reconcilePending(input, ctx, config, state) {
+  const record = ctx.draft[config.key], kind = record.operation_pending;
+  if (!['title','body','tag'].includes(kind)) return false;
+  const field = kind === 'title' ? 'title' : 'text';
+  const index = record.tags_done || 0;
+  const expected = kind === 'title' ? input.title : kind === 'body' ? input.text : input.tags[index] ? '#' + input.tags[index] : '';
+  if (!expected || record.operation_expected !== undefined && record.operation_expected !== expected
+      || kind === 'tag' && record.operation_index !== undefined && record.operation_index !== index
+      || !unchangedFields(state,ctx.draft,config,[field])) return false;
+  const waiting = kind === 'tag' ? {kind:'tag',before:record.last_text,expected}
+    : {kind:'field',field,expected};
+  state = await waitForNativeState(ctx.page,config,waiting);
+  const matches = kind === 'tag' ? state.text.startsWith(record.last_text)
+    && state.text.slice(record.last_text.length).trim() === expected : state[field] === expected;
+  if (blockedResult(state,config) || state.errors.length || !matches
+      || !unchangedFields(state,ctx.draft,config,[field])) return false;
+  // Claim only the exact completed, durably-intended mutation. Never replay it.
+  if (kind === 'tag') record.tags_done = index + 1;
+  else record[kind + '_done'] = true;
+  clearPending(record);
+  await checkpoint(ctx,config,state);
+  return true;
 }
 
 function blockedResult(state, config) {
@@ -241,21 +333,81 @@ async function armReceipt(page, config, key) {
 }
 
 async function confirmSubmission(ctx, config) {
-  const uncertain = () => result('uncertain', config.name + '已尝试提交，请在作品管理确认结果，避免重复发布。', config.reviewUrl);
+  const uncertain = error => ({...result('uncertain', config.name + '已尝试提交，请在作品管理确认结果，避免重复发布。', config.reviewUrl), ...interruption(error)});
   let state;
-  try { state = await inspectVideo(ctx.page, config); } catch { return uncertain(); }
+  try { state = await inspectVideo(ctx.page, config); } catch (error) { return uncertain(error); }
   const receipt = state.receipt;
   if (!state.isCreator || !receipt?.success || receipt.key !== ctx.draft.submission_receipt_key
     || receipt.observed_at < Date.parse(ctx.draft.submission_started_at || '')) return uncertain();
   ctx.draft.published = true; ctx.draft.ready = false;
   ctx.draft.url = safeReceiptURL(receipt.url, config) || config.reviewUrl;
-  try { await checkpoint(ctx, config); } catch { return uncertain(); }
+  try { await checkpoint(ctx, config); } catch (error) { return uncertain(error); }
   return result('published', null, ctx.draft.url);
 }
 
 
-export async function nativeFingerprint(page, config) {
-  return page.evaluate(async config => {
+const PUBLIC_VIDEO_LIMIT = 64 * 1024 ** 2;
+function publicKuaishouURL(value, base) {
+  try {
+    if (typeof value !== 'string' || value.length > 8192) return null;
+    const url = new URL(value, base);
+    return url.protocol === 'https:' && url.hostname === 'v1-cp.ssrcdn.com' && !url.username && !url.password
+      && !url.port && !url.hash && /^\/ksc2\/[A-Za-z0-9_-]+\.mp4$/.test(url.pathname) ? url : null;
+  } catch { return null; }
+}
+
+// This is a visible, public CDN video, not a creator API. Browser CORS can block
+// reading the same public bytes. Node requests deliberately carry no credentials;
+// every redirect must remain on the same observed host and narrow media path.
+export async function fetchPublicKuaishouVideo(value, {fetchImpl = globalThis.fetch, timeoutMs = 40000} = {}) {
+  let url = publicKuaishouURL(value);
+  if (!url || typeof fetchImpl !== 'function') return null;
+  const controller = new AbortController();
+  let reader, response, timer;
+  const budget = new Promise((_,reject) => {
+    timer = setTimeout(() => { controller.abort(); reject(new Error('Public media read timed out')); },
+      Math.min(40000,Math.max(1,Number(timeoutMs)||40000)));
+  });
+  try {
+    for (let redirects = 0; redirects <= 3; redirects++) {
+      response = await Promise.race([fetchImpl(url.href, {
+        credentials:'omit',redirect:'manual',signal:controller.signal,
+      }),budget]);
+      if ([301,302,303,307,308].includes(response.status)) {
+        response.body?.cancel?.().catch?.(()=>{});
+        const target = publicKuaishouURL(response.headers.get('location'),url.href);
+        if (!target || redirects === 3) return null;
+        url = target; continue;
+      }
+      if (response.status !== 200) return null;
+      const length = response.headers.get('content-length');
+      if (length && (!/^\d+$/.test(length) || Number(length) > PUBLIC_VIDEO_LIMIT)) return null;
+      const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (contentType && !['video/mp4','application/octet-stream','binary/octet-stream'].includes(contentType)) return null;
+      reader = response.body?.getReader();
+      if (!reader) return null;
+      const hash = crypto.createHash('sha256');let size = 0;
+      for (;;) {
+        const chunk = await Promise.race([reader.read(),budget]);
+        if (chunk.done) break;
+        if (!(chunk.value instanceof Uint8Array)) return null;
+        size += chunk.value.byteLength;
+        if (size > PUBLIC_VIDEO_LIMIT) return null;
+        hash.update(chunk.value);
+      }
+      return size > 0 ? {sha256:hash.digest('hex'),size} : null;
+    }
+    return null;
+  } catch { return null; }
+  finally {
+    clearTimeout(timer);controller.abort();
+    try { reader?.cancel?.().catch?.(()=>{}); } catch {}
+    try { if (!reader) response?.body?.cancel?.().catch?.(()=>{}); } catch {}
+  }
+}
+
+export async function nativeFingerprint(page, config, options = {}) {
+  const observed = await page.evaluate(async config => {
     const shortvideoFingerprint = true;
     const source = document.querySelector('video');
     const urls = [source?.currentSrc || source?.src || '',
@@ -308,13 +460,31 @@ export async function nativeFingerprint(page, config) {
       return {sha256: [...new Uint8Array(hash)].map(n => n.toString(16).padStart(2, '0')).join(''), size: length};
     };
     try {
-      const media = await fingerprint(urls[0]);
+      // Keep cover reads in the native page: blob URLs belong to this document.
       const covers = [];
       for (const url of urls.slice(1)) covers.push(await fingerprint(url));
+      let media;
+      try { media = await fingerprint(urls[0]); }
+      catch {
+        if (config.key !== 'kuaishou' || !covers.length) return {available:false};
+        return {available:false,public_video_fallback:{url:urls[0],covers,
+          width:source.videoWidth,height:source.videoHeight,duration:source.duration}};
+      }
       return {available: true, method:'sha256', platform:config.key, media, covers, width: source.videoWidth, height: source.videoHeight, duration: source.duration};
     } catch { return {available: false}; }
     finally { clearTimeout(timer); controller.abort(); }
   }, config);
+  if (observed?.available) return observed;
+  const fallback = observed?.public_video_fallback;
+  if (config.key !== 'kuaishou' || !fallback || !publicKuaishouURL(fallback.url)
+      || !Array.isArray(fallback.covers) || !fallback.covers.length
+      || fallback.covers.some(part => !/^[a-f0-9]{64}$/.test(part?.sha256 || '') || !Number.isSafeInteger(part?.size)
+        || part.size <= 0 || part.size > PUBLIC_VIDEO_LIMIT)
+      || ![fallback.width,fallback.height,fallback.duration].every(value => Number.isFinite(value) && value > 0)) return {available:false};
+  const media = await fetchPublicKuaishouVideo(fallback.url,options);
+  // Never return or persist signed CDN URLs. The receipt is just byte identity.
+  return media ? {available:true,method:'sha256',platform:config.key,media,covers:fallback.covers,
+    width:fallback.width,height:fallback.height,duration:fallback.duration} : {available:false};
 }
 
 function onlyKuaishouDateReset(current, previous, config) {
@@ -358,6 +528,11 @@ async function restoreOwnedDraft(input, ctx, config, state) {
   return result('ready');
 }
 
+function readyDraftResult(draft,config) {
+  return draft[config.key]?.resume_fingerprint?.available ? result('ready')
+    : {...result('ready',config.name+'草稿已准备，当前编辑页已保留，可继续发布。'),keep_draft_workspace:true};
+}
+
 export function videoAdapter(config, operations = {}) {
   const prepare = async (data, ctx) => {
     const {page, draft, saveDraft} = ctx;
@@ -370,7 +545,7 @@ export function videoAdapter(config, operations = {}) {
       if (state.url === 'about:blank') {
         await page.goto(config.entryUrl);
         await page.waitForFunction(() => document.querySelector('input[type=file]')
-          || /扫码登录|验证码登录|手机号登录/.test(document.body.innerText), undefined, {timeout: 25000}).catch(() => {});
+          || /扫码登录|验证码登录|手机号登录/.test(document.body.innerText), undefined, {timeout: 25000}).catch(ordinaryTimeout);
         state = await inspectVideo(page, config);
       }
       const gate = blockedResult(state, config); if (gate) return gate;
@@ -379,7 +554,14 @@ export function videoAdapter(config, operations = {}) {
       if (!x && (ctx.resumeDraft || draft.resumeDraft) && (state.hasSavedDraft || state.hasEditor)) {
         return await restoreOwnedDraft(input, ctx, config, state);
       }
-      if (x && (x.request_hash !== input.request_hash || !unchanged(state, draft, config, !!x.media_ready))) return changed(config.name);
+      if (x) {
+        if (x.request_hash !== input.request_hash) return changed(config.name);
+        if (x.operation_pending) {
+          if (!await reconcilePending(input,ctx,config,state)) return changed(config.name);
+          state = await inspectVideo(page,config);
+        }
+        if (!unchanged(state, draft, config, !!x.media_ready)) return changed(config.name);
+      }
       if (!x) {
         if (state.token || state.title || state.text || state.mediaPresent || state.hasEditor || state.coverOpen || state.hasSavedDraft) return changed(config.name);
         if (!state.uploadAvailable) return result('error', '未找到' + config.name + '视频上传入口。');
@@ -393,8 +575,12 @@ export function videoAdapter(config, operations = {}) {
       const record = draft[config.key];
       if (draft.ready) {
         if (state.mediaReady && state.submitEnabled && !state.coverOpen && !state.errors.length) {
-          if (!record.resume_fingerprint) {record.resume_fingerprint = await nativeFingerprint(page, config); await checkpoint(ctx,config);}
-          return result('ready');
+          if (!record.resume_fingerprint?.available) {
+            record.resume_fingerprint = await nativeFingerprint(page, config);
+            if (!sameSnapshot(state,await inspectVideo(page,config))) return changed(config.name);
+            await checkpoint(ctx,config);
+          }
+          return readyDraftResult(draft,config);
         }
         return result('error',state.errors[0] || config.name + '素材仍在处理，请稍后继续。');
       }
@@ -409,39 +595,62 @@ export function videoAdapter(config, operations = {}) {
       if (!unchanged(state, draft, config, false)) return changed(config.name);
       if (state.errors.length) return result('error', state.errors[0]);
       if (!state.mediaReady) return result('error', config.name + '素材还在上传或处理，已保留进度，请稍后继续。');
+      if (!record.media_ready) {
+        state = await waitForNativeState(page,config,{kind:'initialMedia'},30000);
+        const initialGate = blockedResult(state,config); if (initialGate) return initialGate;
+        if (!unchanged(state,draft,config,false)) return changed(config.name);
+        if (state.errors.length) return result('error',state.errors[0]);
+        if (!state.mediaReady || !state.initialMediaReady || !state.initialMediaStable || state.coverOpen) return result('error',config.name + '视频或默认封面仍在初始化，已保留上传进度。');
+      } else if (!unchanged(state,draft,config)) return changed(config.name);
       record.media_ready = true; await checkpoint(ctx, config, state);
+      // Finish the approved cover before text: native first-frame initialization
+      // must not be confused with an edit made during a later paste.
+      if (operations.cover && !record.cover_done) {
+        if (!unchanged(await inspectVideo(page,config),draft,config)) return changed(config.name);
+        record.operation_pending = 'cover'; await checkpoint(ctx,config);
+        await operations.cover(input,ctx,config);
+        state = await inspectVideo(page,config);
+        if (!unchangedFields(state,draft,config,['coverSignature'])) return changed(config.name);
+        record.cover_done = true; clearPending(record); await checkpoint(ctx,config,state);
+      }
       if (config.selectors.title && !record.title_done) {
         if (!unchanged(await inspectVideo(page, config), draft, config)) return changed(config.name);
-        record.operation_pending = 'title'; await checkpoint(ctx, config);
+        await beginPending(ctx,config,'title',input.title);
         await page.fill(config.selectors.title, input.title);
-        state = await inspectVideo(page, config);
+        state = await waitForNativeState(page,config,{kind:'field',field:'title',expected:input.title});
         if (state.title !== input.title || !unchangedFields(state, draft, config, ['title'])) return changed(config.name);
-        record.title_done = true; record.operation_pending = ''; await checkpoint(ctx, config, state);
+        record.title_done = true; clearPending(record); await checkpoint(ctx, config, state);
       }
       if (!record.body_done) {
         if (!unchanged(await inspectVideo(page, config), draft, config)) return changed(config.name);
-        record.operation_pending = 'body'; await checkpoint(ctx, config);
+        await beginPending(ctx,config,'body',input.text);
         await page.focus(config.selectors.editor);
-        await page.keyboard.paste({text: input.text});
-        state = await inspectVideo(page, config);
+        try { await page.keyboard.paste({text: input.text}); }
+        catch (error) {
+          if (!completedPasteWarning(error)) throw error;
+          // The browser explicitly reports that input succeeded. Never paste again:
+          // read the intended result and all other owned fields before completing it.
+          if (!await reconcilePending(input,ctx,config,await inspectVideo(page,config))) return changed(config.name);
+        }
+        state = await waitForNativeState(page,config,{kind:'field',field:'text',expected:input.text});
         if (state.text !== input.text || !unchangedFields(state, draft, config, ['text'])) return changed(config.name);
-        record.body_done = true; record.operation_pending = ''; await checkpoint(ctx, config, state);
+        record.body_done = true; clearPending(record); await checkpoint(ctx, config, state);
       }
       for (let i = record.tags_done || 0; i < input.tags.length; i++) {
         if (!unchanged(await inspectVideo(page, config), draft, config)) return changed(config.name);
-        record.operation_pending = 'tag'; await checkpoint(ctx, config);
+        await beginPending(ctx,config,'tag','#'+input.tags[i],i);
         await page.focus(config.selectors.editor);
         await page.keyboard.press('ControlOrMeta+End');
         if (i === 0) { await page.keyboard.press('Enter'); await page.keyboard.press('Enter'); }
         await page.keyboard.type('#' + input.tags[i]);
         await page.keyboard.press('Space');
         await page.keyboard.press('Escape');
-        state = await inspectVideo(page, config);
+        state = await waitForNativeState(page,config,{kind:'tag',before:record.last_text,expected:'#'+input.tags[i]});
         if (!state.text.startsWith(record.last_text) || state.text.slice(record.last_text.length).trim() !== '#' + input.tags[i]
           || !unchangedFields(state, draft, config, ['text'])) return changed(config.name);
-        record.tags_done = i + 1; record.operation_pending = ''; await checkpoint(ctx, config, state);
+        record.tags_done = i + 1; clearPending(record); await checkpoint(ctx, config, state);
       }
-      for (const [key, operation] of [['cover', operations.cover], ['declaration', operations.declaration]]) {
+      for (const [key, operation] of [['declaration', operations.declaration]]) {
         if (!operation || record[key + '_done']) continue;
         if (!unchanged(await inspectVideo(page, config), draft, config)) return changed(config.name);
         record.operation_pending = key; await checkpoint(ctx, config);
@@ -450,7 +659,7 @@ export function videoAdapter(config, operations = {}) {
         const allowed = key === 'cover' ? ['coverSignature'] : ['settingsSignature'];
         if (!unchangedFields(state, draft, config, allowed)
           || key === 'declaration' && stableSettings(state.settingsSignature) !== stableSettings(record.settings_signature)) return changed(config.name);
-        record[key + '_done'] = true; record.operation_pending = ''; await checkpoint(ctx, config, state);
+        record[key + '_done'] = true; clearPending(record); await checkpoint(ctx, config, state);
       }
       state = await inspectVideo(page, config);
       if (!unchanged(state, draft, config)) return changed(config.name);
@@ -461,8 +670,8 @@ export function videoAdapter(config, operations = {}) {
       if (!sameSnapshot(state,await inspectVideo(page,config))) return changed(config.name);
       delete draft.resumeDraft;
       draft.ready = true; record.ready_at = new Date().toISOString(); await checkpoint(ctx, config, state);
-      return result('ready');
-    } catch (error) { return result(needsHuman(error) || draft[config.key]?.operation_pending ? 'user_editing' : 'error', error?.message || config.name + '准备失败，当前草稿已保留。'); }
+      return readyDraftResult(draft,config);
+    } catch (error) { return {...result(workspaceInterrupted(error) || needsHuman(error) || draft[config.key]?.operation_pending ? 'user_editing' : 'error', error?.message || config.name + '准备失败，当前草稿已保留。'), ...interruption(error)}; }
   };
   const publish = async (data, ctx) => {
     const {page, draft} = ctx;
@@ -491,12 +700,13 @@ export function videoAdapter(config, operations = {}) {
       if (!unchanged(await inspectVideo(page, config), draft, config)) return result('uncertain', '草稿在提交前发生变化，已停止，请查看当前页面。', config.reviewUrl);
       await page.click(target);
       await page.waitForFunction(key => window.__xpicksShortvideoReceipt?.key === key
-        && window.__xpicksShortvideoReceipt.success, receiptKey, {timeout: 30000}).catch(() => {});
+        && window.__xpicksShortvideoReceipt.success, receiptKey, {timeout: 30000}).catch(ordinaryTimeout);
       return confirmSubmission(ctx, config);
     } catch (error) {
-      return draft.submission_started
+      return {...(draft.submission_started
         ? result('uncertain', config.name + '提交结果未确认，请在作品管理检查，避免重复发布。', config.reviewUrl)
-        : result(needsHuman(error) ? 'user_editing' : 'error', error?.message || config.name + '未能提交，草稿已保留。');
+        : result(workspaceInterrupted(error) || needsHuman(error) ? 'user_editing' : 'error', error?.message || config.name + '未能提交，草稿已保留。')),
+        ...interruption(error)};
     }
   };
   return {prepare, publish};

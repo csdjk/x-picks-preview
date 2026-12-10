@@ -33,8 +33,15 @@ const platformURL = (platform, value) => {
   } catch { return false; }
 };
 const output = event => console.log('PUBLISH_EVENT ' + JSON.stringify(event));
-const needsUser = report => ['login', 'user_editing', 'uncertain'].includes(report?.state)
-  || /验证码|安全验证|二次验证|登录|手动接管|控制权|通知权限|浏览器权限|permission.?prompt|requires? (?:user|manual)|user.?control|space.*(?:inactive|unassigned)/i.test(report?.message || '');
+const platformNames = {x:'X',xhs:'小红书',douyin:'抖音',kuaishou:'快手',bilibili:'B 站',channels:'视频号'};
+// A platform may need manual review without preventing independent approved platforms
+// from finishing. Only a browser-level interruption stops the whole owned Space.
+const blocksWorkspace = report => report?.workspace_blocked === true || report?.control_required === true
+  || report?.interruption === 'workspace'
+  || /通知权限|浏览器权限|permission.?prompt|browser.{0,30}permission|EGO_.*(?:CONTROL|USER|INACTIVE)|user.?control|control.{0,20}(?:user|lost)|控制权|手动接管|space.*(?:inactive|unassigned)/i.test(report?.message || '');
+const needsUser = report => ['login', 'user_editing', 'uncertain', 'blocked'].includes(report?.state)
+  || blocksWorkspace(report)
+  || /验证码|安全验证|二次验证|登录|requires? (?:user|manual)/i.test(report?.message || '');
 
 async function cancelled(filename) {
   try { return JSON.parse(await readFile(filename, 'utf8')).cancel === true; }
@@ -95,13 +102,25 @@ export async function runPublish(data, {
   let manual = data.action === 'open';
   const report = (platform, value) => {
     result.platforms[platform] = value;
-    manual ||= needsUser(value);
+    manual ||= needsUser(value) || value?.keep_draft_workspace === true;
     emit({platform, ...value});
   };
-  const paused = (message = '你已接管任务 Space，完成操作后可继续。') => ({state:'user_editing', message});
-  const retainRemaining = (start, message) => {
+  const paused = (message = '任务 Space 已暂停，恢复控制后可继续。', blockedBy = 'workspace') =>
+    ({state:'blocked', message, blocked_by:blockedBy});
+  const retainRemaining = (start, message, blockedBy) => {
     manual = true;
-    for (const platform of data.platforms.slice(start)) if (!result.platforms[platform]) report(platform, paused(message));
+    for (const platform of data.platforms.slice(start)) if (!result.platforms[platform]) report(platform, paused(message, blockedBy));
+  };
+  const stopForWorkspace = (start, value, platform) => {
+    const reason = String(value?.message || '浏览器需要处理权限或恢复控制。').slice(0, 220);
+    retainRemaining(start, (platform ? platformNames[platform] + '：' : '') + reason, platform || 'workspace');
+  };
+  const handoffReason = () => {
+    if (data.action === 'open') return '请在任务 Space 中查看草稿。';
+    const pending = Object.entries(result.platforms).filter(([,value]) => (needsUser(value) || value.keep_draft_workspace === true) && value.state !== 'blocked');
+    if (pending.length) return pending.map(([platform,value]) =>
+      platformNames[platform] + '：' + String(value.message || '请核对平台状态。').slice(0, 90)).join('；').slice(0, 300);
+    return Object.values(result.platforms).find(value => value.state === 'blocked')?.message || '待你在任务 Space 中处理。';
   };
   emit({workspace:{state:'running'}});
   try {
@@ -120,7 +139,8 @@ export async function runPublish(data, {
             emit({platform, state:'preparing', message:'正在恢复草稿…'});
             const value = await adapters[platform].prepare({...part, confirm_publish:false}, context);
             report(platform, value);
-            if (needsUser(value)) { retainRemaining(index + 1, '请先完成当前平台的操作，再继续。'); break; }
+            if (blocksWorkspace(value)) { stopForWorkspace(index + 1, value, platform); break; }
+            if (!await control(state)) { retainRemaining(index + 1); break; }
           } else if ((await context.page.url()) === 'about:blank') {
             await context.page.goto(platformURL(platform, context.draft.url) ? context.draft.url : reviewFor[platform]);
           }
@@ -133,15 +153,16 @@ export async function runPublish(data, {
             ? {state:'published', message:'已发布。', url:context.draft.url}
             : {state:'uncertain', message:'已经提交过，请先到平台核对结果。', url:context.draft.url};
           report(platform, value);
-          if (needsUser(value)) { retainRemaining(index + 1, '请先核对当前平台的结果，再继续。'); break; }
+          if (!await control(state)) { retainRemaining(index + 1); break; }
           continue;
         }
         emit({platform, state:'preparing', message:'正在上传素材并填写文案…'});
         let value = await adapters[platform].prepare(part, context);
         if (needsUser(value)) {
           report(platform, value);
-          retainRemaining(index + 1, '请先完成当前平台的操作，再继续。');
-          break;
+          if (blocksWorkspace(value)) { stopForWorkspace(index + 1, value, platform); break; }
+          if (!await control(state)) { retainRemaining(index + 1); break; }
+          continue;
         }
         if (!await control(state)) { report(platform, paused()); retainRemaining(index + 1); break; }
         if (value.state === 'ready' && intent === 'publish') {
@@ -152,14 +173,15 @@ export async function runPublish(data, {
           }
         }
         report(platform, value);
-        if (needsUser(value)) { retainRemaining(index + 1, '请先完成当前平台的操作，再继续。'); break; }
+        if (blocksWorkspace(value)) { stopForWorkspace(index + 1, value, platform); break; }
         if (!await control(state)) { retainRemaining(index + 1); break; }
       } catch (error) {
         const started = context?.draft?.submission_started;
         const value = {state:started ? 'uncertain' : 'error',
           message:started ? '发布结果待核对，请打开平台查看。' : (error.message || '平台暂时无法操作，请重试。')};
         report(platform, value);
-        if (needsUser(value) || needsUser(error)) { retainRemaining(index + 1, '请先完成当前平台的操作，再继续。'); break; }
+        manual ||= needsUser(error);
+        if (blocksWorkspace(value) || blocksWorkspace(error)) { stopForWorkspace(index + 1, error, platform); break; }
         if (!await control(state)) { retainRemaining(index + 1); break; }
       }
     }
@@ -172,7 +194,7 @@ export async function runPublish(data, {
     try {
       result.workspace = await complete(task, state, {
         mode: manual ? 'handoff' : 'close',
-        reason: manual ? (data.action === 'open' ? '请在任务 Space 中查看草稿。' : '待你在任务 Space 中处理。') : undefined,
+        reason: manual ? handoffReason() : undefined,
       }) || {state:manual ? 'waiting_user' : 'closed'};
     } catch {
       result.workspace = {state:'cleanup_pending', message:'结果已保存，任务 Space 尚未关闭。'};

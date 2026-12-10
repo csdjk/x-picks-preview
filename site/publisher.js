@@ -1,4 +1,4 @@
-import {publicationFor, ingestPublicationReport, subscribePublications} from './publication-history.js?v=1';
+import {publicationFor, ingestPublicationReport, subscribePublications} from './publication-history.js?v=2';
 
 const localHost = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
 const endpoint = new URL('/api/publish', localHost ? location.origin : 'http://127.0.0.1:18741');
@@ -8,7 +8,7 @@ const platforms = Object.keys(names);
 const running = new Set(['queued', 'running']);
 const platformBusy = new Set(['queued', 'preparing', 'publishing']);
 const stateNames = {queued: '等待中', preparing: '准备素材', ready: '草稿就绪', publishing: '发布中',
-  published: '已发布', login: '需要登录', user_editing: '草稿待处理', error: '未完成',
+  published: '已发布', login: '需要登录', user_editing: '草稿待处理', blocked: '等待继续', error: '未完成',
   uncertain: '需要核对', cancelled: '已取消'};
 const models = new Map();
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -276,6 +276,8 @@ async function submit(model, view, action, platforms = selectedWork(model), reso
 async function platformAction(model, view, action, key) {
   const report = platformReport(model, key);
   if (!report || model.pending || model.routing || active(model)) return;
+  // A stale click must not retry a platform whose submission became final in another tab.
+  if (action === 'retry' && (!report.can_retry || ['published', 'uncertain'].includes(report.state))) return;
   if (!report.job_id || !report.edition || report.job_id === model.job?.id) {
     await submit(model, view, action, [key], true);
     return;
@@ -513,7 +515,8 @@ export function mountPublisher(detail, entry, options) {
       row.message.hidden = !row.message.textContent;
       row.retry.hidden = !report.can_retry || ['published', 'uncertain'].includes(report.state);
       row.retry.disabled = locked || unavailable || missingContext;
-      setText(row.retry, report.intent === 'prepare' ? '重试备稿' : report.intent === 'publish' ? '重试发布' : '重试');
+      const retryVerb = report.state === 'blocked' ? '继续' : '重试';
+      setText(row.retry, report.intent === 'prepare' ? retryVerb + '备稿' : report.intent === 'publish' ? retryVerb + '发布' : retryVerb);
       row.open.hidden = !['ready', 'login', 'user_editing', 'uncertain'].includes(report.state);
       row.open.disabled = model.pending || busy;
       setText(row.open, report.state === 'login' ? '去登录' : report.state === 'uncertain' ? '去核对' : '在平台查看');

@@ -326,39 +326,40 @@ test('closed submitted drafts stay locked on a repeated publish request and unce
   assertWaiting(h, result);
 });
 
-test('a generic uncertain publication preserves its submission lock and pauses the other platform', async t => {
-  const h = await harness(t, {publish: async () => ({state: 'uncertain', message: '暂时无法确认发布结果。'})});
+test('an uncertain publication preserves only its own lock while the next approved platform completes', async t => {
+  const h = await harness(t, {publish: async platform => platform === 'x' ? {state: 'uncertain', message: '暂时无法确认发布结果。'} : undefined});
   const result = await runPublish(h.data, h.hooks);
   assert.equal(result.platforms.x.state, 'uncertain');
   assert.equal(result.platforms.x.message, '暂时无法确认发布结果。');
-  assert.equal(result.platforms.xhs.state, 'user_editing');
-  assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare'], ['x', 'publish']]);
+  assert.equal(result.platforms.xhs.state, 'published');
+  assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare'], ['x', 'publish'], ['xhs', 'prepare'], ['xhs', 'publish']]);
   const drafts = await h.storedDrafts();
   assert.equal(drafts[h.key('x')].submission_started, true);
   assert.equal(drafts[h.key('x')].published, undefined);
-  assert.equal(drafts[h.key('xhs')], undefined);
-  assert.equal(h.pages.length, 1);
+  assert.equal(drafts[h.key('xhs')].published, true);
+  assert.equal(h.pages.length, 2);
+  assert.match(h.completions[0].reason, /X：暂时无法确认发布结果/);
   assertWaiting(h, result);
 });
 
-test('a saved uncertain submission blocks later platforms without preparing or resubmitting', async t => {
+test('a saved uncertain submission is never prepared or resent while other platforms continue', async t => {
   const h = await harness(t);
   h.state.drafts[h.key('x')] = {target: 'closed-x', token: 'x', submission_started: true};
   const result = await runPublish(h.data, h.hooks);
   assert.equal(result.platforms.x.state, 'uncertain');
-  assert.equal(result.platforms.xhs.state, 'user_editing');
-  assert.deepEqual(h.calls, []);
-  assert.equal(h.pages.length, 0);
+  assert.equal(result.platforms.xhs.state, 'published');
+  assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['xhs', 'prepare'], ['xhs', 'publish']]);
+  assert.equal(h.pages.length, 1);
   assert.equal((await h.storedDrafts())[h.key('x')].submission_started, true);
   assertWaiting(h, result);
 });
 
-test('an exception after submission becomes uncertain and pauses the later platform for review', async t => {
-  const h = await harness(t, {publish: async () => { throw new Error('Connection interrupted'); }});
+test('an exception after submission keeps its lock and lets the independent platform finish', async t => {
+  const h = await harness(t, {publish: async platform => { if (platform === 'x') throw new Error('Connection interrupted'); }});
   const result = await runPublish(h.data, h.hooks);
   assert.equal(result.platforms.x.state, 'uncertain');
-  assert.equal(result.platforms.xhs.state, 'user_editing');
-  assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare'], ['x', 'publish']]);
+  assert.equal(result.platforms.xhs.state, 'published');
+  assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare'], ['x', 'publish'], ['xhs', 'prepare'], ['xhs', 'publish']]);
   assert.equal((await h.storedDrafts())[h.key('x')].submission_started, true);
   assertWaiting(h, result);
 });
@@ -391,51 +392,52 @@ for (const pending of [
   {label: 'user editing', state: 'user_editing', message: '正在等待你完成编辑。'},
   {label: 'verification challenge', state: 'error', message: '请完成验证码后继续。'},
 ]) {
-  test(pending.label + ' pauses all remaining platforms even while task control is unchanged', async t => {
+  test(pending.label + ' preserves that platform and completes independent work while control is retained', async t => {
     const h = await harness(t, {
       control: () => true,
-      prepare: async () => ({state: pending.state, message: pending.message}),
+      prepare: async platform => platform === 'x' ? {state: pending.state, message: pending.message} : undefined,
     });
     const result = await runPublish(h.data, h.hooks);
     assert.equal(result.platforms.x.state, pending.state);
     assert.equal(result.platforms.x.message, pending.message);
-    assert.equal(result.platforms.xhs.state, 'user_editing');
-    assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare']]);
-    assert.equal(h.pages.length, 1, 'the later platform must not even open a composer');
+    assert.equal(result.platforms.xhs.state, 'published');
+    assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare'], ['xhs', 'prepare'], ['xhs', 'publish']]);
+    assert.equal(h.pages.length, 2);
     assert.equal(h.activations.length, 0);
-    assert.equal((await h.storedDrafts())[h.key('xhs')], undefined);
+    assert.equal((await h.storedDrafts())[h.key('x')].submission_started, undefined);
+    assert.ok(h.completions[0].reason.includes(pending.message));
     assertWaiting(h, result);
   });
 }
 
-test('a thrown verification error pauses the later platform and preserves the challenge', async t => {
-  const h = await harness(t, {prepare: async () => { throw new Error('请完成验证码后继续。'); }});
+test('a thrown platform verification error preserves its challenge while other approved platforms finish', async t => {
+  const h = await harness(t, {prepare: async platform => { if (platform === 'x') throw new Error('请完成验证码后继续。'); }});
   const result = await runPublish(h.data, h.hooks);
   assert.equal(result.platforms.x.state, 'error');
   assert.equal(result.platforms.x.message, '请完成验证码后继续。');
-  assert.equal(result.platforms.xhs.state, 'user_editing');
-  assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare']]);
-  assert.equal(h.pages.length, 1);
+  assert.equal(result.platforms.xhs.state, 'published');
+  assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare'], ['xhs', 'prepare'], ['xhs', 'publish']]);
+  assert.equal(h.pages.length, 2);
   assertWaiting(h, result);
 });
 
-test('restoring drafts pauses at a login requirement before touching the next platform', async t => {
-  const h = await harness(t, {prepare: async () => ({state: 'login', message: '请登录后继续。'})});
+test('restoring independent drafts preserves a login page and prepares the next without submission', async t => {
+  const h = await harness(t, {prepare: async platform => platform === 'x' ? {state: 'login', message: '请登录后继续。'} : undefined});
   h.data.action = 'open'; h.data.confirm_publish = false;
   h.data.actions = {x: 'open', xhs: 'open'};
   const result = await runPublish(h.data, h.hooks);
   assert.equal(result.platforms.x.state, 'login');
-  assert.equal(result.platforms.xhs.state, 'user_editing');
-  assert.deepEqual(h.calls.map(x => [x.platform, x.method, x.confirm_publish]), [['x', 'prepare', false]]);
-  assert.equal(h.pages.length, 1);
-  assert.equal((await h.storedDrafts())[h.key('xhs')], undefined);
+  assert.equal(result.platforms.xhs.state, 'ready');
+  assert.deepEqual(h.calls.map(x => [x.platform, x.method, x.confirm_publish]), [['x', 'prepare', false], ['xhs', 'prepare', false]]);
+  assert.equal(h.pages.length, 2);
+  assert.equal((await h.storedDrafts())[h.key('xhs')].submission_started, undefined);
   assertWaiting(h, result);
 });
 
 test('user takeover before preparation prevents all platform work and hands off', async t => {
   const h = await harness(t, {control: () => false});
   const result = await runPublish(h.data, h.hooks);
-  assert.deepEqual(Object.values(result.platforms).map(x => x.state), ['user_editing', 'user_editing']);
+  assert.deepEqual(Object.values(result.platforms).map(x => x.state), ['blocked', 'blocked']);
   assert.deepEqual(h.calls, []);
   assert.equal(h.pages.length, 0);
   assert.equal(h.activations.length, 0);
@@ -454,7 +456,7 @@ test('user takeover immediately after preparation stops submission and the remai
     },
   });
   const result = await runPublish(h.data, h.hooks);
-  assert.deepEqual(Object.values(result.platforms).map(x => x.state), ['user_editing', 'user_editing']);
+  assert.deepEqual(Object.values(result.platforms).map(x => x.state), ['blocked', 'blocked']);
   assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare']]);
   const drafts = await h.storedDrafts();
   assert.equal(drafts[h.key('x')].ready, true);
@@ -467,7 +469,7 @@ test('user takeover after one publication keeps its receipt and stops the remain
   const h = await harness(t, {control: (state, {calls}) => !calls.some(x => x.method === 'publish')});
   const result = await runPublish(h.data, h.hooks);
   assert.equal(result.platforms.x.state, 'published');
-  assert.equal(result.platforms.xhs.state, 'user_editing');
+  assert.equal(result.platforms.xhs.state, 'blocked');
   assert.deepEqual(h.calls.map(x => [x.platform, x.method]), [['x', 'prepare'], ['x', 'publish']]);
   assert.equal((await h.storedDrafts())[h.key('x')].url, publicUrls.x);
   assertWaiting(h, result);
@@ -609,7 +611,7 @@ for (const pending of [
   {state: 'user_editing', stage: 'prepare', message: '已保留你的修改，请完成编辑。'},
   {state: 'uncertain', stage: 'publish', message: '提交结果待核对。'},
 ]) {
-  test('six-platform ' + pending.state + ' pauses later work while retaining earlier publication receipts', async t => {
+  test('six-platform ' + pending.state + ' stays local while all other approved platforms finish', async t => {
     const h = await harness(t, {
       [pending.stage]: async platform => platform === 'kuaishou'
         ? {state: pending.state, message: pending.message} : undefined,
@@ -627,11 +629,11 @@ for (const pending of [
     assert.equal(result.platforms.kuaishou.message, pending.message);
     assert.equal(drafts[h.key('kuaishou')].submission_started, pending.stage === 'publish' ? true : undefined);
     for (const platform of ['bilibili', 'channels']) {
-      assert.equal(result.platforms[platform].state, 'user_editing');
-      assert.equal(drafts[h.key(platform)], undefined);
-      assert.equal(h.calls.some(call => call.platform === platform), false);
+      assert.equal(result.platforms[platform].state, 'published');
+      assert.equal(drafts[h.key(platform)].published, true);
+      assert.equal(h.calls.filter(call => call.platform === platform && call.method === 'publish').length, 1);
     }
-    assert.equal(h.pages.length, 4);
+    assert.equal(h.pages.length, 6);
     assert.deepEqual((await h.stored()).sourceSpaces, h.sourceRecords);
     assertWaiting(h, result);
   });
@@ -951,11 +953,104 @@ for (const challenge of [
     assert.equal(result.platforms.douyin.message, challenge.message);
     assert.equal(drafts[h.key('douyin')].submission_started, undefined);
     for (const platform of ['kuaishou', 'bilibili', 'channels']) {
-      assert.equal(result.platforms[platform].state, 'user_editing');
+      assert.equal(result.platforms[platform].state, 'blocked');
+      assert.equal(result.platforms[platform].blocked_by, 'douyin');
+      assert.ok(result.platforms[platform].message.includes(challenge.message));
       assert.equal(h.calls.some(call => call.platform === platform), false);
       assert.equal(drafts[h.key(platform)], undefined);
     }
     assert.equal(h.pages.length, 3);
     assertWaiting(h, result);
   });
+}
+
+test('a structured browser interruption stops all later platforms without claiming user edits', async t => {
+  const h = await harness(t, {prepare: async platform => platform === 'kuaishou'
+    ? {state:'user_editing', message:'原生浏览器需要接管。', workspace_blocked:true} : undefined});
+  usePlatforms(h);
+  const result = await runPublish(h.data, h.hooks);
+  assert.equal(result.platforms.kuaishou.state, 'user_editing');
+  for (const platform of ['bilibili','channels']) {
+    assert.equal(result.platforms[platform].state, 'blocked');
+    assert.equal(result.platforms[platform].blocked_by, 'kuaishou');
+    assert.equal(h.calls.some(call => call.platform === platform), false);
+  }
+  assertWaiting(h, result);
+});
+
+test('actual loss of Space control during a local login still stops every later platform', async t => {
+  let owned = true;
+  const h = await harness(t, {control:() => owned, prepare:async platform => {
+    assert.equal(platform,'x');
+    owned = false;
+    return {state:'login',message:'请登录后继续。'};
+  }});
+  const result = await runPublish(h.data, h.hooks);
+  assert.equal(result.platforms.x.state,'login');
+  assert.equal(result.platforms.xhs.state,'blocked');
+  assert.equal(result.platforms.xhs.blocked_by,'workspace');
+  assert.deepEqual(h.calls.map(c=>[c.platform,c.method]),[['x','prepare']]);
+  assertWaiting(h,result);
+});
+
+test('multiple platform issues are handed off together after successful independent platforms finish', async t => {
+  const h=await harness(t,{prepare:async platform => ({
+    kuaishou:{state:'user_editing',message:'请核对已有草稿。'},
+    channels:{state:'login',message:'请登录视频号助手。'},
+  })[platform]});
+  usePlatforms(h);
+  const result=await runPublish(h.data,h.hooks);
+  assert.equal(result.platforms.bilibili.state,'published');
+  assert.match(h.completions[0].reason,/快手：请核对已有草稿/);
+  assert.match(h.completions[0].reason,/视频号：请登录视频号助手/);
+  assert.equal(h.completed,1);
+  assertWaiting(h,result);
+});
+
+test('prepare-only keeps an irreplaceable ready editor while independent approved platforms finish', async t => {
+  const h=await harness(t,{prepare:async(platform,part,ctx)=>{
+    if(platform!=='kuaishou')return;
+    ctx.draft.ready=true;await ctx.saveDraft();
+    return {state:'ready',keep_draft_workspace:true,message:'快手草稿已准备，当前编辑页已保留，可继续发布。'};
+  }});
+  usePlatforms(h,['kuaishou','bilibili']);h.data.actions={kuaishou:'prepare',bilibili:'publish'};
+  const result=await runPublish(h.data,h.hooks);
+  assert.equal(result.platforms.kuaishou.state,'ready');
+  assert.equal(result.platforms.kuaishou.keep_draft_workspace,true);
+  assert.equal(result.platforms.bilibili.state,'published');
+  assert.equal(h.calls.some(call=>call.platform==='kuaishou'&&call.method==='publish'),false);
+  assert.match(h.completions[0].reason,/当前编辑页已保留/);
+  assertWaiting(h,result);
+});
+
+test('direct publication is not blocked or kept open merely because a ready draft lacks a restore fingerprint', async t => {
+  const h=await harness(t,{prepare:async(platform,part,ctx)=>{
+    ctx.draft.ready=true;await ctx.saveDraft();
+    return {state:'ready',keep_draft_workspace:true,message:'当前编辑页已保留，可继续发布。'};
+  }});
+  usePlatforms(h,['kuaishou']);
+  const result=await runPublish(h.data,h.hooks);
+  assert.equal(result.platforms.kuaishou.state,'published');
+  assert.deepEqual(h.calls.map(call=>call.method),['prepare','publish']);
+  assertClosed(h,result);
+});
+
+for(const interrupted of ['douyin','kuaishou','bilibili']) {
+ test('a structured post-submit interruption in '+interrupted+' blocks untouched platforms even while Space ownership remains agent',async t=>{
+  const h=await harness(t,{control:()=>true,publish:async platform=>platform===interrupted
+   ? {state:'uncertain',message:'提交结果待核对。',workspace_blocked:true,control_required:true}:undefined});
+  usePlatforms(h);
+  const outcome=await runPublish(h.data,h.hooks),drafts=await h.storedDrafts(),at=h.data.platforms.indexOf(interrupted);
+  assert.equal(outcome.platforms[interrupted].state,'uncertain');
+  assert.equal(drafts[h.key(interrupted)].submission_started,true);
+  assert.equal(drafts[h.key(interrupted)].published,undefined);
+  for(const platform of h.data.platforms.slice(0,at))assert.equal(outcome.platforms[platform].state,'published');
+  for(const platform of h.data.platforms.slice(at+1)) {
+   assert.equal(outcome.platforms[platform].state,'blocked');
+   assert.equal(outcome.platforms[platform].blocked_by,interrupted);
+   assert.equal(h.calls.some(call=>call.platform===platform),false);
+   assert.equal(drafts[h.key(platform)],undefined);
+  }
+  assertWaiting(h,outcome);
+ });
 }

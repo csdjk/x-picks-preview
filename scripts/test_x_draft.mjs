@@ -98,11 +98,14 @@ function installBrowser(t) {
   for (const [name, fn] of Object.entries({
     listTaskSpaces: async () => [...spaces.values()],
     taskSpace: async (nameOrId, options) => {
-      assert.equal(options, undefined, 'use the default browser profile');
       const existing = typeof nameOrId === 'number' ? spaces.get(nameOrId)
         : [...spaces.values()].find(space => space.name === nameOrId);
-      if (existing) { assert.equal(existing.ownership, 'agent'); return existing.task; }
+      if (existing) {
+        assert.equal(options, undefined, 'existing Spaces retain their bound browser profile');
+        assert.equal(existing.ownership, 'agent'); return existing.task;
+      }
       assert.equal(typeof nameOrId, 'string', 'numeric recovery never creates a Space');
+      assert.deepEqual(options, {profileId: 'example-profile'}, 'new job Space uses the verified source profile');
       return addSpace(nameOrId, 'agent').task;
     },
     claimTaskSpace: async id => control(id, 'user'),

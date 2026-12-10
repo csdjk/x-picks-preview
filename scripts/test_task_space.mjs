@@ -45,12 +45,15 @@ async function fixture(t) {
     async listTaskSpaces() {return [...spaces.values()];},
     async taskSpace(nameOrId, options) {
       calls.push(['taskSpace', nameOrId]);
-      assert.equal(options, undefined, 'no profile selection');
+      if (typeof nameOrId === 'number') assert.equal(options, undefined, 'existing Space keeps its bound profile');
+      else assert.deepEqual(options, {profileId: source.profileId}, 'new task uses the verified source profile');
       const entry = typeof nameOrId === 'number' ? spaces.get(nameOrId)
         : [...spaces.values()].find(item => item.name === nameOrId);
       if (entry) {assert.equal(entry.ownership, 'agent'); return entry.task;}
       assert.equal(typeof nameOrId, 'string', 'numeric recovery must not create a Space');
-      return addSpace(nameOrId, 'agent', [{label: 'p1', url: 'about:blank', title: '', openedBy: 'agent'}]).task;
+      const created = addSpace(nameOrId, 'agent', [{label: 'p1', url: 'about:blank', title: '', openedBy: 'agent'}]);
+      created.profileId = options.profileId;
+      return created.task;
     },
     async claimTaskSpace(id) {return control(id, 'user', 'claim');},
     async takeOverTaskSpace(id) {return control(id, 'agentDelegatedToUser', 'takeover');}
@@ -359,4 +362,30 @@ test('recovery corrects an old waiting_user result when the Space has already di
   assert.equal((await f.read()).taskSpaces[state.key].phase, 'closed');
   assert.equal((await f.read()).taskSpaces[state.key].reason, undefined);
   assert.deepEqual(f.calls, []);
+});
+
+
+test('a new task binds its source profile and rejects resuming a task moved to a different account', async t => {
+  const f=await fixture(t);f.source.profileId='Default';
+  const first=await openTaskWorkspace(f.data());
+  assert.equal(first.state.profileId,'Default');
+  assert.equal(f.spaces.get(first.state.id).profileId,'Default');
+  assert.equal((await f.read()).taskSpaces[first.state.key].profileId,'Default');
+  await finishTaskWorkspace(first.task,first.state,{mode:'handoff',reason:'待核对'});
+  f.spaces.get(first.state.id).profileId='Profile 10';
+  const prior=f.calls.length;
+  await assert.rejects(openTaskWorkspace(f.data()),/归属已变化/);
+  assert.equal(f.calls.slice(prior).some(c=>c[0]==='takeover'&&c[1]===first.state.id),false);
+});
+
+
+test('closed tasks keep their account binding when reopened from another profile', async t => {
+  const f=await fixture(t);f.source.profileId='Default';
+  const first=await openTaskWorkspace(f.data());
+  await finishTaskWorkspace(first.task,first.state);
+  f.source.profileId='Profile 10';
+  const before=f.spaces.size;
+  await assert.rejects(openTaskWorkspace(f.data()),/账号不一致/);
+  assert.equal(f.spaces.size,before);
+  assert.equal((await f.read()).taskSpaces[first.state.key].phase,'closed');
 });
