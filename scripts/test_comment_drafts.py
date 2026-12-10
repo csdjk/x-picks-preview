@@ -58,6 +58,18 @@ def output(**changes):
 
 
 class InputTests(unittest.TestCase):
+    def test_configured_maximum_reaches_schema_and_validation(self):
+        for limit in (1, 7, 24):
+            context,sources,_=drafts.build_input(collection(maximum_drafts=limit))
+            self.assertEqual(context["maximum_drafts"],limit)
+            self.assertEqual(drafts.output_schema(context)["properties"]["items"]["maxItems"],limit)
+            if limit==1:
+                with self.assertRaises(ValueError):
+                    drafts.validate_drafts(output(items=[row(),row()]),context,sources)
+        for limit in (0,25,True,"12"):
+            with self.assertRaises(ValueError):
+                drafts.build_input(collection(maximum_drafts=limit))
+
     def test_sources_account_and_prompt_remain_immutable(self):
         raw = collection()
         raw["posts"][0]["generation_prompt"] = {"text": "  prompt\n\nexact\ttext ", "sha256": "fixture"}

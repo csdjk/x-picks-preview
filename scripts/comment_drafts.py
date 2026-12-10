@@ -23,6 +23,13 @@ from analytics_narrative import _find_codex, _run_codex, codex_command
 PROJECT = Path(__file__).resolve().parents[1]
 MAX_POSTS = 30
 MAX_DRAFTS = 12
+MAX_CONFIGURED_DRAFTS = 24
+
+def maximum_drafts(context):
+    value = context.get("maximum_drafts", MAX_DRAFTS)
+    if type(value) is not int or not 1 <= value <= MAX_CONFIGURED_DRAFTS:
+        raise ValueError("评论草稿数量无效")
+    return value
 MAX_SOURCE_TEXT = 4000
 MAX_CONTEXT = 5
 MAX_OUTPUT_BYTES = 65536
@@ -292,7 +299,7 @@ def build_input(collection, preferences=None, existing_sources=None):
             preferences_context.append({"scope": row["scope"], "topic": _text(row.get("topic"), 110),
                                         "priority_delta": max(-5, min(5, row["priority_delta"]))})
     stats = {"collected": raw_count, "eligible": len(posts), "included": len(limited), "filtered": dict(reasons)}
-    context = {"version": 1, "maximum_drafts": MAX_DRAFTS, "posts": limited,
+    context = {"version": 1, "maximum_drafts": maximum_drafts(collection), "posts": limited,
                "preferences": preferences_context[:20], "stats": stats}
     return context, {row["candidate_id"]: sources[row["candidate_id"]] for row in limited}, stats
 
@@ -306,7 +313,7 @@ def output_schema(context):
     text = lambda maximum: {"type": "string", "minLength": 1, "maxLength": maximum}
     return _object({
         "version": {"type": "integer", "const": 1},
-        "items": {"type": "array", "maxItems": MAX_DRAFTS, "items": _object({
+        "items": {"type": "array", "maxItems": maximum_drafts(context), "items": _object({
             "candidate_id": {"type": "string", "enum": ids},
             "title": text(50), "draft": text(120), "reason": text(240),
             "scope": {"type": "string", "enum": sorted(SCOPE)},
@@ -331,7 +338,7 @@ def validate_drafts(value, context, sources):
     """Reject unsafe rows independently; an invalid envelope rejects the whole run."""
     if (not isinstance(value, dict) or set(value) != {"version", "items", "skip_ids"}
             or type(value["version"]) is not int or value["version"] != 1
-            or not isinstance(value["items"], list) or len(value["items"]) > MAX_DRAFTS
+            or not isinstance(value["items"], list) or len(value["items"]) > maximum_drafts(context)
             or not isinstance(value["skip_ids"], list) or len(value["skip_ids"]) > MAX_POSTS):
         raise ValueError("评论草稿返回结构无效")
     input_posts = {row["candidate_id"]: row for row in context["posts"]}
@@ -427,7 +434,9 @@ def draft_comments(collection, *, output_dir, preferences=None, existing_sources
         context_text = json.dumps(context, ensure_ascii=False, allow_nan=False)
         (directory / "input.json").write_text(context_text, encoding="utf-8")
         command = codex_command(_find_codex(), directory, schema_path, output_path)
-        _run_codex(command, SYSTEM_PROMPT + context_text, directory, duration)
+        prompt = SYSTEM_PROMPT.replace("最多 12 条，通常有材料时选 8—12 条",
+                                       f"最多 {maximum_drafts(context)} 条，不为凑数放松质量条件")
+        _run_codex(command, prompt + context_text, directory, duration)
         if not output_path.is_file() or output_path.is_symlink() or output_path.stat().st_size > MAX_OUTPUT_BYTES:
             raise ValueError("评论草稿输出缺失或过大")
         value = json.loads(output_path.read_text(encoding="utf-8"))

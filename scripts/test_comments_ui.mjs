@@ -229,7 +229,7 @@ test('collection starts once but never confirms any comment',async t=>{
   const run=document.querySelector('[data-comments-collect]');run.click();run.click();await tick();assert.equal(posts.length,1);
   current=status({collection:{id:'collect-1',state:'running',phase:'collect',message:'读取合适的帖子'}});
   pending.resolve(reply({ok:true,status:current}));await flush();
-  assert.deepEqual(posts,[{action:'collect'}]);assert.equal(run.disabled,true);assert.equal(run.textContent,'准备中…');
+  assert.deepEqual(posts,[{action:'collect',platform:'x'}]);assert.equal(run.disabled,true);assert.equal(run.textContent,'准备中…');
 });
 test('service failures leave drafts visible, stop approval, and expose only a local reconnect route',async t=>{
   let failed=false;
@@ -344,4 +344,76 @@ test('opening a native composer remains cancellable until the server grants subm
   data={...data,job:{...data.job,can_cancel:false}};await ui.refresh();
   assert.equal(byText('取消发送',card()),undefined);
   assert.equal(byText('发布评论',card()),undefined);
+});
+
+test('platform tabs persist independent quantities and refresh only the selected view',async t=>{
+  const limits={x:7,xhs:2},posts=[];
+  const note=n=>item({id:'xhs:'+String(n).padStart(24,'a'),platform:'xhs',source_id:String(n).padStart(24,'a'),
+    source_url:'https://www.xiaohongshu.com/explore/'+String(n).padStart(24,'a'),draft:'手动草稿 '+n,account:xhsBinding});
+  const xhs=[note(1),note(2),note(3)];
+  const makeStatus=()=>status({settings:{...status().settings,limits:{...limits}},counts_by_platform:{x:{pending:1,queued:0,sent:0},xhs:{pending:3,queued:0,sent:0}}});
+  const {ui,requests}=mount(t,(url,options)=>{
+    if(options.method==='POST'){
+      const body=JSON.parse(options.body);posts.push(body);
+      assert.equal(body.action,'limit');limits[body.platform]=body.limit;
+      return reply({ok:true,settings:makeStatus().settings});
+    }
+    return reply(url.pathname.endsWith('/status')?makeStatus():{items:url.searchParams.get('platform')==='xhs'?xhs:[item()]});
+  });
+  ui.open();await ui.refresh();
+  const limit=document.querySelector('[data-comments-limit]');
+  assert.equal(limit.value,'7');
+  limit.value='9';limit.dispatchEvent(new Event('change'));await flush();
+  assert.deepEqual(posts,[{action:'limit',platform:'x',limit:9}]);
+  document.querySelector('[data-comment-platform="xhs"]').click();await flush();
+  assert.equal(limit.value,'2');
+  assert.equal(document.querySelectorAll('.comment-card').length,2);
+  assert.equal(document.querySelector('[data-comments-pagination]').hidden,false);
+  assert.ok(byText('复制文案',card()));
+  assert.equal(byText('发布评论',card()),undefined);
+  assert.ok(byText('记录已评论',card()));
+  document.querySelector('[data-comments-next]').click();
+  assert.equal(document.querySelectorAll('.comment-card').length,1);
+  assert.equal(document.querySelector('[data-comments-page]').textContent,'2 / 2');
+  const before=requests.length;
+  document.querySelector('[data-comments-collect]').click();await flush();
+  assert.equal(posts.length,1,'XHS refresh must be a read-only refresh');
+  assert.ok(requests.slice(before).some(r=>r.url.searchParams.get('platform')==='xhs'&&r.options.method==='GET'));
+  limit.value='3';limit.dispatchEvent(new Event('change'));await flush();
+  assert.deepEqual(posts[1],{action:'limit',platform:'xhs',limit:3});
+  assert.equal(document.querySelectorAll('.comment-card').length,3);
+  document.querySelector('[data-comment-platform="x"]').click();await flush();
+  assert.equal(limit.value,'9');assert.equal(document.querySelectorAll('.comment-card').length,1);
+  assert.ok(byText('发布评论',card()));
+});
+test('adding a selected note and manually recording a comment never requests enqueue',async t=>{
+  const source='https://www.xiaohongshu.com/explore/69226fd8000000001a028c36',posts=[],notes=[];
+  const {ui}=mount(t,(url,options)=>{
+    if(options.method==='POST'){
+      const body=JSON.parse(options.body);posts.push(body);
+      if(body.action==='add_note'){
+        const result=item({id:'xhs:69226fd8000000001a028c36',platform:'xhs',source_url:source,
+          source_id:'69226fd8000000001a028c36',draft:body.draft,text:body.text,manual_only:true,account:xhsBinding});
+        notes.push(result);return reply({ok:true,item:result});
+      }
+      assert.equal(body.action,'mark_note_done');
+      const result={...notes[0],state:'sent',revision:2,manual_reported_at:stamp};
+      notes[0]=result;return reply({ok:true,item:result});
+    }
+    if(url.pathname.endsWith('/status'))return reply(status());
+    return reply({items:notes.filter(n=>url.searchParams.get('view')==='sent'?n.state==='sent':n.state==='ready')});
+  });
+  ui.open();await ui.refresh();ui.selectView('pending','xhs');await flush();
+  document.querySelector('[data-comments-add-note]').click();
+  document.querySelector('[data-comments-note-url]').value=source;
+  document.querySelector('[data-comments-note-text]').value='有没有好玩的益智小游戏？';
+  document.querySelector('[data-comments-note-draft]').value='这是一份手动填写的推荐草稿。';
+  document.querySelector('[data-comments-note-form]').dispatchEvent(new Event('submit',{cancelable:true}));await flush();
+  assert.deepEqual(posts,[{action:'add_note',url:source,text:'有没有好玩的益智小游戏？',draft:'这是一份手动填写的推荐草稿。'}]);
+  assert.ok(card());window.confirm=()=>true;
+  byText('记录已评论',card()).click();await flush();
+  assert.equal(posts[1].action,'mark_note_done');
+  assert.equal(posts.some(p=>p.action==='enqueue'),false);
+  ui.selectView('sent','xhs');await flush();
+  assert.match(card().querySelector('.comment-account').textContent,/手动记录/);
 });

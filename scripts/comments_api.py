@@ -46,8 +46,14 @@ def post(handler):
         action = payload.get("action")
         service = handler.server.comments
         keys = set(payload)
-        if action == "collect" and keys == {"action"}:
-            result = service.collect()
+        if action == "collect" and keys in ({"action"}, {"action", "platform"}):
+            result = service.collect(platform=payload.get("platform", "x"))
+        elif action == "limit" and keys == {"action", "platform", "limit"}:
+            result = service.configure_limit(payload["platform"], payload["limit"])
+        elif action == "add_note" and keys == {"action", "url", "text", "draft"}:
+            result = service.add_note(payload["url"], payload["text"], payload["draft"])
+        elif action == "mark_note_done" and keys == {"action", "id", "revision", "draft"}:
+            result = service.mark_note_done(payload["id"], payload["revision"], payload["draft"])
         elif action == "save" and keys == {"action", "id", "revision", "draft"}:
             result = service.save(payload["id"], payload["revision"], payload["draft"])
         elif action == "enqueue" and keys == {"action", "id", "revision", "draft", "account_id"}:

@@ -58,12 +58,16 @@ def collect(service, ident, *, browser=browser_step, drafter=None, preferences_l
     directory = service.root / "collections" / ident
     request = {"job_id": ident, "workspace_owner_id": ident, "private_root": str(service.root),
                "output_dir": str(directory), "workspace_file": str(directory / "browser-state.json"),
-               "limit_per_platform": 12, "channels": ["游戏开发", "AI", "艺术"], "action": "collect",
+               "platforms": ["x"], "limit_per_platform": task.get("limit", 12),
+               "channels": ["游戏开发", "AI", "艺术"], "action": "collect",
                "expected_accounts": service.status()["accounts"],
                "resume_user_confirmed": task.get("resume_user_confirmed", False)}
     raw = None
     try:
         raw = browser(request, "collectComments", timeout=600)
+        raw["posts"] = [p for p in raw.get("posts", []) if p.get("platform") == "x"]
+        raw["accounts"] = {p:a for p,a in raw.get("accounts", {}).items() if p == "x"}
+        raw["maximum_drafts"] = request["limit_per_platform"]
         atomic_json(directory / "collection.json", raw)
         service.collection_phase(ident, "draft", "正在读原帖、筛选并准备评论…")
         if drafter is None:

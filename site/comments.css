@@ -111,3 +111,23 @@
 @media (forced-colors:active) {
  .comments-tabs [aria-selected=true],.comment-input:focus-visible { outline:2px solid Highlight; outline-offset:-2px; }
 }
+
+/* Independent platform views and compact per-platform quantity controls. */
+.comments-platform-row { display:flex; align-items:center; justify-content:space-between; flex:none; gap:12px; padding:0 24px 12px; }
+.comments-platform-switch { display:flex; align-items:center; gap:3px; padding:3px; border-radius:8px; background:var(--control); }
+.comments-platform-switch button { border:0; padding:6px 18px; min-width:72px; border-radius:6px; font-size:12px; color:var(--quiet); background:transparent; }
+.comments-platform-switch [aria-selected=true] { color:var(--ink); background:#35353e; }
+.comments-limit { display:flex; align-items:center; gap:7px; color:var(--muted); font-size:12px; white-space:nowrap; }
+.comments-limit input { width:58px; min-height:32px; padding:4px 6px; border-radius:6px; border:1px solid var(--line); background:var(--control); color:var(--ink); font:inherit; text-align:center; }
+.comments-note-form { flex:none; display:grid; gap:8px; margin:0 24px 12px; padding:12px; border:1px solid var(--line); border-radius:9px; background:var(--control); }
+.comments-note-form input,.comments-note-form textarea { width:100%; min-width:0; border:1px solid var(--line); border-radius:7px; color:var(--ink); background:#19191d; font:inherit; font-size:12px; padding:9px; }
+.comments-note-form textarea { resize:vertical; }
+.comments-note-form p { color:var(--quiet); font-size:11px; line-height:1.6; }
+.comments-note-actions,.comments-pagination { display:flex; align-items:center; justify-content:flex-end; gap:8px; }
+.comments-pagination { flex:none; justify-content:center; margin:0 24px 12px; font-size:11px; color:var(--quiet); }
+.comments-platform-row [hidden],.comments-note-form[hidden],.comments-pagination[hidden],.comments-footer label[hidden] { display:none !important; }
+@media (max-width:700px) {
+  .comments-platform-row { padding-inline:14px; gap:8px; }
+  .comments-platform-switch button { min-width:55px; padding:6px 10px; }
+  .comments-note-form,.comments-pagination { margin-inline:14px; }
+}

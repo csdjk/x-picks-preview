@@ -295,6 +295,64 @@ class CommentServiceTests(unittest.TestCase):
         self.assertEqual(self.service.status()["counts"]["queued"],0)
 
 
+    def test_platform_limits_persist_and_bound_collection_snapshot(self):
+        self.assertEqual(self.service.status()["settings"]["limits"], {"x":12,"xhs":12})
+        self.service.configure_limit("x", 3)
+        self.service.configure_limit("xhs", 19)
+        reopened=Comments(self.root, launcher=lambda *a: 9999)
+        self.assertEqual(reopened.status()["settings"]["limits"],{"x":3,"xhs":19})
+        for platform,limit in [("x",0),("x",25),("x",True),("xhs",51),("unknown",1),("x",1.5)]:
+            with self.assertRaises(ValueError):
+                self.service.configure_limit(platform,limit)
+        task=self.service.collect(platform="x")["collection"]
+        self.assertEqual(task["limit"],3)
+        self.service.configure_limit("x", 1)
+        self.assertEqual(self.service.claim_collection(task["id"])["limit"],3)
+        rows=[self.candidate(str(1234567+i)) for i in range(5)]
+        result=self.service.import_drafts({"items":rows},collection_id=task["id"])
+        self.assertEqual(result["count"],3)
+        self.assertEqual(self.service.status()["counts_by_platform"]["x"]["pending"],3)
+        self.assertEqual(self.service.status()["settings"]["limits"],{"x":1,"xhs":19})
+
+    def test_manual_notes_are_deduplicated_and_never_enter_the_send_queue(self):
+        url="https://www.xiaohongshu.com/explore/694dfda90000000020000001"
+        self.assertRaises(ValueError,self.service.collect,platform="xhs")
+        note=self.service.add_note(url,"求益智游戏推荐","")["item"]
+        self.assertTrue(note["manual_only"])
+        self.assertEqual(note["draft"],"")
+        self.assertEqual(self.service.status()["counts_by_platform"]["xhs"]["pending"],1)
+        with self.assertRaises(RuntimeError):
+            self.service.add_note(url+"?xsec_token=other","重复笔记","")
+        with self.assertRaises(ValueError):
+            self.service.enqueue(note["id"],1,"手动草稿","owner")
+        note=self.service.save(note["id"],1,"手动填写草稿")["item"]
+        done=self.service.mark_note_done(note["id"],2,"手动填写草稿")["item"]
+        self.assertEqual(done["state"],"sent")
+        self.assertTrue(done["manual_reported_at"])
+        self.assertEqual(self.service.items("sent","xhs")["items"][0]["id"],note["id"])
+        self.assertEqual(self.service.status()["counts_by_platform"]["xhs"]["sent"],1)
+        self.assertEqual(self.launches,[])
+        self.assertRaises(RuntimeError,self.service.mark_note_done,note["id"],3,"重复记录")
+        self.assertRaises(RuntimeError,self.service.add_note,url,"重新添加","")
+        self.assertRaises(ValueError,self.service.mark_note_done,self.add()["id"],1,"错误平台")
+
+    def test_collection_worker_uses_platform_and_requested_limit(self):
+        self.service.configure_limit("x", 5)
+        task=self.service.collect()["collection"]
+        def browser(request,method,**kwargs):
+            if method=="finishCommentSpace":return {"closed":True}
+            self.assertEqual(request["platforms"],["x"])
+            self.assertEqual(request["limit_per_platform"],5)
+            return {"accounts":{"x":self.owner},"posts":[self.candidate()]}
+        def drafter(raw,**kwargs):
+            self.assertEqual(raw["maximum_drafts"],5)
+            self.assertTrue(all(p["platform"]=="x" for p in raw["posts"]))
+            return {"status":"ready","items":[self.candidate()]}
+        collect(self.service,task["id"],browser=browser,drafter=drafter,
+                preferences_loader=lambda **kw:{"preferences":{},"warnings":[]})
+        self.assertEqual(self.service.status()["counts"]["pending"],1)
+
+
 class CommentApiTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()

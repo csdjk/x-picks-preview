@@ -148,11 +148,15 @@ async function collectXhs(ctx,config,account,coverage,warnings) {
 }
 export async function collectComments(request={}) {
   if(request.action&&request.action!=="collect")throw fail("COMMENT_ACTION_INVALID","Collection is read-only.");
-  const config=validateConfig(request),bindings=await loadBindings(config);
+  const config=validateConfig(request);
+  const platforms=request.platforms||["x"];
+  if(!Array.isArray(platforms)||platforms.length!==1||platforms[0]!=="x")
+    throw fail("COMMENT_ACTION_INVALID","Only X supports automatic interaction discovery.");
+  const bindings=await loadBindings(config,platforms);
   if(!Object.keys(bindings).length)throw fail("COMMENT_ACCOUNT_NOT_BOUND","尚未验证评论账户。");
   const ctx=await acquireCommentSpace(config,bindings);
   const output={version:1,accounts:{},posts:[],coverage:[],warnings:[],blocked_platforms:[],collection:{job_id:config.job_id,workspace_owner_id:config.workspace_owner_id,space_id:ctx.workspace.space_id,started_at:now()}};
-  for(const platform of ["x","xhs"]) {
+  for(const platform of platforms) {
     if(!bindings[platform]){output.blocked_platforms.push(platform);output.warnings.push(platform+" 尚未绑定已验证账户。");continue;}
     try {
       const value=await (platform==="x"?collectX:collectXhs)(ctx,config,bindings[platform],output.coverage,output.warnings);

@@ -1,4 +1,4 @@
-import {mountComments} from "./comments.js?v=1";
+import {mountComments} from "./comments.js?v=2";
 import {mountAnalytics} from "./analytics.js?v=3";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
 import {mountPublisher} from "./publisher.js?v=5";
