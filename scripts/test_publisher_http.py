@@ -7,7 +7,7 @@ from functools import partial
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from threading import Thread
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 from preview import PreviewHandler
@@ -91,7 +91,13 @@ class PublisherHttpTests(unittest.TestCase):
             connection.putrequest(method, path, skip_host=any(k.lower() == "host" for k in headers))
             for key, value in headers.items():
                 connection.putheader(key, value)
-            connection.endheaders(body)
+            # Send these small, complete requests in one write. HTTPConnection
+            # normally writes headers/body separately; an early HTTP/1.0 403
+            # can close before the body arrives and reset the socket on Windows.
+            chunks = []
+            with patch.object(connection, "send", side_effect=chunks.append):
+                connection.endheaders(body)
+            connection.send(b"".join(chunks))
             response = connection.getresponse()
             return response.status, response.headers, response.read()
         finally:

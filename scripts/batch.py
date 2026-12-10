@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from platform_copy import validate_xhs
+from generation_prompt import AI_ART_KIND, validate_prompt
 
 BEIJING = timezone(timedelta(hours=8))
 DAILY_TARGET = 50
@@ -214,6 +215,8 @@ def validate_manifest(batch):
             fields.add("repository")
         if version >= 7:
             fields.add("xhs")
+            if isinstance(entry, dict) and "generation_prompt" in entry:
+                fields.add("generation_prompt")
         require(isinstance(entry, dict) and set(entry) == fields, "稿件字段不匹配")
         if version >= 4:
             validate_public_reason(entry["public_reason"])
@@ -257,6 +260,16 @@ def validate_manifest(batch):
                 require(xhs_lines[-1] == url and any(line.strip() for line in xhs_lines[:-1]),
                         f"{event} 的小红书正文末行须使用同一已核实的主链接")
         asset = entry["media"]
+        if "generation_prompt" in entry:
+            require(entry.get("showcase", {}).get("post"), "原始提示词须保留作品作者原帖")
+            prompt = validate_prompt(entry["generation_prompt"], entry.get("showcase", {}).get("post"))
+            require(entry["scope"] == "ai" and not entry["original"] and isinstance(asset, dict)
+                    and asset.get("type") == "image" and asset.get("ai_generated") is True,
+                    "原始提示词须配核实过的 AI 原始成图")
+            require(prompt["text"] in entry["xhs"]["body"],
+                    "小红书正文须完整保留原始提示词，不能改写、翻译、缩短或调整空白")
+            require(any(link["url"] == prompt["source_url"] for link in entry["sources"]),
+                    "提示词须保留作者原帖或回复的公开来源")
         if version >= 5:
             from visual_review import validate_showcase
             validate_showcase(entry["showcase"], asset, entry["original"])
@@ -507,6 +520,13 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
                      "original": candidate.get("content_kind") == pool.ORIGINAL_KIND, "media": media,
                      "sources": collect_sources(source, candidate, repository), "public_reason": reviewed_reason(source, candidate)}
             entry["repository"] = repository
+            if candidate.get("content_kind") == AI_ART_KIND or "generation_prompt" in candidate or "generation_prompt" in source:
+                prompt = validate_prompt(candidate.get("generation_prompt"), candidate.get("post"))
+                require("generation_prompt" not in source or source["generation_prompt"] == prompt,
+                        f"{event} 的提示词与已核实候选原文不同，须先回读原帖重新核实")
+                entry["generation_prompt"] = prompt
+                if not any(link["url"] == prompt["source_url"] for link in entry["sources"]):
+                    entry["sources"].append({"kind": "evidence", "label": "作者原始提示词", "url": prompt["source_url"]})
             prior = previous.get(event)
             if prior and "repository" not in prior:
                 prior = {**prior, "repository": repository}

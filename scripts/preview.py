@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 import shutil
 import tempfile
@@ -13,7 +13,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl
 from zipfile import BadZipFile
 
-from batch import validate_archive, validate_manifest
+from batch import BEIJING, validate_archive, validate_manifest
+from selection_history import ASSET, BATCH_ID, SelectionHistory
 from media_sizes import embed_media_sizes
 
 
@@ -35,7 +36,8 @@ def latest_archive(directory):
 class PreviewSite:
     """Activate complete editions atomically. Open tabs keep access to their old media."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, history=None):
+        self.history = history
         self.root = directory
         self.media = directory / "media"
         self.media.mkdir()
@@ -45,7 +47,7 @@ class PreviewSite:
         stage = Path(tempfile.mkdtemp(prefix="edition-", dir=self.root))
         try:
             batch = validate_archive(archive, stage)
-            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "publication-history.js"):
+            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "publication-history.js", "selection-history.js", "generation-prompt.js"):
                 shutil.copyfile(PROJECT / "site" / asset, stage / asset)
             embed_media_sizes(stage, validate_manifest(batch))
             # Media names contain their SHA-256, so editions can safely share them.
@@ -55,6 +57,8 @@ class PreviewSite:
                     asset.unlink()
                 else:
                     os.replace(asset, target)
+            if self.history is not None:
+                self.history.record_archive(archive, source="imported")
             self.active = stage
             return batch
         except Exception:
@@ -78,7 +82,9 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
     def _api(self):
         path = urlsplit(self.path).path
-        return path in {"/api/regenerate", "/api/publish", "/api/publish/history"} or path.startswith("/api/publish/media/")
+        return (path in {"/api/regenerate", "/api/publish", "/api/publish/history",
+                        "/api/selection/history", "/api/selection/batch"}
+                or path.startswith(("/api/publish/media/", "/api/selection/media/")))
 
     def _authorize(self, write=False):
         # Check Host as well as Origin before touching the local worker.
@@ -120,6 +126,15 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return
         if self._authorize():
             path = urlsplit(self.path).path
+            if path == "/api/selection/history":
+                self._selection_history_get()
+                return
+            if path == "/api/selection/batch":
+                self._selection_batch_get()
+                return
+            if path.startswith("/api/selection/media/"):
+                self._selection_media_get()
+                return
             if path == "/api/publish/history":
                 self._publish_history_get()
                 return
@@ -143,6 +158,9 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if not self._authorize(write=True):
             return
         path = urlsplit(self.path).path
+        if path.startswith("/api/selection/"):
+            self._json(405, {"message": "选题历史只供查看。"})
+            return
         if path == "/api/publish/history" or path.startswith("/api/publish/media/"):
             self._json(405, {"message": "发布记录只供查看。"})
             return
@@ -160,16 +178,26 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             if not 0 < length <= 512 or "Transfer-Encoding" in self.headers:
                 raise ValueError
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(payload, dict) or set(payload) != {"edition"}:
+            if not isinstance(payload, dict) or set(payload) not in ({"edition"}, {"edition", "source", "slot"}):
                 raise ValueError
             edition = payload["edition"]
+            scheduled = "source" in payload
+            if scheduled:
+                if payload["source"] != "scheduled" or not isinstance(payload["slot"], str):
+                    raise ValueError
+                slot = datetime.fromisoformat(payload["slot"])
+                if (slot.tzinfo is None or slot.utcoffset() != timedelta(hours=8)
+                        or slot.hour not in (6, 12, 18) or slot.minute or slot.second or slot.microsecond
+                        or slot > datetime.now(BEIJING)):
+                    raise ValueError
             if not isinstance(edition, str) or len(edition) > 50 or datetime.fromisoformat(edition.replace("Z", "+00:00")).tzinfo is None:
                 raise ValueError
         except (ValueError, TypeError, RecursionError):
             self._json(400, {"message": "当前批次无效，请刷新后重试。"})
             return
         try:
-            state = self.server.regenerator.start(edition)
+            state = (self.server.regenerator.start(edition, source="scheduled", slot=payload["slot"])
+                     if scheduled else self.server.regenerator.start(edition))
         except (ValueError, OSError, RuntimeError):
             self._json(503, {"message": "本机选题服务暂时无法启动，请重试。"})
             return
@@ -180,12 +208,82 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return super().do_HEAD()
         if not self._authorize():
             return
+        if urlsplit(self.path).path.startswith("/api/selection/media/"):
+            self._selection_media_get(head_only=True)
+            return
         if urlsplit(self.path).path.startswith("/api/publish/media/"):
             self._publish_media_get(head_only=True)
             return
         self.send_response(405)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def _selection_context(self):
+        site = getattr(self.server, "preview_site", None)
+        edition, removed = "", []
+        if site is not None and site.active is not None:
+            manifest = site.active / "data/latest.json"
+            if manifest.is_file():
+                edition = json.loads(manifest.read_text(encoding="utf-8"))["updated_at"]
+            publication = site.active / "data/publication.json"
+            if publication.is_file():
+                removed = json.loads(publication.read_text(encoding="utf-8")).get("removed", [])
+        return edition, removed
+
+    def _selection_history_get(self):
+        if urlsplit(self.path).query:
+            self._json(400, {"message": "选题历史查询格式无效。"})
+            return
+        try:
+            edition, removed = self._selection_context()
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            result = self.server.selection_history.index(current_edition=edition, base_url=base, removed=removed)
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            self._json(503, {"message": "暂时无法读取选题历史。"})
+            return
+        self._json(200, result)
+
+    def _selection_batch_get(self):
+        try:
+            pairs = parse_qsl(urlsplit(self.path).query, keep_blank_values=True,
+                              strict_parsing=True, max_num_fields=1)
+            if len(pairs) != 1 or pairs[0][0] != "id" or not BATCH_ID.fullmatch(pairs[0][1]):
+                raise ValueError
+        except (ValueError, TypeError):
+            self._json(400, {"message": "历史批次标识无效。"})
+            return
+        try:
+            _, removed = self._selection_context()
+            batch = self.server.selection_history.manifest(pairs[0][1], removed=removed)
+        except ValueError as error:
+            self._json(404, {"message": str(error)[:300]})
+            return
+        except (OSError, RuntimeError, AttributeError):
+            self._json(503, {"message": "暂时无法读取这批选题。"})
+            return
+        self._json(200, batch)
+
+    def _selection_media_get(self, head_only=False):
+        parsed = urlsplit(self.path)
+        name = parsed.path.removeprefix("/api/selection/media/")
+        if parsed.query or not ASSET.fullmatch(name):
+            self._json(400, {"message": "历史素材标识无效。"})
+            return
+        try:
+            self.history_asset = self.server.selection_history.media(name)
+            source = self.send_head()
+            if source:
+                try:
+                    if not head_only:
+                        self.copyfile(source, self.wfile)
+                finally:
+                    source.close()
+        except ValueError:
+            self._json(404, {"message": "这条历史素材已过期或不可用。"})
+        except (OSError, RuntimeError, AttributeError):
+            self._json(503, {"message": "暂时无法读取历史素材。"})
+        finally:
+            self.history_asset = None
 
     def _publish_history_get(self):
         if urlsplit(self.path).query:
@@ -369,10 +467,12 @@ def main():
             from regenerate import Regenerator
             from publisher import Publisher
 
-            site = PreviewSite(Path(scratch))
+            history = SelectionHistory()
+            site = PreviewSite(Path(scratch), history=history)
             batch = site.activate(archive)
             with ThreadingHTTPServer(("127.0.0.1", args.port), PreviewHandler) as server:
                 server.preview_site = site
+                server.selection_history = history
                 server.regenerator = Regenerator(PROJECT.parent / "Temp" / "x-picks-regeneration", site.activate)
                 server.publisher = Publisher(PROJECT.parent / "Temp" / "x-picks-publications")
                 print(f"{batch['date']} · {len(batch['items'])} 条 · {archive.name}", flush=True)

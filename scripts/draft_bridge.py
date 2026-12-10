@@ -44,6 +44,13 @@ def parse_link(raw):
 
 def find_entry(directory, day, event, edition):
     archives = sorted(directory.glob(f"x-picks-{day}*.zip"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    # Retained selection history remains publishable even when the original Temp ZIP has moved.
+    history_root = directory / "x-picks-selection-history"
+    if history_root.is_dir():
+        from selection_history import SelectionHistory
+        retained = SelectionHistory(history_root).find_edition(edition)
+        if retained and retained not in archives:
+            archives.append(retained)
     for path in archives:
         try:
             with ZipFile(path) as archive:

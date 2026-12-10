@@ -14,6 +14,8 @@ from unittest.mock import patch
 import batch
 import merge_selection
 import publish_pages
+import release_history
+from selection_history import SelectionHistory
 from moderation import project_batch
 
 
@@ -76,7 +78,10 @@ class EditionCapacityTests(unittest.TestCase):
             with patch.object(publish_pages, "session"), patch.object(publish_pages, "prepare_release"), \
                     patch.object(publish_pages, "latest_run", return_value=run), \
                     patch.object(publish_pages, "request") as request, \
-                    patch.object(publish_pages, "matching_site", return_value=True), redirect_stdout(io.StringIO()):
+                    patch.object(publish_pages, "matching_site", return_value=True), \
+                    patch("selection_history.SelectionHistory", return_value=SelectionHistory(root / "history")), \
+                    patch.object(release_history, "mirror_archive"), patch.object(release_history, "cleanup"), \
+                    redirect_stdout(io.StringIO()):
                 request.return_value.json.return_value = run
                 publish_pages.deploy(archive, wait=1, expected_count=20)
 

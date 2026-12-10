@@ -122,7 +122,7 @@ class ModerationTests(unittest.TestCase):
                 return s
             with patch.object(m, "read_state", side_effect=lambda: ("r", copy.deepcopy(s))), \
                     patch.object(m, "change_state", side_effect=mutate), \
-                    patch.object(m, "gh_api", return_value=(200, release)):
+                    patch.object(m, "gh_api", side_effect=lambda path, **kw: (200, []) if path.startswith("releases?") else (200, release)):
                 with patch.object(m, "owner_transition", return_value=((0, True), "")):
                     self.assertTrue(m.register(event("opened"), root))
                 target = root / "removed"

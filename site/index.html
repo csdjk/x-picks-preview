@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=20">
+  <link rel="stylesheet" href="style.css?v=21">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=22"></script>
-  <script type="module" src="regenerate.js?v=1"></script>
+  <script type="module" src="app.js?v=23"></script>
+  <script type="module" src="regenerate.js?v=2"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
@@ -27,6 +27,15 @@
     <div class="wrap masthead-inner">
       <a class="brand" href="./" aria-label="X 每日选题首页"><span class="brand-mark" aria-hidden="true">𝕏</span>每日选题</a>
       <div class="masthead-actions">
+        <div class="batch-history-access">
+          <button id="batch-history-open" type="button" class="feedback-access" aria-expanded="false" aria-controls="batch-history-panel"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-calendar"></use></svg>选题历史</button>
+          <section id="batch-history-panel" class="batch-history-panel" role="dialog" aria-label="最近 5 天的选题历史" hidden>
+            <div class="batch-history-heading"><h2>选题历史 <span>最近 5 天</span></h2><button id="batch-history-close" class="secondary" type="button" aria-label="收起选题历史">×</button></div>
+            <a id="batch-history-latest" class="batch-history-latest" href="./" hidden>返回最新一批 ↗</a>
+            <div id="batch-history-list"></div>
+            <div class="batch-history-footer"><p id="batch-history-status" role="status" aria-live="polite"></p><button type="button" class="secondary" data-history-retry aria-label="刷新选题历史">刷新</button></div>
+          </section>
+        </div>
         <span class="edition-wrap"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-calendar"></use></svg><time id="edition-date" class="edition" aria-label="本期日期"></time></span>
         <a class="feedback-access" href="https://github.com/csdjk/x-picks-feedback/issues" target="_blank" rel="noopener noreferrer"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-feedback"></use></svg> 我的反馈 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
       </div>
@@ -43,6 +52,7 @@
           </button>
         </div>
         <p id="update" aria-live="polite">正在读取选题…</p>
+        <a id="return-latest" class="return-latest" href="./" hidden>返回最新一批 ↗</a>
         <p class="regenerate-status"><span id="regenerate-status" role="status" aria-live="polite" aria-atomic="true"></span> <a id="regenerate-local" href="http://127.0.0.1:18741/#regenerate" hidden>打开本机预览</a></p>
       </div>
       <section class="toolbar filters" hidden aria-label="筛选选题">
@@ -72,7 +82,7 @@
         <div class="queue-head list-head">
           <h2 id="result-label" class="sr-only">选题列表</h2>
           <div id="collections" class="collection-switch" role="group" aria-label="选题列表">
-            <button type="button" data-collection="pending" aria-pressed="true">待发送</button>
+            <button type="button" data-collection="pending" aria-pressed="true"><span id="pending-label">待发送</span></button>
             <button type="button" data-collection="sent" aria-pressed="false">已发送<span id="sent-count"></span></button>
           </div>
           <div class="queue-tools"><span id="count" aria-live="polite"></span><button id="clear-filters" type="button" hidden>清除筛选</button></div>
@@ -153,6 +163,7 @@
           <section class="draft-section" aria-label="发帖文案">
             <div class="body-head"><h3>发帖文案</h3></div>
             <p class="post-copy"><span class="body-text"></span><a class="official" target="_blank" rel="noopener noreferrer"></a></p>
+            <section class="generation-prompt" hidden aria-label="原始生成提示词"></section>
             <div class="detail-actions">
               <button class="post-state secondary" type="button">标记已发</button>
               <button class="skip secondary" type="button">跳过</button>

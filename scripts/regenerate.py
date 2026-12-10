@@ -14,7 +14,7 @@ import time
 import uuid
 import zlib
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zipfile import BadZipFile, ZipFile
@@ -28,6 +28,8 @@ from batch import (BEIJING, DAILY_TARGET, EVENT, MANIFEST, MAX_MANIFEST_BYTES, M
 from media_identity import post_id
 from merge_selection import save
 from moderation import TAG, project_batch
+from generation_schedule import checked_slot
+from selection_history import SelectionHistory
 
 PROJECT = Path(__file__).resolve().parents[1]
 WORKSPACE = PROJECT.parent
@@ -159,6 +161,22 @@ def history_for(directory, live, own_tag=""):
     for batch in (live, *published_manifests(directory, day, own_tag)):
         for item in batch["items"]:
             seen.update(identities(item))
+    retained = SelectionHistory(directory.parent / "x-picks-selection-history")
+    for entry in retained.index()["entries"]:
+        if entry["status"] != "ready" or f"picks-{entry['date']}-{entry['id'][:12]}" == own_tag:
+            continue
+        for item in retained.manifest(entry["id"])["items"]:
+            seen.update(identities(item))
+    # Successful six-platform receipts are durable even after five-day selection history expires.
+    for file in (directory.parent / "x-picks-publications").glob("job-*.json"):
+        try:
+            job = json.loads(file.read_text(encoding="utf-8"))
+            if any(value.get("state") == "published" for value in job.get("platforms", {}).values()):
+                item = job.get("entry_snapshot")
+                if item and item.get("id"):
+                    seen.update(identities(item))
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
     return seen
 
 
@@ -218,6 +236,34 @@ def find_codex():
     raise RuntimeError("未找到已安装的 Codex 命令行程序")
 
 
+class RecoverableResearch(RuntimeError):
+    pass
+
+
+def research_block(work):
+    file = work / "progress.json"
+    try:
+        progress = json.loads(file.read_text(encoding="utf-8"))
+        blocked = progress.get("blocked") or {}
+        if isinstance(blocked, dict) and blocked.get("kind") in {"auth", "captcha", "permission", "user_control"}:
+            return str(blocked.get("message") or blocked.get("reason") or "需要完成浏览器登录或验证")[:200]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return ""
+
+
+def resumable_error(error):
+    if isinstance(error, RecoverableResearch):
+        return True
+    if isinstance(error, requests.RequestException):
+        code = getattr(getattr(error, "response", None), "status_code", None)
+        return code not in (401, 403)
+    text = str(error).casefold()
+    if any(word in text for word in ("登录", "验证码", "权限", "接管", "quota", "authentication", "forbidden", "captcha")):
+        return False
+    return any(word in text for word in ("网络", "超时", "timeout", "connection", "temporarily unavailable", "页面恢复失败"))
+
+
 class RevisionNeeded(ValueError):
     def __init__(self, message, diagnostic):
         super().__init__(message)
@@ -237,8 +283,12 @@ def run_step(command, cwd, log, label, *, prompt=None, timeout=900, env=None, ed
             stream.seek(max(0, log.stat().st_size - 8192))
             detail = stream.read().decode("utf-8", "replace").strip()
             tail = detail.casefold()
+        if result.returncode == 124 and "研究超时" in tail:
+            raise RuntimeError(f"{label}本轮研究时限已到，已保存进度，重试可以继续。诊断文件：{log.name}")
         hint = ""
-        if any(term in tail for term in ("unauthorized", "authentication", "login", "http 401", "登录")):
+        if "研究进程仍在运行" in tail:
+            hint = "，上一轮研究仍在运行，稍后重试会继续已有进度"
+        elif any(term in tail for term in ("unauthorized", "authentication", "login", "http 401", "登录")):
             hint = "，请检查本机登录状态"
         elif any(term in tail for term in ("forbidden", "permission", "sandbox", "access denied", "拒绝访问", "权限不足")):
             hint = "，请检查本机写入或网络权限"
@@ -264,41 +314,57 @@ def console_python():
 
 def research(work, job, exclusions, rules):
     from selection_python import research_python
+    from research_worker import lease
 
-    work.mkdir()
+    # The host lease serializes preparation; this additionally protects a surviving child.
+    with lease(job / "research.lock") as available:
+        require(available, "上一轮研究仍在运行，已保留工作区，稍后重试")
+    resumed = work.exists()
+    work.mkdir(exist_ok=True)
     python = research_python(job.parent / "tools")
     ledger = WORKSPACE / "发布记录.sqlite3"
-    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as source:
-        with closing(sqlite3.connect(work / ledger.name)) as target:
-            source.backup(target)
+    if not (work / ledger.name).exists():
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as source:
+            with closing(sqlite3.connect(work / ledger.name)) as target:
+                source.backup(target)
     save(work / "excluded.json", sorted(exclusions))
     save(work / "feedback-rules.json", rules)
     references = work / ".selection-tools"
     sources = references / "scripts"
     project = references / "project"
-    sources.mkdir(parents=True)
-    project.mkdir()
+    sources.mkdir(parents=True, exist_ok=True)
+    project.mkdir(exist_ok=True)
     shutil.copyfile(SKILL / "SKILL.md", references / "SKILL.md")
     for name in ("discover.py", "pool.py", "noon.py", "schedule.py"):
         shutil.copyfile(SKILL / "scripts" / name, sources / name)
-    for name in ("batch.py", "visual_review.py", "media_identity.py", "platform_copy.py", "feedback_rules.py"):
+    shutil.copyfile(PROJECT / "scripts/generation_prompt.py", sources / "generation_prompt.py")
+    for name in ("batch.py", "visual_review.py", "media_identity.py", "platform_copy.py", "feedback_rules.py", "generation_prompt.py"):
         shutil.copyfile(PROJECT / "scripts" / name, project / name)
     ffmpeg = shutil.which("ffmpeg") or "未发现，请用可用的真实素材核验工具"
     ffprobe = shutil.which("ffprobe") or "未发现"
     browser = shutil.which("ego-browser") or "未发现，请使用可核验的公开来源"
-    prompt = f"""手动再生成独立一期多平台选题，基础稿分别提供 X 与小红书版本。同日旧批已满也要重新选 {DAILY_TARGET} 条。全程只备稿，不发布、排程、创建 GitHub 发行包或修改项目。
+    guide = ""
+    if shutil.which("ego-browser"):
+        result = subprocess.run([browser, "skill"], capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=35, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode == 0:
+            guide = result.stdout or result.stderr
+            (references / "ego-browser.md").write_text(guide, encoding="utf-8")
+    prompt = f"""重新生成独立一期多平台选题，基础稿分别提供 X 与小红书版本。同日旧批已满也要重新选 {DAILY_TARGET} 条。全程只备稿，不发布、排程、创建 GitHub 发行包或修改项目。
 本次实际工作目录为 {work}，每次执行命令先明确切到该绝对路径。Python 可执行文件为 {python}。
 FFmpeg：{ffmpeg}。ffprobe：{ffprobe}。Ego Browser：{browser}。路径有空格时在 PowerShell 使用 & 和单引号执行。
 技能参考副本为 {references / 'SKILL.md'}；在本次工作目录运行 {sources / 'discover.py'}、{sources / 'pool.py'}，
 作品核验使用 {project / 'visual_review.py'}。技能中提到的 X 工作目录在此次任务均为 {work}，
 {work / '发布记录.sqlite3'} 为私有副本，工具从这个目录运行才能登记候选。不要去用户资料目录修改技能。
 先读取 {work / 'excluded.json'}（event、原帖数字 ID、作品地址、素材 SHA）及 {work / 'feedback-rules.json'}，严格排除同看点、
-同一原帖、同一作品和旧素材。另查近 30 天候选/已发。用实际游戏、AI 和 GitHub 频道、作者原帖与一手资源，
+同一原帖、同一作品和旧素材。另查近 30 天候选/已发。必须实际浏览 X 主页的「艺术」「AI」「游戏」三个频道，记录频道、查询与观察时间；同时保留游戏开发和 GitHub 的作者原帖与一手资源。
+艺术频道选择高质量AI成图和作者原始提示词（含作者回复串），使用 content_kind=ai_art_prompt 和 generation_prompt，按技能专用门槛核验，提示词原语言原文逐字符保存，不采集自动翻译代替原文。小红书标题与推荐语重写，xhs.body 必须包含完整原始提示词；超长只精简推荐语，绝不能截断提示词。
+用当前已安装CLI的 ego-browser skill 指南（本轮副本 .selection-tools/ego-browser.md），不要依赖已经不存在的 ~/.agents 技能路径或旧API。
 按技能的发现、来源、实际浏览量、画面、分辨率和评分标准核实。需要浏览器时新建本任务独立的临时 Ego Space，记录其 spaceId；执行期间只复用本任务仍打开的空间和页面，已关闭后重试再新建归属本任务的临时 Space，保持用户当前选题页、焦点和其他任务页面。
 先把候选、证据、已核稿和恢复信息保存到本轮目录；本轮完成、取消或记录可恢复失败后，核对空间归属并调用 finish({{keep: []}}) 关闭仅本任务的临时 Space。不得凭名称或遍历结果清理其他 Space。
 登录、验证码、二次验证或用户接管时立即停止并 handOff，记录该 spaceId 和待用户操作，当前任务仍未完成，不能强关或另开空间绕过；恢复后沿用该空间，自动步骤完成再关闭。无法继续浏览时记录访问限制，保留实际证据。
 GitHub 项目及有已核实主项目仓库的游戏、AI 作品，文案末行优先 github_repo；非 GitHub 项目优先官网。候选 url/work_match.work_url 保留真实核验入口，不把依赖库、参考仓库或 github.io 网站当作主仓库。
-视觉作品核实原片/封面；按原有规则核查可用纯文字说明的技术突破。{DAILY_TARGET} 条均使用短行中文文案与准确来源。
+视觉作品核实原片/封面；每日50条均须真实可见作品，技术突破也须实际效果证明。{DAILY_TARGET} 条均使用短行中文文案与准确来源。
 X 正文放在 text 文件；每稿另填 xhs={{title,body,tags}}，独立标题不超过20个UTF-16单位，正文连同追加话题不超过1000单位，最多5个不同话题名称，不带井号。
 两边都写像推荐给朋友的简短分享，惊喜落在可核实的动作、结果或用途上，短行之间空一行。保留作者归属与条件，不虚构亲测、夸大效果或诱导互动。两份正文末行遵循同一GitHub优先规则。
 每个附件显式填写 media.ai_generated 布尔值，只有一手说明或实际模型输出明确证明附件含AI生成内容时才为true，不能从scope=ai或工具界面推断。无法确认须继续核实，保留原素材、画幅、署名和来源证据。
@@ -309,10 +375,15 @@ X 正文放在 text 文件；每稿另填 xhs={{title,body,tags}}，独立标题
 优先保留原画质、看点完整且精短的演示，在 {DAILY_TARGET} 个名额间统筹容量；超额时用另一件合格作品替换，仍须补足数量。
 把文本、实际媒体和证据写入 {work}，清单的精确输出路径是 {work / 'selection.json'}（最后写入，日期为北京时间今天）。
 对照 {project / 'batch.py'} 校对文件字段，所有交付字段路径须在当前工作目录内。
-不能凑数，缺素材/资格要继续寻找；如无法取得真实资料，请说明缺额，不交虚构文件。由本机宿主完成最终构建、校验及上线。"""
+每完成一条就原子更新 selection.json 与 progress.json（completed、target=50、stage、blocked、space_id），保留全部证据与原片。当前恢复模式={resumed}；先读本目录已完成候选、selection.json和progress.json，只补缺额并复核时效，不删除合格条目，不重新清空数据库。
+如果已有progress.json.blocked需要人工处理，显式重试时仅回到其记录的原Space核实用户是否已完成；未完成保持handoff，不开新Space绕过；确认恢复后才清空blocked并继续。
+普通页面加载超时先读取当前页状态，在同一 Space 内有限重载或换到真实可用的搜索/作者入口，再继续其他频道；禁止因单一入口失败就放弃整轮。登录、验证码、权限拦截仍必须 handOff，progress.json.blocked 填 kind=auth/captcha/permission 与原因和space_id，不自动绕过。
+不足50条时继续扩展来源，确实无法继续则保存已完成进度并写明原因；不能凑数或伪造证据。由本机宿主完成最终构建、校验及上线。"""
     (job / "brief.txt").write_text(prompt, encoding="utf-8")
-    run_codex(work, job / "codex.log", python, prompt)
-    require((work / "selection.json").is_file(), f"Codex 未交付可核验的 {DAILY_TARGET} 条选题，请检查本机浏览器登录和选题记录")
+    logs = list(job.glob("codex-research-*.log"))
+    run_codex(work, job / f"codex-research-{len(logs) + 1}.log", python, prompt)
+    if not (work / "selection.json").is_file():
+        raise RecoverableResearch(f"本轮未交付完整清单，已保留研究进度，将继续补齐 {DAILY_TARGET} 条")
 
 
 def run_codex(work, log, python, prompt):
@@ -326,7 +397,14 @@ def run_codex(work, log, python, prompt):
     cli = [find_codex(), "-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "workspace-write",
            *backend, "-c", 'model_reasoning_effort="medium"', "-c", "sandbox_workspace_write.network_access=true",
            "--skip-git-repo-check", "-C", str(work), "-"]
-    run_step(cli, work, log, "Codex 选题任务", prompt=prompt, timeout=4*3600, env=env)
+    budget = work.parent / "research-budget.json"
+    remaining = 4 * 3600
+    if budget.is_file():
+        remaining = min(remaining, float(json.loads(budget.read_text(encoding="utf-8"))["deadline"]) - time.time())
+    require(remaining > 1, "本轮研究时限已到，已保存进度，重试可以继续")
+    env["XPICKS_RESEARCH_TIMEOUT"] = str(remaining)
+    run_step([str(python), "-X", "utf8", str(PROJECT / "scripts/research_worker.py"), str(work), *cli],
+             work, log, "Codex 选题任务", prompt=prompt, timeout=remaining+60, env=env)
 
 
 def revise(work, job, issue, attempt):
@@ -390,6 +468,7 @@ class Regenerator:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.on_ready = on_ready
         self.guard = threading.Lock()
+        self.history = SelectionHistory(self.directory.parent / "x-picks-selection-history")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
@@ -397,7 +476,15 @@ class Regenerator:
                 candidate TEXT NOT NULL DEFAULT '', sha TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '')""")
             if "anchor" not in {column[1] for column in db.execute("PRAGMA table_info(jobs)")}:
                 db.execute("ALTER TABLE jobs ADD COLUMN anchor TEXT NOT NULL DEFAULT ''")
+            columns = {column[1] for column in db.execute("PRAGMA table_info(jobs)")}
+            for name, declaration in {
+                "source": "TEXT NOT NULL DEFAULT 'manual'", "slot": "TEXT NOT NULL DEFAULT ''",
+                "created_at": "TEXT NOT NULL DEFAULT ''"
+            }.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {declaration}")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active ON jobs((1)) WHERE state IN ('queued','running')")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_slot ON jobs(slot) WHERE source='scheduled'")
         if self.peek()["state"] in ACTIVE:
             self.kick()
 
@@ -408,13 +495,29 @@ class Regenerator:
             with connection:
                 yield connection
 
-    @staticmethod
-    def public(row):
+    def public(self, row):
         if row is None:
             return dict(IDLE)
-        return {"state": row["state"], "job_id": row["job_id"], "base_edition": row["base_edition"],
+        count = 0
+        file = self.directory / row["job_id"] / "work/selection.json"
+        try:
+            if file.stat().st_size <= MAX_MANIFEST_BYTES:
+                content = json.loads(file.read_text(encoding="utf-8"))
+                items = content.get("items", [])
+                count = min(len(items), DAILY_TARGET) if isinstance(items, list) else 0
+        except (OSError, ValueError, AttributeError):
+            pass
+        return {"state": "queued" if row["state"] == "pending" else row["state"], "job_id": row["job_id"],
+                "base_edition": row["base_edition"],
                 "edition": row["candidate"] if row["state"] == "ready" else row["base_edition"],
-                "phase": row["phase"], "message": row["message"]}
+                "phase": row["phase"], "message": row["message"], "source": row["source"],
+                "slot": row["slot"], "completed": count, "target": DAILY_TARGET}
+
+    def journal(self, row):
+        state = {"ready": "completed", "pending": "queued"}.get(row["state"], row["state"])
+        self.history.record_attempt(row["job_id"], state, row["phase"], row["message"],
+                                    started_at=row["created_at"] or None, edition=row["candidate"],
+                                    source=row["source"])
 
     def status(self):
         state = self.peek()
@@ -424,29 +527,49 @@ class Regenerator:
 
     def peek(self):
         with self.db() as db:
-            return self.public(db.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone())
+            return self.public(db.execute("""SELECT * FROM jobs ORDER BY
+                CASE WHEN state IN ('queued','running') THEN 0 WHEN state='pending' THEN 1 ELSE 2 END,
+                rowid DESC LIMIT 1""").fetchone())
 
-    def start(self, edition):
+    def start(self, edition, *, source="manual", slot=""):
         require(isinstance(edition, str) and len(edition) <= 64, "选题版本无效")
         timestamp(edition)
+        require(source in {"manual", "scheduled"}, "选题任务来源无效")
+        slot = checked_slot(slot) if source == "scheduled" else ""
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM jobs WHERE (base_edition=? OR anchor=?) AND state='ready' ORDER BY rowid DESC LIMIT 1",
-                             (edition, edition)).fetchone()
-            if row:
-                return self.public(row)
+            if source == "scheduled":
+                existing = db.execute("SELECT * FROM jobs WHERE source='scheduled' AND slot=?", (slot,)).fetchone()
+                if existing and existing["state"] != "failed":
+                    return self.public(existing)
+            else:
+                existing = db.execute("""SELECT * FROM jobs WHERE (base_edition=? OR anchor=?)
+                    AND state='ready' ORDER BY rowid DESC LIMIT 1""", (edition, edition)).fetchone()
+                if existing:
+                    return self.public(existing)
             active = db.execute("SELECT * FROM jobs WHERE state IN ('queued','running')").fetchone()
-            if active:
+            if active and source == "manual":
                 return self.public(active)
-            previous = db.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone()
-            if previous and previous["base_edition"] == edition and previous["phase"] in ("publish", "install") and previous["sha"]:
+            previous = existing if source == "scheduled" else db.execute(
+                "SELECT * FROM jobs WHERE source='manual' ORDER BY rowid DESC LIMIT 1").fetchone()
+            state = "pending" if active else "queued"
+            can_resume = previous and previous["state"] == "failed" and (
+                source == "scheduled" or previous["base_edition"] == edition) and (
+                (previous["phase"] in ("publish", "install") and previous["sha"]) or
+                (self.directory / previous["job_id"] / "work").is_dir())
+            if can_resume:
                 job_id = previous["job_id"]
-                db.execute("UPDATE jobs SET state='queued', message='' WHERE job_id=?", (job_id,))
+                db.execute("UPDATE jobs SET state=?,message='' WHERE job_id=?", (state, job_id))
+            elif source == "scheduled" and existing:
+                job_id = existing["job_id"]
+                db.execute("UPDATE jobs SET state=?,message='' WHERE job_id=?", (state, job_id))
             else:
                 job_id = uuid.uuid4().hex
-                db.execute("INSERT INTO jobs(job_id,base_edition,state,phase) VALUES (?,?,'queued','queued')",
-                           (job_id, edition))
+                db.execute("""INSERT INTO jobs(job_id,base_edition,state,phase,source,slot,created_at)
+                    VALUES (?,?,?,'queued',?,?,?)""",
+                    (job_id, edition, state, source, slot, datetime.now(BEIJING).isoformat()))
             row = db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        self.journal(row)
         self.kick()
         return self.public(row)
 
@@ -458,6 +581,8 @@ class Regenerator:
         with self.db() as db:
             db.execute("""UPDATE jobs SET state=?, phase=?, message=?, candidate=coalesce(?,candidate),
                           sha=coalesce(?,sha) WHERE job_id=?""", (state, phase, message, candidate, sha, job_id))
+            row = db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        self.journal(row)
 
     def work(self):
         held = False
@@ -466,13 +591,19 @@ class Regenerator:
                 if not held:
                     return
                 with self.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     job = db.execute("SELECT * FROM jobs WHERE state IN ('queued','running')").fetchone()
+                    if not job:
+                        pending = db.execute("SELECT * FROM jobs WHERE state='pending' ORDER BY rowid LIMIT 1").fetchone()
+                        if pending:
+                            db.execute("UPDATE jobs SET state='queued' WHERE job_id=?", (pending["job_id"],))
+                            job = db.execute("SELECT * FROM jobs WHERE job_id=?", (pending["job_id"],)).fetchone()
                 if not job:
                     return
                 job_id = job["job_id"]
                 try:
                     if job["state"] == "running" and job["phase"] not in ("publish", "install"):
-                        raise RuntimeError("本机选题任务已中断，请重试")
+                        raise RuntimeError("本机选题任务已中断，已保留研究进度，重试将继续")
                     self.run_job(job)
                 except Exception as error:
                     with self.db() as db:
@@ -495,6 +626,11 @@ class Regenerator:
         base = job["anchor"] or clicked
         folder = self.directory / job_id
         folder.mkdir(exist_ok=True)
+        if job["phase"] not in ("publish", "install"):
+            from research_worker import lease
+            with lease(folder / "research.lock") as available:
+                require(available, "上一轮研究仍在运行，已保留工作区，稍后重试")
+                save(folder / "research-budget.json", {"deadline": time.time() + 4 * 3600})
         archive = folder / "verified.zip"
         live, publication = current_site()
         if job["phase"] in ("publish", "install") and job["sha"]:
@@ -515,7 +651,7 @@ class Regenerator:
             self.update(job_id, "running", "verify-base")
             previous = history_for(self.directory, live)
             base = live["updated_at"]
-            if base != clicked:
+            if base != clicked and job["source"] != "scheduled":
                 old = next((batch for _, batch in local_editions(self.directory.parent, clicked)), None)
                 if not old and timestamp(clicked) < timestamp(base):
                     day = timestamp(clicked).date().isoformat()
@@ -535,7 +671,26 @@ class Regenerator:
             work = folder / "work"
             save(folder / "rules.json", rules)
             self.update(job_id, "running", "research")
-            research(work, folder, previous | {("event", event) for event in banned}, rules)
+            for recovery in range(3):
+                # An explicit retry may recheck the original handed-off page after the user signs in.
+                # A new automatic attempt must never loop through an unresolved manual step.
+                blocked = research_block(work)
+                if recovery and blocked:
+                    raise RuntimeError(blocked)
+                try:
+                    research(work, folder, previous | {("event", event) for event in banned}, rules)
+                    blocked = research_block(work)
+                    if blocked:
+                        raise RuntimeError(blocked)
+                    break
+                except Exception as error:
+                    blocked = research_block(work)
+                    if blocked:
+                        raise RuntimeError(blocked) from error
+                    if recovery == 2 or not resumable_error(error):
+                        raise
+                    self.update(job_id, "running", "recover",
+                                message=f"入口暂时不可用，保留已有进度继续研究（{recovery + 1}/2）")
             for attempt in range(3):
                 self.update(job_id, "running", "validate")
                 try:
@@ -567,7 +722,7 @@ class Regenerator:
             self.update(job_id, "running", "validate")
             raise
         self.update(job_id, "running", "publish", candidate=candidate["updated_at"], sha=sha)
-        publish_pages.deploy(archive, wait=900, expected_count=DAILY_TARGET)
+        publish_pages.deploy(archive, wait=900, expected_count=DAILY_TARGET, source=job["source"])
         live, publication = current_site()
         require(live == candidate and publication["sha256"] == digest(archive), f"未能确认 {DAILY_TARGET} 条新选题已完整上线")
         self.install(job, archive, candidate)

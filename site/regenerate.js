@@ -67,15 +67,22 @@ function alreadyViewed(target) {
   return edition === target || Date.parse(edition) >= Date.parse(target);
 }
 
+function withProgress(report, message) {
+  const target = Number.isSafeInteger(report.target) && report.target > 0 ? report.target : 50;
+  const completed = Number.isSafeInteger(report.completed) && report.completed > 0 ? Math.min(report.completed, target) : 0;
+  return completed ? message + ' · 已整理 ' + completed + ' / ' + target + ' 条' : message;
+}
+
 function applyReport(report, submitted) {
   const active = report.state === 'queued' || report.state === 'running';
   if (active) {
-    remember({base_edition: report.base_edition || edition, job_id: report.job_id});
+    remember({base_edition: report.base_edition || edition, job_id: report.job_id,
+      ...(report.source === 'scheduled' && report.slot ? {source:'scheduled',slot:report.slot} : {})});
     const phases = {
       queued: '已排队。', 'verify-base': '正在核对本期选题…', research: 'Codex 正在选题…',
-      validate: '正在核验文案与素材…', repair: 'Codex 正在修正未通过核验的选题…', publish: '正在发布新一批…', install: '正在同步本机预览…'
+      recover: '正在恢复进度，继续补充选题…', validate: '正在核验文案与素材…', repair: 'Codex 正在修正未通过核验的选题…', publish: '正在发布新一批…', install: '正在同步本机预览…'
     };
-    render('running', report.message || phases[report.phase] || 'Codex 正在选题…');
+    render('running', withProgress(report, report.message || phases[report.phase] || 'Codex 正在选题…'));
     poll();
     return;
   }
@@ -84,10 +91,13 @@ function applyReport(report, submitted) {
     render('ready', '新一批选题已就绪。');
     return;
   }
-  const mine = submitted || (pending && (pending.job_id ? pending.job_id === report.job_id : pending.base_edition === report.base_edition));
+  const mine = submitted || report.source === 'scheduled'
+    || (pending && (pending.job_id ? pending.job_id === report.job_id : pending.base_edition === report.base_edition));
   if (report.state === 'failed' && mine) {
-    remember(null);
-    render('failed', report.message || '这次生成失败，可以重试。');
+    if (report.source === 'scheduled' && report.slot) {
+      remember({base_edition:report.base_edition || edition,job_id:report.job_id,source:'scheduled',slot:report.slot,failed:true});
+    } else remember(null);
+    render('failed', withProgress(report, report.message || '这次生成失败，可以重试。'));
     return;
   }
   const lost = pending && report.state === 'idle';
@@ -98,9 +108,11 @@ function applyReport(report, submitted) {
 async function requestStatus(submit = false) {
   clearTimeout(timeout);
   const version = ++revision;
+  const retryPlan = submit && pending?.failed && pending.source === 'scheduled' && pending.slot
+    ? {source:'scheduled',slot:pending.slot} : {};
   if (submit) {
     connectionFailures = 0;
-    remember({base_edition: edition});
+    remember({base_edition: edition,...retryPlan});
     render('starting', '正在提交生成请求…');
   }
   try {
@@ -108,7 +120,7 @@ async function requestStatus(submit = false) {
     if (submit) {
       options.method = 'POST';
       options.headers = {'Content-Type': 'application/json', 'X-X-Picks-Action': 'regenerate'};
-      options.body = JSON.stringify({edition});
+      options.body = JSON.stringify({edition,...retryPlan});
     }
     const response = await fetch(endpoint, options);
     const report = await response.json();
@@ -180,7 +192,7 @@ function restore() {
 }
 
 function editionLoaded() {
-  const current = workspace.dataset.edition;
+  const current = workspace.dataset.latestEdition || workspace.dataset.edition;
   if (!current || current === edition) return;
   edition = current;
   button.hidden = false;
@@ -209,6 +221,11 @@ if (isLocal || (window.top === window.self && isProject && isWindows)) {
     const stored = readPending();
     // The initiating tab is still submitting until the server assigns a job.
     if (stored?.job_id && mode !== 'starting' && mode !== 'checkingEdition') restore();
+  });
+  document.addEventListener('picks:available', event => {
+    if (!event.detail?.edition || ['starting','running','checkingEdition'].includes(mode)) return;
+    remember({base_edition:edition, edition:event.detail.edition});
+    render('ready', '新一批选题已就绪。');
   });
   document.addEventListener('picks:edition', editionLoaded);
   editionLoaded();

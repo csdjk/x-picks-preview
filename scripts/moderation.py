@@ -4,6 +4,7 @@ import argparse
 import base64
 import copy
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -13,8 +14,9 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from batch import EVENT, MANIFEST, digest, require, timestamp, validate_archive, validate_manifest
+from batch import EVENT, MANIFEST, MAX_MANIFEST_BYTES, digest, require, timestamp, validate_archive, validate_manifest
 from media_sizes import embed_media_sizes
+from selection_history import HISTORY_LABEL, MEDIA_TAG, retained, write_public_index
 
 OWNER = "csdjk"
 REPO = f"{OWNER}/x-picks-preview"
@@ -243,6 +245,61 @@ def register(event, directory, tag="", sha=""):
     return True
 
 
+def render_history(site, current, *, now=None, removed=()):
+    """Keep the current Pages payload small; original history media lives in Releases."""
+    releases = []
+    for page in range(1, 101):
+        _, rows = gh_api(f"releases?per_page=100&page={page}")
+        require(isinstance(rows, list), "历史发行列表无效")
+        for release in rows:
+            match = TAG.fullmatch(release.get("tag_name", ""))
+            if match and not release.get("draft") and retained(match[1], now):
+                releases.append(release)
+        if len(rows) < 100:
+            break
+    else:
+        raise ValueError("历史发行列表分页超限")
+    manifests = []
+    for release in releases:
+        assets = [asset for asset in release.get("assets", []) if asset.get("name") == "manifest.json"
+                  and str(asset.get("label", "")).startswith(HISTORY_LABEL + ":")]
+        if not assets:  # Pre-history releases can be migrated with --backfill-history.
+            continue
+        require(len(assets) == 1, "历史发行清单不唯一")
+        asset = assets[0]
+        require(0 < asset.get("size", 0) <= MAX_MANIFEST_BYTES, "历史清单超出大小限制")
+        result = subprocess.run(["gh", "api", f"repos/{REPO}/releases/assets/{int(asset['id'])}",
+                                 "-H", "Accept: application/octet-stream"],
+                                capture_output=True, timeout=90)
+        require(result.returncode == 0, "历史清单下载失败")
+        raw = result.stdout
+        require(len(raw) == asset["size"]
+                and "sha256:" + hashlib.sha256(raw).hexdigest() == asset.get("digest"), "历史清单指纹不一致")
+        batch = json.loads(raw)
+        validate_manifest(batch)
+        package = [part for part in release.get("assets", []) if part.get("name") == "selection.zip"]
+        require(len(package) == 1, "历史发行缺少选题原包")
+        sha = (package[0].get("digest") or "").removeprefix("sha256:")
+        require(validate_tag(release["tag_name"], sha) == batch["date"], "历史清单日期与发行不同")
+        manifests.append((project_batch(batch, removed), sha, asset["label"].split(":", 1)[1]))
+    if manifests:
+        _, mirror = gh_api("releases/tags/" + MEDIA_TAG)
+        known = {}
+        for page in range(1, 101):
+            _, assets = gh_api(f"releases/{int(mirror['id'])}/assets?per_page=100&page={page}")
+            require(isinstance(assets, list), "历史素材列表无效")
+            known.update({asset["name"]: asset for asset in assets})
+            if len(assets) < 100:
+                break
+        else:
+            raise ValueError("历史素材列表分页超限")
+        for batch, _, _ in manifests:
+            for name, sha in validate_manifest(batch).items():
+                asset = known.get(Path(name).name, {})
+                require(asset.get("digest") == "sha256:" + sha, "历史素材镜像缺失或指纹不同")
+    return write_public_index(site, manifests, current_edition=current["updated_at"], now=now)
+
+
 def render(directory, site):
     _, state = read_state()
     source = state["source"]
@@ -258,6 +315,8 @@ def render(directory, site):
     embed_media_sizes(site, retained)
     (site / MANIFEST).write_text(json.dumps(projection, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     (site / "data/publication.json").write_text(json.dumps({"sha256": source["sha256"], "removed": removed}), encoding="utf-8")
+    history = render_history(site, projection, removed=removed)
+    print(f"近五天选题历史 {len(history['entries'])} 批")
     print(f"当前批次 {source['tag']}，可见 {len(projection['items'])} 条，素材 {len(retained)} 个")
 
 

@@ -72,7 +72,8 @@ def prepare_release(client, tag, archive, sha):
     require(asset["size"] == archive.stat().st_size and asset.get("digest") == "sha256:" + sha,
             "上传回读的附件大小或指纹不匹配")
     if release["draft"]:
-        request(client, "PATCH", f"{API}/releases/{release['id']}", json={"draft": False, "make_latest": "false"})
+        release = request(client, "PATCH", f"{API}/releases/{release['id']}", json={"draft": False, "make_latest": "false"}).json()
+    return release
 
 
 def latest_run(client, tag):
@@ -100,6 +101,11 @@ def matching_site(batch, source_sha=None):
                 return False
         if visible != expected:
             return False
+        if source_sha:
+            history = requests.get(PAGES + "data/history.json", params={"verify": time.time_ns()}, timeout=12)
+            if not history.ok or not any(entry.get("id") == source_sha
+                                         for entry in history.json().get("entries", [])):
+                return False
         for path in validate_manifest(visible):
             asset = requests.head(PAGES + path, allow_redirects=True, timeout=12)
             if not asset.ok:
@@ -109,14 +115,21 @@ def matching_site(batch, source_sha=None):
         return False
 
 
-def deploy(archive, wait, expected_count=DAILY_TARGET):
+def deploy(archive, wait, expected_count=DAILY_TARGET, *, backfill_history=False, source="manual"):
     batch = validate_archive(archive)
     require(0 <= expected_count <= DAILY_TARGET and len(batch["items"]) == expected_count,
             f"本次要求 {expected_count} 条，导出包实际 {len(batch['items'])} 条。请补齐后发布。")
     sha = digest(archive)
     tag = f"picks-{batch['date']}-{sha[:12]}"
+    from selection_history import SelectionHistory
+    import release_history
+    history = SelectionHistory()
+    history.record_archive(archive, source=source)
     client = session()
-    prepare_release(client, tag, archive, sha)
+    release = prepare_release(client, tag, archive, sha)
+    release_history.mirror_archive(client, release, archive, source=source)
+    if backfill_history:
+        release_history.backfill(client, history)
     run = latest_run(client, tag)
     previous_run_id = None
     if run is None or (run["status"] == "completed"
@@ -137,6 +150,11 @@ def deploy(archive, wait, expected_count=DAILY_TARGET):
         if run and run["status"] == "completed":
             if matching_site(batch, sha):
                 print(f"已回读上线 · {PAGES}", flush=True)
+                try:
+                    release_history.cleanup(client, batch, tag, history)
+                except (OSError, ValueError, RuntimeError, requests.RequestException) as error:
+                    # A cleanup failure must never roll back a verified publication.
+                    print(f"历史备份清理稍后重试 · {str(error)[:180]}", flush=True)
                 return
             # Another build can supersede the queued Pages job and publish the same source.
             require(run["conclusion"] in {"success", "cancelled"}, f"部署失败 · {run['html_url']}")
@@ -151,9 +169,12 @@ def main():
     parser.add_argument("--wait-seconds", type=int, default=300)
     parser.add_argument("--expected-count", type=int, choices=range(DAILY_TARGET + 1), default=DAILY_TARGET, metavar=f"0..{DAILY_TARGET}",
                         help=f"每日一期默认须有 {DAILY_TARGET} 条；手工重放历史包可指定原件数")
+    parser.add_argument("--backfill-history", action="store_true", help="将最近五天的既有发行包补入可回看的历史")
+    parser.add_argument("--source", choices=("manual", "scheduled", "imported"), default="manual")
     args = parser.parse_args()
     try:
-        deploy(args.archive, args.wait_seconds, args.expected_count)
+        deploy(args.archive, args.wait_seconds, args.expected_count,
+               backfill_history=args.backfill_history, source=args.source)
     except (BadZipFile, ValueError, RuntimeError, OSError, subprocess.SubprocessError, requests.RequestException) as error:
         sys.exit(str(error))
 

@@ -1,5 +1,7 @@
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
 import {mountPublisher} from "./publisher.js?v=4";
+import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=1";
+import {mountGenerationPrompt} from "./generation-prompt.js?v=1";
 import {publications, publicationFor, refreshPublications, subscribePublications,
   rememberManualPublication, forgetManualPublication, historyEntry, historyConnection, safePublicationURL} from "./publication-history.js?v=1";
 
@@ -37,6 +39,11 @@ let unsavedFlags = {};
 let batchLoaded = false;
 let batchDate;
 let batchEdition;
+let batchId = '';
+let latestEdition = '';
+let loadRevision = 0;
+let loadController;
+let removedEvents = new Set();
 let shareRequest;
 let previewAutoplay;
 let detailRequested = false;
@@ -233,6 +240,7 @@ function sentEntries() {
 }
 
 function pendingEntries() {
+  if (batchId) return entries;
   const available = new Map(entries.map(entry => [entry.id, entry]));
   for (const record of publications()) {
     if (record.publish_targets?.length && !record.completed && !available.has(record.event)) {
@@ -244,7 +252,7 @@ function pendingEntries() {
 }
 
 function contextFor(entry) {
-  if (entries.includes(entry)) return {edition: batchEdition, date: batchDate};
+  if (entries.includes(entry)) return {edition: batchEdition, date: batchDate, selectionHistory: Boolean(batchId)};
   const record = publicationFor(entry.id);
   return {edition: record?.edition || batchEdition, date: record?.edition?.slice(0, 10) || batchDate, history: true};
 }
@@ -542,7 +550,7 @@ function renderList(previous) {
 
 function writeRoute(push = false) {
   const url = new URL(location.href);
-  const values = {scope, view: collection === 'sent' ? 'sent' : '', media: get('media-filter').value, state: get('state-filter').value,
+  const values = {batch: batchId, scope, view: collection === 'sent' ? 'sent' : '', media: get('media-filter').value, state: get('state-filter').value,
     q: get('query').value, pick: detailRequested ? selectedId : ''};
   for (const [key, value] of Object.entries(values)) {
     const isFilter = ['scope', 'media', 'state'].includes(key);
@@ -987,6 +995,7 @@ function renderPreview(entry, direction = 0) {
     query('.official').hidden = true;
   }
   showReason(detail, entry, references);
+  mountGenerationPrompt(query('.generation-prompt'), entry, {copy: copyBody, inform});
   const postFile = postAttachment(entry);
   configureCompose(detail, entry, postFile, context);
   mountPublisher(detail, entry, {...context, markSource: markDraftSource, inform, copyBody});
@@ -1241,7 +1250,7 @@ function updateActions(root, entry) {
 function searchableText(entry) {
   const references = sourcesFor(entry).flatMap(source => [source.label, source.url]);
   return [entry.title, entry.topic, entry.body, categoryLabel(entry), formatLabel(entry.media),
-    entry.url, entry.repository?.url, entry.media?.source, ...references].filter(Boolean).join('\n').normalize('NFKC').toLowerCase();
+    entry.url, entry.repository?.url, entry.media?.source, entry.generation_prompt?.text, entry.generation_prompt?.author, ...references].filter(Boolean).join('\n').normalize('NFKC').toLowerCase();
 }
 
 function updateStateCounts() {
@@ -1300,6 +1309,7 @@ function render({passive = false} = {}) {
   const filtered = Boolean(terms.length || scope !== 'all' || media !== 'all' || state !== 'all');
   get('clear-filters').hidden = !filtered || !visible.length;
   get('workspace').dataset.collection = collection;
+  get('pending-label').textContent = batchId ? '本批选题' : '待发送';
   for (const button of get('collections').querySelectorAll('button')) button.setAttribute('aria-pressed', String(button.dataset.collection === collection));
   get('sent-count').textContent = sent.length || '';
   get('state-filter').hidden = collection === 'sent';
@@ -1340,8 +1350,11 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && watchedRemoval) scheduleRemovalCheck(350);
 });
 
-async function load(refresh = false, automatic = false) {
-  if (loading) return;
+async function load(refresh = false, automatic = false, targetId = new URLSearchParams(location.search).get('batch') || '') {
+  const revision = ++loadRevision;
+  loadController?.abort();
+  loadController = new AbortController();
+  const signal = AbortSignal.any([loadController.signal, AbortSignal.timeout(20000)]);
   loading = true;
   const list = get('list');
   if (!batchLoaded) {
@@ -1349,19 +1362,42 @@ async function load(refresh = false, automatic = false) {
     get('update').textContent = '正在读取选题…';
     const retry = list.querySelector('button');
     if (retry) { retry.disabled = true; retry.textContent = '正在重试…'; }
-  }
+  } else get('workspace').setAttribute('aria-busy', 'true');
   try {
-    const response = await fetch('data/latest.json', {cache: 'no-cache'});
+    const [response, moderation] = await Promise.all([
+      fetch('data/latest.json', {cache: 'no-cache', signal}),
+      fetch('data/publication.json', {cache: 'no-cache', signal})
+        .then(response => response.ok ? response.json() : null).catch(() => null),
+    ]);
     if (!response.ok) throw new Error('选题数据不可用');
-    const batch = await response.json();
-    if (![1, 2, 3, 4, 5, 6].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
+    let batch = await response.json();
+    if (![1, 2, 3, 4, 5, 6, 7].includes(batch.version) || !Array.isArray(batch.items)) throw new Error('选题数据格式不正确');
+    if (moderation && Array.isArray(moderation.removed)) removedEvents = new Set(moderation.removed);
+    latestEdition = batch.updated_at;
+    let record;
+    if (targetId) {
+      record = await batchHistory.find(targetId);
+      if (!record) throw new Error('该批次已不在最近 5 天的选题历史中。');
+      const historyResponse = await fetch(record.manifest_url, {cache:'no-cache', credentials:'omit', signal});
+      if (!historyResponse.ok) throw new Error('暂时无法读取这批历史选题。');
+      batch = historicalBatch(await historyResponse.json(), record, [...removedEvents]);
+    } else batch = {...batch, items:batch.items.filter(entry => !removedEvents.has(entry.id))};
+    if (revision !== loadRevision) return false;
+    get('workspace').dataset.latestEdition = latestEdition;
+    if (automatic && batchLoaded && !targetId && batchEdition !== batch.updated_at) {
+      // Background checks can remove moderated entries, but never replace the work being read.
+      entries = entries.filter(entry => !removedEvents.has(entry.id));
+      document.dispatchEvent(new CustomEvent('picks:available', {detail:{edition:latestEdition}}));
+      render({passive:true});
+      return true;
+    }
     const updated = new Date(batch.updated_at);
     const isToday = batch.date === dayKey(new Date());
-    get('title').textContent = isToday ? '今日精选' : '最近一期精选';
+    get('title').textContent = targetId ? '历史精选' : isToday ? '今日精选' : '最近一期精选';
     get('edition-date').dateTime = batch.date;
     get('edition-date').textContent = batch.date.replaceAll('-', ' / ');
     get('update').textContent = '北京时间 ' + clockFormatter.format(updated) + ' 更新'
-      + (isToday ? '' : ' · 今日尚无新一期');
+      + (targetId ? ' · ' + batch.items.length + ' 条' : isToday ? '' : ' · 今日尚无新一期');
     const editionChanged = batchEdition !== batch.updated_at;
     const old = new Map(entries.map(entry => [entry.id, entry]));
     entries = batch.items.map(next => {
@@ -1380,39 +1416,78 @@ async function load(refresh = false, automatic = false) {
     if (shownId && old.get(shownId) !== byId.get(shownId)) shownId = undefined;
     searchIndex.clear();
     for (const entry of entries) searchIndex.set(entry.id, searchableText(entry));
-    if (!batchLoaded) readRoute();
+    if (!batchLoaded || batchId !== targetId) {
+      retainedEntry = undefined;
+      readRoute();
+    }
     batchLoaded = true;
     batchDate = batch.date;
     batchEdition = batch.updated_at;
+    batchId = targetId;
     for (const entry of entries) {
       if (flagFor(entry.id).status === 'posted' && !publicationFor(entry.id)?.manual && !publicationFor(entry.id)?.has_success) {
         rememberManualPublication(entry, batchEdition, null);
       }
     }
-    get('workspace').dataset.edition = batchEdition;
+    const workspace = get('workspace');
+    workspace.dataset.edition = batchEdition;
+    workspace.dataset.batch = batchId;
+    get('return-latest').hidden = !batchId;
+    get('return-latest').href = historyURL('', location.href);
+    batchHistory.setCurrent(batchId,batchEdition);
     document.dispatchEvent(new Event('picks:edition'));
-    get('workspace').querySelector('.filters').hidden = !entries.length;
+    workspace.querySelector('.filters').hidden = !entries.length;
     list.toggleAttribute('data-long', entries.length > 40);
     if (watchedRemoval && !byId.has(watchedRemoval.id)) {
       inform('该选题已从公开站移除。');
       watchedRemoval = undefined;
-    } else if (refresh && !automatic) {
-      inform('已检查最新选题。');
-    }
+    } else if (refresh && !automatic) inform('已检查这批选题。');
     render();
-  } catch {
+    return true;
+  } catch (error) {
+    if (revision !== loadRevision || loadController.signal.aborted) return false;
     if (batchLoaded) {
-      if (!automatic) inform('刷新失败，当前选题仍可使用。');
+      writeRoute();
+      if (!automatic) inform(targetId ? error.message || '历史读取失败，当前选题仍可使用。' : '刷新失败，当前选题仍可使用。');
     } else {
-      get('update').textContent = '暂时无法读取选题。';
-      list.replaceChildren(empty('检查网络后可以重试。', '重新加载', () => load()));
+      get('update').textContent = targetId ? '暂时无法读取这批历史选题。' : '暂时无法读取选题。';
+      list.replaceChildren(empty(targetId ? error.message : '检查网络后可以重试。',
+        targetId ? '返回最新一批' : '重新加载', targetId ? () => selectBatch('') : () => load()));
     }
+    return false;
   } finally {
-    loading = false;
-    list.setAttribute('aria-busy', 'false');
-    if (watchedRemoval) scheduleRemovalCheck(12000);
+    if (revision === loadRevision) {
+      loading = false;
+      list.setAttribute('aria-busy', 'false');
+      get('workspace').removeAttribute('aria-busy');
+      if (watchedRemoval) scheduleRemovalCheck(12000);
+    }
   }
 }
+
+async function selectBatch(id) {
+  const url = historyURL(id, location.href);
+  if (id === batchId && batchLoaded) { changeCollection('pending'); return true; }
+  navigationRevision++;
+  history.pushState(null, '', url);
+  const selected = await load(false,false,id);
+  if (selected) {
+    get('list').scrollTop = 0;
+    if (mobile.matches) window.scrollTo({top:0,behavior:'instant'});
+  }
+  return selected;
+}
+
+const batchHistory = mountBatchHistory({
+  button:get('batch-history-open'), panel:get('batch-history-panel'),
+  list:get('batch-history-list'), status:get('batch-history-status'),
+  latest:get('batch-history-latest'), close:get('batch-history-close'), select:selectBatch, inform,
+});
+get('return-latest').addEventListener('click', event => {
+  if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  selectBatch('');
+});
 
 get('list').addEventListener('keydown', event => {
   const opener = event.target.closest('.card-open');
@@ -1480,7 +1555,9 @@ window.addEventListener('popstate', () => {
   if (!automaticBack) navigationRevision++;
   automaticBack = false;
   const leaving = detailRequested;
+  const requestedBatch = new URLSearchParams(location.search).get('batch') || '';
   readRoute();
+  if (requestedBatch !== batchId) { load(false,false,requestedBatch); return; }
   render();
   if (mobile.matches && leaving && !detailRequested) {
     focusList(history.state?.picksFocus || selectedId, history.state?.picksScroll || 0, history.state?.picksTop);

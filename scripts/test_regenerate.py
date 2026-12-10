@@ -74,7 +74,7 @@ class RegenerationTests(unittest.TestCase):
         self.mock("regenerate.feedback_rules.fetch_records", return_value=[])
         self.mock("regenerate.feedback_rules.build_rules", return_value={"excluded": []})
         def research(work, *_):
-            work.mkdir()
+            work.mkdir(exist_ok=True)
             (work / "selection.json").write_text("{}", encoding="utf-8")
         self.generate = self.mock("regenerate.research", side_effect=research)
         def step(command, cwd, log, *args, **kwargs):
