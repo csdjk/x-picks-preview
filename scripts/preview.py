@@ -47,7 +47,7 @@ class PreviewSite:
         stage = Path(tempfile.mkdtemp(prefix="edition-", dir=self.root))
         try:
             batch = validate_archive(archive, stage)
-            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "publication-history.js", "selection-history.js", "generation-prompt.js"):
+            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "publication-history.js", "selection-history.js", "generation-prompt.js", "analytics.js", "analytics.css"):
                 shutil.copyfile(PROJECT / "site" / asset, stage / asset)
             embed_media_sizes(stage, validate_manifest(batch))
             # Media names contain their SHA-256, so editions can safely share them.
@@ -83,7 +83,8 @@ class PreviewHandler(SimpleHTTPRequestHandler):
     def _api(self):
         path = urlsplit(self.path).path
         return (path in {"/api/regenerate", "/api/publish", "/api/publish/history",
-                        "/api/selection/history", "/api/selection/batch"}
+                        "/api/selection/history", "/api/selection/batch",
+                        "/api/analytics", "/api/analytics/status", "/api/analytics/reports", "/api/analytics/report"}
                 or path.startswith(("/api/publish/media/", "/api/selection/media/")))
 
     def _authorize(self, write=False):
@@ -126,6 +127,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return
         if self._authorize():
             path = urlsplit(self.path).path
+            if path.startswith("/api/analytics"):
+                from analytics_api import get
+                get(self)
+                return
             if path == "/api/selection/history":
                 self._selection_history_get()
                 return
@@ -158,6 +163,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if not self._authorize(write=True):
             return
         path = urlsplit(self.path).path
+        if path.startswith("/api/analytics"):
+            from analytics_api import post
+            post(self)
+            return
         if path.startswith("/api/selection/"):
             self._json(405, {"message": "选题历史只供查看。"})
             return
@@ -477,7 +486,13 @@ def main():
                 server.publisher = Publisher(PROJECT.parent / "Temp" / "x-picks-publications")
                 print(f"{batch['date']} · {len(batch['items'])} 条 · {archive.name}", flush=True)
                 print(f"http://127.0.0.1:{server.server_port}/", flush=True)
-                server.serve_forever()
+                from analytics_service import Analytics
+                server.analytics = Analytics()
+                server.analytics.start_scheduler()
+                try:
+                    server.serve_forever()
+                finally:
+                    server.analytics.close()
     except KeyboardInterrupt:
         pass
     except (BadZipFile, KeyError, OSError, ValueError) as error:

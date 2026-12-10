@@ -65,7 +65,11 @@ def priority(item, rules):
     key = (item["scope"], topic_key(item["topic"]))
     bump = next((rule["priority_delta"] for rule in rules["topic_preferences"]
                  if (rule["scope"], rule["topic"]) == key), 0)
-    return item["score"] + bump
+    analytics_bump = 0
+    if rules.get("analytics"):
+        from analytics_service import priority_delta
+        analytics_bump = priority_delta(item, rules["analytics"])
+    return item["score"] + bump + analytics_bump
 
 
 def parse_issue(issue):

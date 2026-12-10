@@ -1,3 +1,4 @@
+import {mountAnalytics} from "./analytics.js?v=1";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
 import {mountPublisher} from "./publisher.js?v=4";
 import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=1";
@@ -1571,5 +1572,6 @@ window.addEventListener('storage', event => {
   try { syncFlags(); } catch { return; }
   render();
 });
+mountAnalytics({button: get("analytics-open"), inform});
 refreshPublications();
 load();

@@ -7,8 +7,9 @@
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
   <link rel="stylesheet" href="style.css?v=21">
+  <link rel="stylesheet" href="analytics.css?v=1">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=23"></script>
+  <script type="module" src="app.js?v=24"></script>
   <script type="module" src="regenerate.js?v=2"></script>
 </head>
 <body>
@@ -27,6 +28,7 @@
     <div class="wrap masthead-inner">
       <a class="brand" href="./" aria-label="X 每日选题首页"><span class="brand-mark" aria-hidden="true">𝕏</span>每日选题</a>
       <div class="masthead-actions">
+        <button id="analytics-open" type="button" class="feedback-access">复盘</button>
         <div class="batch-history-access">
           <button id="batch-history-open" type="button" class="feedback-access" aria-expanded="false" aria-controls="batch-history-panel"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-calendar"></use></svg>选题历史</button>
           <section id="batch-history-panel" class="batch-history-panel" role="dialog" aria-label="最近 5 天的选题历史" hidden>

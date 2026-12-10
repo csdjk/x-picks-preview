@@ -328,6 +328,9 @@ def research(work, job, exclusions, rules):
             with closing(sqlite3.connect(work / ledger.name)) as target:
                 source.backup(target)
     save(work / "excluded.json", sorted(exclusions))
+    from analytics_service import selection_context
+    rules = {**rules, "analytics": rules["analytics"] if "analytics" in rules else selection_context()}
+    save(work / "analytics-context.json", rules["analytics"])
     save(work / "feedback-rules.json", rules)
     references = work / ".selection-tools"
     sources = references / "scripts"
@@ -338,7 +341,7 @@ def research(work, job, exclusions, rules):
     for name in ("discover.py", "pool.py", "noon.py", "schedule.py"):
         shutil.copyfile(SKILL / "scripts" / name, sources / name)
     shutil.copyfile(PROJECT / "scripts/generation_prompt.py", sources / "generation_prompt.py")
-    for name in ("batch.py", "visual_review.py", "media_identity.py", "platform_copy.py", "feedback_rules.py", "generation_prompt.py"):
+    for name in ("batch.py", "visual_review.py", "media_identity.py", "platform_copy.py", "feedback_rules.py", "generation_prompt.py", "analytics_service.py"):
         shutil.copyfile(PROJECT / "scripts" / name, project / name)
     ffmpeg = shutil.which("ffmpeg") or "未发现，请用可用的真实素材核验工具"
     ffprobe = shutil.which("ffprobe") or "未发现"
@@ -351,6 +354,7 @@ def research(work, job, exclusions, rules):
             guide = result.stdout or result.stderr
             (references / "ego-browser.md").write_text(guide, encoding="utf-8")
     prompt = f"""重新生成独立一期多平台选题，基础稿分别提供 X 与小红书版本。同日旧批已满也要重新选 {DAILY_TARGET} 条。全程只备稿，不发布、排程、创建 GitHub 发行包或修改项目。
+如果 analytics-context.json 中存在未过期偏好，在候选已经满足全部质量门槛后，优先补充其中表现较好的题材与媒体；这是小幅排序提示，不能降低事实、视觉、来源核验门槛，不能覆盖用户明确反馈、原始提示词或每批50条。不得寻找或读取私有复盘原文、账号指标或报告。
 本次实际工作目录为 {work}，每次执行命令先明确切到该绝对路径。Python 可执行文件为 {python}。
 FFmpeg：{ffmpeg}。ffprobe：{ffprobe}。Ego Browser：{browser}。路径有空格时在 PowerShell 使用 & 和单引号执行。
 技能参考副本为 {references / 'SKILL.md'}；在本次工作目录运行 {sources / 'discover.py'}、{sources / 'pool.py'}，
@@ -667,6 +671,8 @@ class Regenerator:
             with self.db() as db:
                 db.execute("UPDATE jobs SET anchor=? WHERE job_id=?", (base, job_id))
             rules = feedback_rules.build_rules(feedback_rules.fetch_records(WORKSPACE, datetime.now(BEIJING)), datetime.now(BEIJING))
+            from analytics_service import selection_context
+            rules["analytics"] = selection_context()
             banned = set(publication["removed"]) | set(rules["excluded"])
             work = folder / "work"
             save(folder / "rules.json", rules)
