@@ -958,3 +958,38 @@ test('a transient not-ready snapshot after the upload wait keeps observing the s
   assert.equal((await prepareChannels(data(),ctx)).state,'ready');
   assert.equal(reads,2);assert.equal(uploads(page),1);
 });
+
+test('reviewed link-free captions do not append a source URL at native submission',()=>{
+  const input={...data(),text:'GTA 6 的寻宝传闻，保险箱密码731997。',source_in_caption:false};
+  const result=validateChannelsInput(input);
+  assert.equal(result.text,input.text);
+  assert(!result.body.includes(input.source_url));
+  assert.equal(result.source,input.source_url);
+});
+
+test('actual unchecked native originality wording is not mistaken for an unknown declaration',async()=>{
+ const native='<div class="form-item"><div class="label">原创声明</div><label><input type="checkbox">声明后，作品将展示原创标记，有机会获得广告收入。</label></div>';
+ const state=await inspectMarkup(nativeComposer(native));
+ assert.equal(state.original,'no');
+ assert.equal(state.visibility,'platform_default');
+ assert.equal(state.schedule,'immediate');
+ assert.equal((await inspectMarkup(nativeComposer(native.replace('type="checkbox"','type="checkbox" checked')))).original,'yes');
+ const restricted=await inspectMarkup(nativeComposer(native+'<label><input type="radio" checked>仅自己可见</label>'));
+ assert.equal(restricted.visibility,'restricted');
+});
+
+test('native cover entry offscreen after text editing scrolls then verifies the real click point',async()=>{
+ const calls=[];let scrolled=false;
+ const page={
+  async click(){throw Error('Selector matched 1 elements, but none can receive input; <wujie-app> intercepts pointer events');},
+  async evaluate(fn,arg){
+   calls.push(arg.mode);
+   if(arg.mode==='scrollTarget'){scrolled=true;return true;}
+   if(arg.mode==='clickPoint')return scrolled?{x:100,y:200}:null;
+   throw Error('unexpected');
+  },
+  mouse:{click:async(x,y)=>calls.push(['native',x,y])}
+ };
+ await clickChannels(page,CHANNELS_SELECTORS.coverEntry);
+ assert.deepEqual(calls,['clickPoint','scrollTarget','clickPoint',['native',100,200]]);
+});

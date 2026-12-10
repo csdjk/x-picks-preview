@@ -59,7 +59,7 @@ class AnalyticsSelectionTests(unittest.TestCase):
             entry = copy.deepcopy(original["items"][0])
             old = entry["url"]
             new = "https://github.com/fixture/" + scope + "-demo"
-            entry.update(id=scope+"-selection", scope=scope, score=score, url=new)
+            entry.update(id=scope+"-selection", scope=scope, score=score, url=new, publish_url=new)
             entry["body"] = entry["body"].replace(old, new)
             entry["xhs"]["body"] = entry["xhs"]["body"].replace(old, new)
             entry["sources"][0]["url"] = new

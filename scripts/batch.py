@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from platform_copy import validate_xhs
+from copy_policy import (project_resource, with_project_link, validate_publish_body, editorial_text,
+                         validate_core_facts)
 from generation_prompt import AI_ART_KIND, validate_prompt
 
 BEIJING = timezone(timedelta(hours=8))
@@ -142,18 +144,21 @@ def project_repository(candidate):
     return {"url": url, "domain": domain, "stars": candidate.get("stars")}
 
 
-def preferred_project_link(source, candidate, body):
+def preferred_project_link(source, candidate, body, *, modern=False):
     """Keep the reviewed work page for source checks; accept its verified repository in copy."""
     website = source.get("official_website") or candidate.get("official_website")
     if not website:
         return candidate, body
-    require(https(website) and urlsplit(website).hostname.removeprefix("www.") not in
-            {"github.com", "x.com", "twitter.com"}, "official_website 须指向已核实的具体项目官网")
+    require(project_resource(website) and urlsplit(website).hostname.removeprefix("www.") !=
+            "github.com", "official_website 须指向已核实的具体项目官网")
     match = source.get("work_match", candidate.get("work_match"))
     require(isinstance(match, dict) and match.get("work_url") == website,
             "请在 work_match 中核对与该代表帖一致的项目官网")
     repository = project_repository(candidate) if candidate.get("content_kind") != "original_summary" else None
     preferred = repository["url"] if repository else website
+    if modern:
+        return {**candidate, "url": website}, with_project_link(
+            body, preferred, known=(candidate["url"], website, preferred))
     text, separator, last_line = body.rpartition("\n")
     require(separator and last_line in (candidate["url"], website, preferred),
             "正文末行须单列已核实的旧入口、项目官网或上游仓库")
@@ -217,6 +222,10 @@ def validate_manifest(batch):
             fields.add("xhs")
             if isinstance(entry, dict) and "generation_prompt" in entry:
                 fields.add("generation_prompt")
+            # New v7 entries separate the publication link from the verified source.
+            # Previously released v1–v7 archives remain readable and unmodified.
+            if isinstance(entry, dict) and "publish_url" in entry:
+                fields.add("publish_url")
         require(isinstance(entry, dict) and set(entry) == fields, "稿件字段不匹配")
         if version >= 4:
             validate_public_reason(entry["public_reason"])
@@ -231,9 +240,18 @@ def validate_manifest(batch):
         body = entry["body"].splitlines()
         url = entry["url"]
         require(type(entry["original"]) is bool, f"{event} 缺少原创标记")
+        if "publish_url" in entry:
+            publish_url = entry["publish_url"]
+            require(isinstance(publish_url, str) and
+                    (not publish_url or (publish_url == url and project_resource(publish_url))),
+                    f"{event} 的发布链接不是已核实项目入口")
+            validate_publish_body(entry["body"], publish_url)
+            editorial_text(entry["title"])
         if url:
-            require(https(url) and body[-1] == url and any(line.strip() for line in body[:-1]),
-                    f"{event} 的正文末行与官方直达地址不一致")
+            require(https(url), f"{event} 的作品来源地址无效")
+            if "publish_url" not in entry:
+                require(body[-1] == url and any(line.strip() for line in body[:-1]),
+                        f"{event} 的正文末行与官方直达地址不一致")
             if not entry["original"]:
                 require(url not in projects, f"{event} 重复使用官方地址")
                 projects.add(url)
@@ -255,7 +273,14 @@ def validate_manifest(batch):
             validate_repository(entry)
         if version >= 7:
             xhs = validate_xhs(entry["xhs"])
-            if url:
+            if "publish_url" in entry:
+                editorial_text(xhs["title"])
+                literal = (entry.get("generation_prompt") or {}).get("text")
+                validate_publish_body(xhs["body"], entry["publish_url"], literal)
+                if entry.get("repository") and not entry["original"]:
+                    require(entry["publish_url"] == entry["repository"]["url"],
+                            f"{event} 须保留已核实的主项目仓库")
+            elif url:
                 xhs_lines = xhs["body"].splitlines()
                 require(xhs_lines[-1] == url and any(line.strip() for line in xhs_lines[:-1]),
                         f"{event} 的小红书正文末行须使用同一已核实的主链接")
@@ -442,7 +467,7 @@ def previous_items(archive, day):
     return {item["id"]: item for item in prior["items"] if item["id"] not in publication["removed"]}
 
 
-def read_selection(file, workspace, skill, rules=None, previous_archive=None):
+def read_selection(file, workspace, skill, rules=None, previous_archive=None, *, require_copy_review=False):
     sys.path.insert(0, str(skill / "scripts"))
     import noon
     import pool
@@ -477,9 +502,15 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
             candidate = json.loads(row["data"])
             repository = project_repository(candidate)
             body = inside(workspace, source["text"]).read_text(encoding="utf-8-sig").strip()
-            candidate, body = preferred_project_link(source, candidate, body)
+            old_url = candidate["url"]
+            candidate, body = preferred_project_link(source, candidate, body, modern=True)
             check_source_match(candidate, source)
             url = candidate["url"]
+            verified_website = source.get("official_website") or candidate.get("official_website") or ""
+            publish_url = (repository["url"] if repository and candidate.get("content_kind") != pool.ORIGINAL_KIND
+                           else verified_website)
+            known_links = (old_url, url, publish_url)
+            body = with_project_link(body, publish_url, known=known_links)
             media = None
             if "media" in source:
                 review = source["media"]
@@ -539,8 +570,48 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None):
                 if prior.get("media") is not None:
                     prior["media"] = {key: value for key, value in prior["media"].items()
                                       if key != "ai_generated"}
+            # Carry-over review compares the actual body as before; a changed body
+            # still requires renewed visual/editorial review. The new metadata itself
+            # is not part of an older audit.
+            if prior:
+                prior.pop("publish_url", None)
             entry["showcase"] = reviewed_showcase(source, candidate, entry, paths, prior)
-            entry["xhs"] = validate_xhs(source.get("xhs"))
+            entry["publish_url"] = publish_url
+            xhs = validate_xhs(source.get("xhs"))
+            literal = (entry.get("generation_prompt") or {}).get("text")
+            # Accept unlinked new copy and known reviewed sources from older workspaces.
+            # Do not silently replace a different project URL in the supplied draft.
+            xhs_tail = xhs["body"].rsplit("\n", 1)[-1].strip()
+            if publish_url and repository and xhs_tail == old_url and old_url != publish_url:
+                raise ValueError(f"{event} 的小红书正文末行须使用同一已核实的主链接")
+            xhs["body"] = with_project_link(xhs["body"], publish_url,
+                                            known=known_links, literal=literal)
+            entry["xhs"] = validate_xhs(xhs)
+            review = source.get("copy_review")
+            if require_copy_review or review is not None:
+                require(isinstance(review, dict) and set(review) == {"source_url", "source_text", "anchors"},
+                        f"{event} 缺少 copy_review 原文与核心事实核验，请先完整阅读来源再写稿")
+                allowed = {candidate.get("post"), old_url, url, publish_url}
+                require(isinstance(review["source_url"], str) and review["source_url"] in allowed
+                        and (bool(review["source_url"]) or entry["original"]),
+                        f"{event} 的原文核验地址与候选不一致")
+                text = review["source_text"]
+                require(isinstance(text, str) and len(text) <= 25000,
+                        f"{event} 的原文核验文本无效")
+                require(text.strip() or media is not None,
+                        f"{event} 纯文本选题须有可核验的原文事实")
+                # Literal prompts are excluded from the recommendation check.
+                # Fact evidence remains in the private selection workspace.
+                def editorial_body(value):
+                    if publish_url:
+                        value = value.removesuffix("\n\n" + publish_url)
+                    return value.replace(literal, "", 1) if literal else value
+                bodies = {"X": editorial_body(entry["body"]),
+                          "小红书": editorial_body(entry["xhs"]["body"])}
+                try:
+                    validate_core_facts(text, review["anchors"], bodies)
+                except ValueError as error:
+                    raise ValueError(f"{event}: {error}") from error
             if media is not None:
                 ai_generated = source["media"].get("ai_generated")
                 require(type(ai_generated) is bool,
@@ -594,7 +665,8 @@ def main():
     try:
         if args.command == "build":
             rules = json.loads(args.rules.read_text(encoding="utf-8")) if args.rules else None
-            batch, media = read_selection(args.selection, args.workspace.resolve(), args.skill.resolve(), rules, args.previous_archive)
+            batch, media = read_selection(args.selection, args.workspace.resolve(), args.skill.resolve(),
+                                          rules, args.previous_archive, require_copy_review=True)
             create_archive(args.output, batch, media)
         else:
             batch = validate_archive(args.archive, args.site)

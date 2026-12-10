@@ -1376,3 +1376,28 @@ for(const interrupted of ['douyin','kuaishou','bilibili']) {
   assertWaiting(h,outcome);
  });
 }
+
+test('six-platform queue never overlaps delayed upload, clipboard and submission operations',async t=>{
+ const h=await harness(t);usePlatforms(h);
+ let inFlight=0,peak=0;
+ const completed=[];
+ for(const platform of h.data.platforms) {
+  for(const method of ['prepare','publish']) {
+   const original=h.hooks.adapters[platform][method];
+   h.hooks.adapters[platform][method]=async(...args)=>{
+    inFlight++;peak=Math.max(peak,inFlight);
+    try {
+     assert.equal(inFlight,1);
+     await new Promise(resolve=>setTimeout(resolve,7));
+     const out=await original(...args);
+     completed.push(platform+'/'+method);
+     return out;
+    }finally {inFlight--;}
+   };
+  }
+ }
+ const result=await runPublish(h.data,h.hooks);
+ assert.equal(peak,1);
+ assert.deepEqual(completed,h.data.platforms.flatMap(p=>[p+'/prepare',p+'/publish']));
+ assert.deepEqual(Object.values(result.platforms).map(v=>v.state),Array(6).fill('published'));
+});

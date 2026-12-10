@@ -74,7 +74,7 @@ export function validateChannelsInput(data) {
   if(tags.some(v=>!v||/[\s#＃,，]/u.test(v)))throw new Error('视频号话题请使用连续文字，不含空格和标点分隔符。');
   let text=clean(data.text);
   if(!text)throw new Error('请先准备视频号推荐文案。');
-  if(!text.includes(source))text+='\n\n素材来源：'+source;
+  if(data.source_in_caption!==false&&!text.includes(source))text+='\n\n素材来源：'+source;
   const tagText=tags.map(v=>'#'+v).join(' ');
   const body=text+(tagText?'\n\n'+tagText:'');
   if(body.length>1000)throw new Error('视频号正文、出处和话题合计请控制在 1000 字以内。');
@@ -153,6 +153,15 @@ function channelsDOM(request={mode:'inspect'}) {
   if(request.mode==='choice'||request.mode==='waitChoice') {
     const nodes=leafExact(request.text);
     return request.mode==='waitChoice'?nodes.length===1:mark('choice',nodes.length===1?nodes[0]:null);
+  }
+  if(request.mode==='scrollTarget') {
+    const nodes=shown(request.selector);
+    if(nodes.length!==1||!enabled(nodes[0]))return false;
+    // Native fill/paste can scroll the composer to its lower fields. Restore
+    // the requested visible control to the viewport before a native click.
+    if(typeof nodes[0].scrollIntoView!=='function')return false;
+    nodes[0].scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+    return true;
   }
   if(request.mode==='clickPoint') {
     const nodes=shown(request.selector);
@@ -340,7 +349,7 @@ function channelsDOM(request={mode:'inspect'}) {
   const controls=shown('input[type=checkbox],input[type=radio],[role=checkbox],[role=radio],[role=switch]');
   // Native inputs may be visually hidden inside their visible label.
   for(const el of all('input[type=checkbox],input[type=radio]'))if(!controls.includes(el)&&visible(el.closest('label')))controls.push(el);
-  const originals=controls.filter(el=>/声明原创/.test(controlLabel(el)));
+  const originals=controls.filter(el=>/声明原创|声明为原创|声明后[，,]\s*作品将展示原创标记/.test(controlLabel(el)));
   let original=originals.length?originals.some(checked)?'yes':'no':'unknown';
   // The native immediate option is “不定时”. A substring /定时/ would
   // misclassify that checked radio as a scheduled post and stop every draft.
@@ -359,7 +368,9 @@ function channelsDOM(request={mode:'inspect'}) {
   const schedule=scheduled?'scheduled':immediate?'immediate':'unknown';
   const visibilityNodes=shown('[role=combobox],select,.weui-desktop-dropdown__selected,.weui-desktop-dropdown__switch')
     .filter(el=>/公开|所有人可见|仅自己|私密|朋友可见|部分可见/.test(ownText(el)||el.value));
-  const selectedVisibility=visibilityNodes.map(el=>clean(el.value||ownText(el))).join('|');
+  const audienceControls=controls.filter(el=>/^(公开(?:可见)?|所有人可见|仅自己(?:可见)?|私密|朋友可见|部分可见)$/.test(controlLabel(el)));
+  const selectedVisibility=[...visibilityNodes.map(el=>clean(el.value||ownText(el))),
+    ...audienceControls.filter(checked).map(controlLabel)].join('|');
   let visibility=/仅自己|私密|朋友可见|部分可见/.test(selectedVisibility)?'restricted':
     /公开|所有人可见/.test(selectedVisibility)?'public':'unknown';
   // Verified 2026-12-10: this complete desktop video form has video labelling,
@@ -371,7 +382,7 @@ function channelsDOM(request={mode:'inspect'}) {
     ||[...el.childNodes].filter(node=>node.nodeType===3).map(node=>node.textContent).join(''));
   const formLabels=form?[...form.querySelectorAll(':scope > .form-item > .label,:scope > .post-time-wrap > .form-item > .label')]
     .filter(visible).map(labelText):[];
-  const knownLabels=['封面预览','视频描述','短标题','位置','添加到合集','链接','活动','定时发表','视频标注'];
+  const knownLabels=['封面预览','视频描述','短标题','位置','添加到合集','链接','活动','定时发表','视频标注','原创声明','声明原创','原创'];
   const knownForm=isChannels&&location.pathname==='/platform/post/create'&&form&&title&&editor
     &&form.contains(title)&&form.contains(editor)&&submit&&form.contains(submit)
     &&['封面预览','视频描述','短标题','定时发表','视频标注'].every(label=>formLabels.includes(label))
@@ -381,7 +392,7 @@ function channelsDOM(request={mode:'inspect'}) {
     &&[...form.querySelectorAll('.form-btns button')].some(el=>visible(el)&&ownText(el)==='保存草稿');
   const composerVariant=knownForm?'desktop-video-20261210':'';
   if(knownForm&&!originals.length)original='not_requested';
-  if(knownForm&&!visibilityNodes.length)visibility='platform_default';
+  if(knownForm&&!visibilityNodes.length&&!audienceControls.length)visibility='platform_default';
   const nativeChoices=form?[...form.querySelectorAll('.position-display .location-name,.post-album-display .display-text,.link-display-wrap,.activity-display')]
     .filter(visible).map(el=>[el.closest('.form-item')?.querySelector(':scope > .label')?.textContent?.trim()||'',ownText(el)]):[];
   const labelNodes=shown('span,div').filter(el=>!editable(el)&&/^(含AI生成内容|内容为转载)$/.test(ownText(el))
@@ -472,6 +483,10 @@ export async function clickChannels(page,selector,beforeFallback=null) {
     let point;
     try {
       point=await page.evaluate(channelsDOM,{mode:'clickPoint',selector});
+      if(!point) {
+        if(!await page.evaluate(channelsDOM,{mode:'scrollTarget',selector}))throw error;
+        point=await page.evaluate(channelsDOM,{mode:'clickPoint',selector});
+      }
       if(!point||!page.mouse?.click)throw error;
       if(beforeFallback) {
         if(!await beforeFallback())throw new Error('原生点击前草稿发生变化，已停止操作。');

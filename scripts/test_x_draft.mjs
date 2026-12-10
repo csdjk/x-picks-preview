@@ -6,6 +6,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import {createHash} from 'node:crypto';
 import { buildDraft, prepareX, publishX, openWorkspace } from './x_draft.mjs';
+import {sourceMarker} from './task_space.mjs';
 
 function installBrowser(t) {
   const spaces = new Map();
@@ -118,9 +119,10 @@ function installBrowser(t) {
   function data(space, file, key, values = {}) {
     const nonce = (++nextNonce).toString(16).padStart(32, '0');
     space.source.href = 'https://csdjk.github.io/x-picks-preview/?pick=' + key;
-    space.source.title = 'X 每日选题 · ' + nonce;
-    return { text: 'Draft ' + key, draft_key: '2026-12-08/' + key + '/edition', media_file: key + '.mp4',
+    const data = { text: 'Draft ' + key, draft_key: '2026-12-08/' + key + '/edition', media_file: key + '.mp4',
       mime: 'video/mp4', workspace_file: file, source_nonce: nonce, ...values };
+    space.source.title = sourceMarker(nonce,data.source_key || 'draft:edition/'+key,Date.now()+60000);
+    return data;
   }
   return { spaces, uploads, activations, claims, options, addSpace, data };
 }
@@ -292,23 +294,17 @@ test('missing, ambiguous, forged, expired and busy sources fail closed', async t
   home.source.title = '';
   await assert.rejects(buildDraft(stale), /没有找到/);
   assert.equal(browser.claims.length, 0);
-  for (const url of [
-    'https://csdjk.github.io.evil.example/x-picks-preview/',
-    'https://user@csdjk.github.io/x-picks-preview/',
-    'https://csdjk.github.io/another-project/',
-    'https://csdjk.github.io/x-picks-preview/index.html?pick=different',
-    'http://127.0.0.1:18742/?pick=a'
-  ]) {
-    const data = browser.data(home, file, 'a');
-    home.source.href = url;
-    await assert.rejects(buildDraft(data), /核对/);
-    assert.equal(home.pages.length, 1);
-  }
+  const forged = browser.data(home,file,'a');
+  home.source.title = sourceMarker(forged.source_nonce,'draft:edition/different',Date.now()+60000);
+  await assert.rejects(buildDraft(forged), /请求不符/);
+  const expired=browser.data(home,file,'a');
+  home.source.title=sourceMarker(expired.source_nonce,'draft:edition/a',Date.now()-1);
+  await assert.rejects(buildDraft(expired), /过期/);
   home.ownership = 'agent';
   await assert.rejects(buildDraft(browser.data(home, file, 'a')), /其他任务/);
   home.ownership = 'user';
-  home.protected = true;
-  await assert.rejects(buildDraft(browser.data(home, file, 'a')), /暂未允许/);
+  home.profileId = '';
+  await assert.rejects(buildDraft(browser.data(home, file, 'a')), /浏览器账号/);
   assert.equal(browser.spaces.size, 2);
   assert.equal(home.pages.length, 1);
   assert.deepEqual(browser.uploads, []);
@@ -343,81 +339,46 @@ test('bound publishing marker keeps the original intent when the reader switches
   assert.equal(home.pages.length, 1);
   assert.equal(dedicated.pages[0].body, 'Original action for original');
   assert.equal(home.source.href, 'https://csdjk.github.io/x-picks-preview/index.html?pick=next-pick');
-  assert.equal(home.source.title, 'X 每日选题');
-  assert.equal(home.source.window.__xPicksSource, undefined);
+  assert.match(home.source.title,/^X 每日选题 · /);
+  assert.equal(home.ownership,'user');
   const saved = JSON.parse(await readFile(file, 'utf8'));
   const item = Object.values(saved.taskSpaces)[0];
   assert.equal(item.drafts[data.draft_key].target, dedicated.pages[0].targetId);
   assert.equal(Object.keys(item.drafts).length, 1);
-  assert.deepEqual(browser.claims, [home.id]);
+  assert.deepEqual(browser.claims, []);
   assert.deepEqual(browser.uploads, []);
-
-  // A copied title cannot replay a consumed marker or create another draft.
-  home.source.title = 'X 每日选题 · ' + data.source_nonce;
-  await assert.rejects(buildDraft(data), /过期/);
-  assert.equal(home.pages.length, 1);
+  assert.equal(saved.sourceClaims[data.source_nonce].key,data.source_key);
+  await assert.rejects(buildDraft(data), /已使用|过期/);
+  assert.equal(home.pages.length,1);
   assert.equal(dedicated.pages[0].body, data.text);
 });
 
-test('local managed source tab can verify its marker after the visible pick changes', async t => {
-  const browser = installBrowser(t);
-  const file = await localFile(t);
+test('metadata read can verify the binding after visible pick changes without claiming the tab', async t => {
+  const browser = installBrowser(t), file = await localFile(t);
   const home = browser.addSpace('Local Space', 'user');
   const data = markedPublish(browser, home, file, 'original');
-  home.source.managed = true;
   home.source.href = 'http://127.0.0.1:18741/?pick=another-pick';
   const opened = await openWorkspace(data);
-  assert.equal(opened.state.id, home.id);
-  assert.equal(home.source.title, 'X 每日选题');
-  assert.equal(home.source.window.__xPicksSource, undefined);
-  assert.equal(home.pages.length, 1, 'Verifying the source cannot open a page');
-  await opened.task.handOff();
+  assert.equal(opened.state.id,home.id);
+  assert.equal(home.ownership,'user');
+  assert.deepEqual(browser.claims,[]);
+  assert.equal(home.pages.length,1);
+  assert.match(home.source.title,/^X 每日选题 · /);
 });
-
-test('missing, expired or mismatched DOM markers cannot prepare or persist a draft', async t => {
-  const browser = installBrowser(t);
-  const file = await localFile(t);
-  const home = browser.addSpace('Source Space', 'user');
-  for (const variant of ['missing', 'expired', 'wrong-key', 'wrong-nonce', 'missing-expiry']) {
-    const data = markedPublish(browser, home, file, 'original');
-    const marker = home.source.window.__xPicksSource;
-    if (variant === 'missing') delete home.source.window.__xPicksSource;
-    if (variant === 'expired') marker.expires = Date.now() - 1;
-    if (variant === 'wrong-key') marker.key = 'publish:2026-12-08T08:00:00+08:00/different';
-    if (variant === 'wrong-nonce') marker.nonce = 'f'.repeat(32);
-    if (variant === 'missing-expiry') delete marker.expires;
-    const title = home.source.title;
-    await assert.rejects(buildDraft(data), /过期/, variant);
-    assert.equal(home.pages.length, 1, variant + ' must not create a composer');
-    assert.equal(home.source.title, title, variant + ' must not consume another action');
-    assert.equal(home.ownership, 'agentDelegatedToUser');
+test('expired and mismatched metadata bindings cannot prepare or persist a draft', async t => {
+  const browser=installBrowser(t),file=await localFile(t),home=browser.addSpace('Source Space','user');
+  for(const variant of ['expired','wrong-key','future-expiry','legacy']) {
+    const data=markedPublish(browser,home,file,'original');
+    home.source.title=variant==='legacy'?'X 每日选题 · '+data.source_nonce:
+      sourceMarker(data.source_nonce,variant==='wrong-key'?'publish:wrong':data.source_key,
+        Date.now()+(variant==='expired'?-1:variant==='future-expiry'?120000:60000));
+    await assert.rejects(buildDraft(data), /过期|请求不符|没有找到/,variant);
+    assert.equal(home.pages.length,1);
+    assert.equal(home.ownership,'user');
   }
-  assert.deepEqual(browser.uploads, []);
-  assert.deepEqual(browser.activations, []);
-  await assert.rejects(readFile(file), {code: 'ENOENT'});
-});
-
-test('a valid DOM marker cannot authorize a foreign origin or a different application path', async t => {
-  const browser = installBrowser(t);
-  const file = await localFile(t);
-  const home = browser.addSpace('Source Space', 'user');
-  for (const url of [
-    'https://evil.example/x-picks-preview/',
-    'https://csdjk.github.io.evil.example/x-picks-preview/',
-    'https://user@csdjk.github.io/x-picks-preview/',
-    'https://csdjk.github.io/another-project/?pick=original',
-    'http://127.0.0.1:18742/?pick=original',
-    'http://localhost:18741/not-the-workbench/'
-  ]) {
-    const data = markedPublish(browser, home, file, 'original');
-    home.source.href = url;
-    const marker = home.source.window.__xPicksSource;
-    await assert.rejects(buildDraft(data), /核对/, url);
-    assert.equal(home.pages.length, 1, url);
-    assert.equal(home.source.window.__xPicksSource, marker, 'The foreign page marker must remain untouched');
-  }
-  assert.deepEqual(browser.uploads, []);
-  assert.deepEqual(browser.activations, []);
+  assert.deepEqual(browser.claims,[]);
+  assert.deepEqual(browser.uploads,[]);
+  await assert.rejects(readFile(file),{code:'ENOENT'});
 });
 
 test('ambiguous marked sources fail closed both across Spaces and within one Space', async t => {
@@ -439,11 +400,11 @@ test('ambiguous marked sources fail closed both across Spaces and within one Spa
   duplicate.href = home.source.href;
   duplicate.title = home.source.title;
   duplicate.window.__xPicksSource = structuredClone(home.source.window.__xPicksSource);
-  await assert.rejects(buildDraft(data), /核对/);
+  await assert.rejects(buildDraft(data), /唯一/);
   assert.equal(home.pages.length, 2, 'No composer may be added after an ambiguous source');
   assert.ok(home.source.window.__xPicksSource);
   assert.ok(duplicate.window.__xPicksSource);
-  assert.equal(home.ownership, 'agentDelegatedToUser');
+  assert.equal(home.ownership, 'user');
   assert.deepEqual(browser.uploads, []);
 });
 

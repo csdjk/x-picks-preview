@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock
 
 from publisher import Publisher, media_for_job
-from x_imports import XImports, prior_event
+from x_imports import XImports, prior_event, imported_entry
 from preview import PreviewHandler
 
 ID = "2130387363301879969"
@@ -101,6 +101,23 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(duplicate["edition"], first["edition"])
         self.assertEqual(self.wait()["state"], "ready")
         self.generate.assert_called_once()
+
+    def test_regenerate_creates_new_edition_and_preserves_previous_copy_and_identity(self):
+        self.imports.resolve = lambda ident: "stable-original-event"
+        old = self.wait()
+        self.imports.resolve = lambda ident: "different-daily-event"
+        self.generate.side_effect = lambda p: {**generate(p), "body":"新版正文", "publish_url":""}
+        pending = self.imports.start(URL, regenerate=True)
+        self.assertNotEqual(old["edition"],pending["edition"])
+        new = self.wait()
+        self.assertEqual(new["entry"]["id"],old["entry"]["id"])
+        self.assertEqual(new["entry"]["body"],"新版正文")
+        historical = imported_entry(self.root,old["entry"]["id"],old["edition"])
+        self.assertEqual(historical[1]["body"],old["entry"]["body"])
+        self.assertEqual(self.publish.status(old["edition"],old["entry"]["id"])["copy"]["x"]["body"],old["entry"]["body"])
+        self.assertEqual(self.publish.status(new["edition"],new["entry"]["id"])["copy"]["x"]["body"],"新版正文")
+        self.assertEqual(self.generate.call_count,2)
+        self.run_local.assert_not_called()
 
     def test_real_media_path_and_tamper_check(self):
         job = self.wait()

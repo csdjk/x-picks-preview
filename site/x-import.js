@@ -85,11 +85,11 @@ export function mountXImport({select, changed, dismiss, inform, fetcher = (...ar
   const entries = () => sorted().filter(job => job.state === 'ready').map(job => job.entry);
   const jobFor = entry => [...jobs.values()].find(job => job.entry && job.entry === entry);
 
-  async function request(id, url) {
+  async function request(id, url, regenerate = false) {
     const path = new URL(endpoint);
     if (id) path.searchParams.set('id', id);
     const options = {cache:'no-store', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(15000)};
-    if (url) Object.assign(options, {method:'POST', body:JSON.stringify({url}),
+    if (url) Object.assign(options, {method:'POST', body:JSON.stringify(regenerate ? {url, regenerate:true} : {url}),
       headers:{'Content-Type':'application/json','X-X-Picks-Action':'x-import'}});
     let response, data;
     try {
@@ -116,7 +116,18 @@ export function mountXImport({select, changed, dismiss, inform, fetcher = (...ar
     action.textContent = ready ? '查看' : busy(job) ? '处理中' : '重试';
     el.disabled = busy(job) || sending;
     el.append(title,meta,action);
-    return el;
+    if (!ready) return el;
+    const group = document.createElement('div');
+    group.className = 'x-import-row';
+    const remake = document.createElement('button');
+    remake.type = 'button';
+    remake.className = 'x-import-remake';
+    remake.dataset.regenerate = job.id;
+    remake.disabled = sending;
+    remake.textContent = '重新转稿';
+    remake.title = '生成新版文案，保留旧稿、已发布记录和防重复发布保护';
+    group.append(el, remake);
+    return group;
   }
 
   function draw() {
@@ -193,7 +204,7 @@ export function mountXImport({select, changed, dismiss, inform, fetcher = (...ar
     }
   }
 
-  async function send(text) {
+  async function send(text, regenerate = false) {
     if (sending) return;
     let url;
     try { url = postLink(text); }
@@ -206,7 +217,7 @@ export function mountXImport({select, changed, dismiss, inform, fetcher = (...ar
     input.value = url;
     draw();
     try {
-      const job = await request('',url);
+      const job = await request('',url,regenerate);
       if (dialog.open) target = job.id;
       update([job]);
     } catch (failure) { error = failure.message; }
@@ -236,6 +247,8 @@ export function mountXImport({select, changed, dismiss, inform, fetcher = (...ar
   node('form').addEventListener('submit', event => { event.preventDefault(); void send(input.value); });
   node('refresh').addEventListener('click', () => refresh(target && !jobs.has(target) ? target : ''));
   list.addEventListener('click', event => {
+    const remake = jobs.get(event.target.closest('button[data-regenerate]')?.dataset.regenerate);
+    if (remake?.state === 'ready') { void send(remake.url,true); return; }
     const job = jobs.get(event.target.closest('button[data-job]')?.dataset.job);
     if (job?.state === 'ready') activate(job);
     else if (job?.state === 'error') void send(job.url);

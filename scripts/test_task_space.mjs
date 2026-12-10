@@ -3,7 +3,7 @@ import fs, {mkdtemp, readFile, writeFile, rm, mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {openTaskWorkspace, saveTaskWorkspace, saveSourceWorkspace, finishTaskWorkspace, cleanupTaskWorkspace, hasTaskControl, hasPendingDrafts} from './task_space.mjs';
+import {sourceMarker, openTaskWorkspace, saveTaskWorkspace, saveSourceWorkspace, finishTaskWorkspace, cleanupTaskWorkspace, hasTaskControl, hasPendingDrafts} from './task_space.mjs';
 
 async function fixture(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'xpicks-lifecycle-'));
@@ -63,7 +63,7 @@ async function fixture(t) {
   }
   function data(key = 'pick') {
     const source_nonce = (++nonce).toString(16).padStart(32, '0');
-    source.pages[0].title = 'X 每日选题 · ' + source_nonce;
+    source.pages[0].title = sourceMarker(source_nonce,'draft:edition/'+key,Date.now()+60000);
     source.pages[0].url = 'https://csdjk.github.io/x-picks-preview/?pick=' + key;
     return {workspace_file: filename, draft_key: '2026-12-10/' + key + '/edition', source_nonce};
   }
@@ -77,10 +77,9 @@ test('confirmed completion closes only its dedicated Space and retains local dra
   const data = f.data(), {task, state} = await openTaskWorkspace(data);
   assert.notEqual(state.id, f.source.id);
   assert.notEqual(state.id, f.other.id);
-  assert.equal(f.source.ownership, 'agentDelegatedToUser');
+  assert.equal(f.source.ownership, 'user');
   assert.deepEqual(f.source.pages[1], sourcePages[1]);
-  assert.ok(f.calls.findIndex(call => call[0] === 'handoff' && call[1] === f.source.id)
-    < f.calls.findIndex(call => call[0] === 'taskSpace'));
+  assert.equal(f.calls.some(call => call[1] === f.source.id && ['claim','takeover','handoff','taskSpace'].includes(call[0])),false);
   assert.equal(await hasTaskControl(state), true);
   state.drafts[data.draft_key + '/x'] = {target: 'prepared-tab', ready: true, expected_text: 'Text\n\nLink',
     media_file: 'C:\\media\\video.mp4', submission_started: true, published: true};
@@ -105,6 +104,8 @@ test('50 completed jobs leave no temporary Spaces or tabs in the source', async 
   }
   assert.deepEqual([...f.spaces.keys()], [f.source.id, f.other.id]);
   assert.equal(f.source.pages.length, 2);
+  assert.equal(f.source.ownership,'user');
+  assert.equal(f.calls.some(c=>c[1]===f.source.id),false);
   assert.equal(Object.keys((await f.read()).taskSpaces).length, 50);
 });
 
@@ -395,7 +396,7 @@ test('a previous job Space used as the new source is preserved and never reused 
   const data = f.data();
   f.source.pages[0].title = 'Original unrelated tool page';
   const sourceNow = f.spaces.get(first.state.id);
-  sourceNow.pages.push({title: 'X 每日选题 · ' + data.source_nonce,
+  sourceNow.pages.push({title: sourceMarker(data.source_nonce,'draft:edition/pick',Date.now()+60000),
     url: 'https://csdjk.github.io/x-picks-preview/?pick=pick', openedBy: 'user'});
   const next = await openTaskWorkspace(data);
   assert.notEqual(next.state.id, sourceNow.id);

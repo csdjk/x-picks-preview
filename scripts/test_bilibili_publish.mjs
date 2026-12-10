@@ -748,3 +748,45 @@ test('platform verification and ordinary Bilibili submit errors remain local unc
   assert.equal(ctx.draft.submission_started,true);assert.equal(submissions(ctx.page),1);
  }
 });
+
+test('modern link-free approved copy preserves native repost declaration without adding an unapproved URL',async()=>{
+ const page=new NativePage(),input={...data(),source_in_caption:false},{ctx}=context(page);
+ const result=await prepareBilibili(input,ctx);
+ assert.equal(result.state,'ready',result.message);
+ assert.equal(page.state.statement,'内容为转载');
+ assert.equal(page.state.text,input.text);
+ assert.equal(page.state.text.includes(input.source_url),false);
+ assert.equal(submissions(page),0);
+});
+
+test('actual Bilibili initial default 内容无需标注 is safely replaced by the approved statement',async()=>{
+ for(const ai of [false,true]){
+  const page=new NativePage(),input={...nativeData(),ai_generated:ai},{ctx}=context(page);
+  page.nativeAfterUpload={statement:'内容无需标注',copyright:''};
+  const result=await prepareBilibili(input,ctx);
+  assert.equal(result.state,'ready',result.message);
+  assert.equal(page.state.statement,ai?'含AI生成内容':'内容为转载');
+  assert.equal(submissions(page),0);
+ }
+ const page=new NativePage(),{ctx}=context(page);
+ page.nativeAfterUpload={statement:'内容无需标注',copyright:'',editRevision:1};
+ assert.equal((await prepareBilibili(nativeData(),ctx)).state,'user_editing');
+ assert.equal(submissions(page),0);
+});
+
+test('Bilibili waits for both native cover canvases instead of rejecting an initializing dialog',async()=>{
+ const page=new NativeCoverPage(),{ctx}=context(page);
+ const click=page.click.bind(page);
+ page.click=async selector=>{
+  await click(selector);
+  if(selector==='[data-xpicks-bilibili-choice="true"]'&&['封面设置','添加封面'].includes(page.pending))page.preview=[];
+ };
+ const wait=page.waitForFunction.bind(page);
+ page.waitForFunction=async(fn,arg,options)=>{
+  if(String(fn).includes('return canvases.length===2'))page.preview=['before-a','before-b'];
+  return wait(fn,arg,options);
+ };
+ const result=await prepareBilibili(nativeCoverData(),ctx);
+ assert.equal(result.state,'ready',result.message);
+ assert.equal(page.coverUploads,1);assert.equal(page.coverSaves,1);assert.equal(submissions(page),0);
+});

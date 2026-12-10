@@ -156,3 +156,24 @@ test('failed import retries its own URL, closing the dialog keeps results withou
   assert.deepEqual(selected,[id]);
   assert.equal(posts.length,1);
 });
+
+test('reconvert is explicit, sends only import action, then opens a distinct edition',async t=>{
+  setup(t);
+  const newer={...job,edition:'2026-12-10T19:20:00+08:00',entry:{...job.entry,body:'新版文案',publish_url:''}};
+  const posts=[],selected=[];
+  const importer=mountXImport({select:record=>selected.push(record.edition),changed(){},inform(){},dismiss(){},
+    fetcher:async (url,options)=>{
+      if(options.method==='POST'){
+        posts.push(JSON.parse(options.body));
+        assert.equal(options.headers['X-X-Picks-Action'],'x-import');
+        return json(newer);
+      }
+      return json({items:[job]});
+    }});
+  importer.open();await tick();
+  const button=get('items').querySelector('[data-regenerate]');
+  assert.equal(button.textContent,'重新转稿');
+  button.click();await tick();
+  assert.deepEqual(posts,[{url:link,regenerate:true}]);
+  assert.deepEqual(selected,[newer.edition]);
+});

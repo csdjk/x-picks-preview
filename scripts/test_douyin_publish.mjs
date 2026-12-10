@@ -623,3 +623,19 @@ test('platform verification and ordinary submit errors do not block independent 
     assert.equal(clicks(ctx.page),1);
   }
 });
+
+test('native title completion ignores only empty unnamed transient fields, not a changed setting',async()=>{
+ const {ctx}=context();
+ const p=ctx.page;
+ const baseline=JSON.stringify(['', [['radio','public',true,'公开']], [['设置','原值']], []]);
+ p.state.settingsSignature=baseline;
+ p.afterFill=()=>{p.state.settingsSignature=JSON.stringify(['',[['radio','public',true,'公开']],[['',''],['设置','原值']],[]]);};
+ const result=await prepare(input(),ctx);
+ assert.equal(result.state,'ready',result.message);
+ assert.equal(p.actions.filter(a=>a==='fill').length,1);
+ const other=context();
+ other.ctx.page.state.settingsSignature=baseline;
+ other.ctx.page.afterFill=()=>{other.ctx.page.state.settingsSignature=JSON.stringify(['',[['radio','public',true,'公开']],[['设置','用户改动']],[]]);};
+ assert.equal((await prepare(input(),other.ctx)).state,'user_editing');
+ assert.equal(other.ctx.draft.submission_started,undefined);
+});

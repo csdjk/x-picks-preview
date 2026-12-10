@@ -62,7 +62,7 @@ class PlatformBatchTests(unittest.TestCase):
             "visual_review": {"kind": "artwork", "hook": REASON["difference"]},
         }
 
-    def build(self, source=None, previous=None):
+    def build(self, source=None, previous=None, *, require_copy_review=False):
         source = copy.deepcopy(self.source if source is None else source)
         selected = self.root / "selection.json"
         selected.write_text(json.dumps({
@@ -77,7 +77,8 @@ class PlatformBatchTests(unittest.TestCase):
         with patch.dict(sys.modules, {"pool": pool, "noon": noon}), \
              patch.object(sys, "path", list(sys.path)), \
              patch.object(batch, "previous_items", return_value=copy.deepcopy(previous or {})):
-            return batch.read_selection(selected, self.root, self.root / "test-skill")
+            return batch.read_selection(selected, self.root, self.root / "test-skill",
+                                        require_copy_review=require_copy_review)
 
     def test_v7_exports_independent_copy_and_preserves_verified_upstream(self):
         document, files = self.build()
@@ -97,6 +98,43 @@ class PlatformBatchTests(unittest.TestCase):
         archive = self.root / "new-batch.zip"
         batch.create_archive(archive, document, files)
         self.assertEqual(batch.validate_archive(archive), document)
+
+    def test_new_x_source_keeps_provenance_but_removes_social_link_and_requires_facts(self):
+        # The source is an X post, not a verified project home.
+        self.candidate.pop("github_repo")
+        self.candidate.pop("stars")
+        self.candidate["url"] = POST
+        self.candidate["work_match"]["work_url"] = POST
+        self.candidate["work_match"]["basis"] = "同一原帖的正文和附件。"
+        text = "GTA 6! A beached yacht hides a $2,000,000 watch. Safe Code: 731997"
+        caption = "GTA 6的搁浅游艇中藏有价值200万美元的手表。\n\n保险箱密码731997。"
+        source = copy.deepcopy(self.source)
+        source["title"] = "GTA 6游艇寻宝"
+        source["xhs"] = {"title":"GTA 6游艇寻宝", "body":caption+"\n\n"+POST, "tags":["游戏"]}
+        (self.root / "body.txt").write_text(caption+"\n\n"+POST, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"copy_review"):
+            self.build(source,require_copy_review=True)
+        source["copy_review"] = {"source_url":POST,"source_text":text,
+            "anchors":[{"source":"A beached yacht hides a $2,000,000 watch.","terms":["游艇","手表"]}]}
+        entry = self.build(source,require_copy_review=True)[0]["items"][0]
+        self.assertEqual(entry["url"],POST)
+        self.assertEqual(entry["publish_url"],"")
+        self.assertEqual(entry["body"],caption)
+        self.assertEqual(entry["xhs"]["body"],caption)
+        self.assertNotIn("copy_review",entry)
+        from platform_copy import default_copy, PLATFORM_ORDER
+        for part in default_copy(entry,PLATFORM_ORDER).values():
+            self.assertIn("731997",part["body"])
+            self.assertNotIn(POST,part["body"])
+        for missing in ("GTA 6","200万","731997","手表"):
+            changed=copy.deepcopy(source)
+            changed["xhs"]["body"]=caption.replace(missing,"")
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                self.build(changed,require_copy_review=True)
+        wrong=copy.deepcopy(source)
+        wrong["xhs"]["body"]="原帖称"+caption
+        with self.assertRaises(ValueError):
+            self.build(wrong,require_copy_review=True)
 
     def test_ai_flag_is_explicit_boolean_and_never_inferred_from_scope(self):
         for value in (True, False):
@@ -132,6 +170,7 @@ class PlatformBatchTests(unittest.TestCase):
         legacy["version"] = 6
         entry = legacy["items"][0]
         entry.pop("xhs")
+        entry.pop("publish_url")
         entry["media"].pop("ai_generated")
         archive = self.root / "legacy-v6.zip"
         batch.create_archive(archive, legacy, files)
@@ -197,6 +236,7 @@ class PlatformBatchTests(unittest.TestCase):
             entry = copy.deepcopy(source)
             entry["id"] = "hand-" + str(i)
             entry["url"] = REPOSITORY + "-" + str(i)
+            entry["publish_url"] = entry["url"]
             entry["body"] = entry["body"].replace(REPOSITORY, entry["url"])
             entry["xhs"]["body"] = entry["xhs"]["body"].replace(REPOSITORY, entry["url"])
             entry["sources"][0]["url"] = entry["url"]

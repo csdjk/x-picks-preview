@@ -185,6 +185,18 @@ export function compactCoverSignature(value) {
   } catch { return value; }
 }
 const sameCover = (a,b) => compactCoverSignature(a) === compactCoverSignature(b);
+function comparableSettings(value) {
+  try {
+    const parts=JSON.parse(value);
+    if(!Array.isArray(parts)||parts.length!==4||!parts.slice(1).every(Array.isArray))return value;
+    const [declaration,checks,values,selections]=parts;
+    const sorted=rows=>[...rows].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    return JSON.stringify([declaration,sorted(checks),
+      sorted(values.filter(row=>!Array.isArray(row)||row.length!==2||row[0]||row[1])),
+      sorted(selections)]);
+  }catch{return value;}
+}
+const sameSettings=(a,b)=>comparableSettings(a)===comparableSettings(b);
 
 export async function checkpoint(ctx, config, state) {
   const record = ctx.draft[config.key];
@@ -204,7 +216,7 @@ export function unchanged(state, draft, config, strict = true) {
     && state.title === (x.last_title ?? '') && state.text === (x.last_text ?? '')
     && (!strict || state.mediaSignature === (x.media_signature ?? '')
       && sameCover(state.coverSignature, x.cover_signature ?? '')
-      && state.settingsSignature === (x.settings_signature ?? ''));
+      && sameSettings(state.settingsSignature,x.settings_signature ?? ''));
 }
 
 function stableSettings(value) {
@@ -220,11 +232,12 @@ function unchangedFields(state, draft, config, allowed = []) {
   if (!x || state.token !== draft.token) return false;
   return [['title','last_title'],['text','last_text'],['mediaSignature','media_signature'],
     ['coverSignature','cover_signature'],['settingsSignature','settings_signature']]
-    .every(([field, saved]) => allowed.includes(field) || (field === 'coverSignature' ? sameCover(state[field], x[saved]) : state[field] === x[saved]));
+    .every(([field, saved]) => allowed.includes(field) || (field === 'coverSignature' ? sameCover(state[field], x[saved])
+      : field === 'settingsSignature' ? sameSettings(state[field],x[saved]) : state[field] === x[saved]));
 }
 function sameSnapshot(a, b) {
   return ['token','title','text','mediaSignature','coverSignature','settingsSignature','mediaReady','submitEnabled','settingsSafe']
-    .every(key => key === 'coverSignature' ? sameCover(a[key],b[key]) : a[key] === b[key]);
+    .every(key => key === 'coverSignature' ? sameCover(a[key],b[key]) : key === 'settingsSignature' ? sameSettings(a[key],b[key]) : a[key] === b[key]);
 }
 
 export async function markExact(page, selector, label, marker) {
@@ -266,6 +279,20 @@ async function waitForNativeState(page, config, waiting, timeout = 10000) {
   return waiting.kind === 'initialMedia' ? {...state,initialMediaStable:completed} : state;
 }
 
+async function settleOwnedMutation(ctx,config,state,allowed) {
+  if(unchangedFields(state,ctx.draft,config,allowed))return state;
+  // Do not retry input, change settings, or clear a draft. Re-read only a
+  // bounded number of times while the same editor still belongs to us.
+  if(state.token!==ctx.draft.token||blockedResult(state,config)||state.errors.length)return state;
+  for(let i=0;i<3;i++) {
+    const next=await inspectVideo(ctx.page,config);
+    if(next.token!==ctx.draft.token||blockedResult(next,config)||next.errors.length)return next;
+    state=next;
+    if(unchangedFields(state,ctx.draft,config,allowed))break;
+  }
+  return state;
+}
+
 function clearPending(record) {
   record.operation_pending = '';
   delete record.operation_expected;
@@ -286,10 +313,11 @@ async function reconcilePending(input, ctx, config, state) {
   const expected = kind === 'title' ? input.title : kind === 'body' ? input.text : input.tags[index] ? '#' + input.tags[index] : '';
   if (!expected || record.operation_expected !== undefined && record.operation_expected !== expected
       || kind === 'tag' && record.operation_index !== undefined && record.operation_index !== index
-      || !unchangedFields(state,ctx.draft,config,[field])) return false;
+      || state.token !== ctx.draft.token || blockedResult(state,config)) return false;
   const waiting = kind === 'tag' ? {kind:'tag',before:record.last_text,expected}
     : {kind:'field',field,expected};
   state = await waitForNativeState(ctx.page,config,waiting);
+  state = await settleOwnedMutation(ctx,config,state,[field]);
   const matches = kind === 'tag' ? state.text.startsWith(record.last_text)
     && state.text.slice(record.last_text.length).trim() === expected : state[field] === expected;
   if (blockedResult(state,config) || state.errors.length || !matches
@@ -402,13 +430,13 @@ async function finishDouyinClick(ctx, config, rollback) {
 // The native success toast often disappears as Kuaishou routes to its
 // management page. Match this exact submission, never a tab heading or a
 // similarly titled post. Kuaishou displays a local timestamp to the minute.
-function kuaishouPostReceipt({token, caption, started, waitKey}) {
+function kuaishouPostReceipt({token, caption, started, waitKey, clickedTarget=false}) {
   // Only the wait may end on a toast. confirmSubmission re-reads its key and timestamp.
   if (waitKey && window.__xpicksShortvideoReceipt?.key === waitKey
       && window.__xpicksShortvideoReceipt.success) return true;
   if (location.origin !== 'https://cp.kuaishou.com' || location.pathname !== '/article/manage/video'
-    || new URLSearchParams(location.search).get('from') !== 'publish'
-    || !token || document.documentElement.getAttribute('data-xpicks-kuaishou-token') !== token
+    || (!clickedTarget && (new URLSearchParams(location.search).get('from') !== 'publish'
+      || !token || document.documentElement.getAttribute('data-xpicks-kuaishou-token') !== token))
     || document.querySelector('#work-description-edit[contenteditable="true"]')
     || !Number.isFinite(started) || !caption?.trim()) return false;
   const normalize = value => String(value || '').normalize('NFKC').replace(/[\s\u200b]+/g, '');
@@ -436,12 +464,15 @@ async function confirmSubmission(ctx, config) {
   const fresh = state.isCreator && receipt?.success && receipt.key === draft.submission_receipt_key
     && receipt.observed_at >= started;
   if (!fresh) {
+    const clicked=Date.parse(draft.submission_clicked_at||'');
+    const clickedTarget=!!draft.target&&draft.submission_target===draft.target
+      &&Number.isFinite(clicked)&&clicked>=started;
     if (config.key !== 'kuaishou' || !state.isCreator || state.hasEditor || state.login || state.blocked
         || !draft.submission_started
-        || !draft.submission_receipt_key || !draft.token || state.token !== draft.token) return uncertain();
+        || !draft.submission_receipt_key || !draft.token || (!clickedTarget && state.token !== draft.token)) return uncertain();
     try {
-      if (!await ctx.page.evaluate(kuaishouPostReceipt, {token:draft.token,
-        caption:draft.kuaishou?.last_text, started})) return uncertain();
+      if (!await ctx.page.evaluate(kuaishouPostReceipt, {token:draft.token,clickedTarget,
+        caption:draft.kuaishou?.last_text, started:clickedTarget?clicked:started})) return uncertain();
     } catch (error) { return uncertain(error); }
   }
   draft.published = true; draft.ready = false;
@@ -838,7 +869,10 @@ export function videoAdapter(config, operations = {}) {
         await beginPending(ctx,config,'title',input.title);
         await page.fill(config.selectors.title, input.title);
         state = await waitForNativeState(page,config,{kind:'field',field:'title',expected:input.title});
-        if (state.title !== input.title || !unchangedFields(state, draft, config, ['title'])) return changed(config.name);
+        state = await settleOwnedMutation(ctx,config,state,['title']);
+        if (state.title !== input.title || !unchangedFields(state, draft, config, ['title'])) {
+          return result('user_editing',config.name+'标题填写结果尚未核实，已保留草稿及原操作记录，未重复填写。');
+        }
         record.title_done = true; clearPending(record); await checkpoint(ctx, config, state);
       }
       if (!record.body_done) {
@@ -853,6 +887,7 @@ export function videoAdapter(config, operations = {}) {
           if (!await reconcilePending(input,ctx,config,await inspectVideo(page,config))) return changed(config.name);
         }
         state = await waitForNativeState(page,config,{kind:'field',field:'text',expected:input.text});
+        state = await settleOwnedMutation(ctx,config,state,['text']);
         if (state.text !== input.text || !unchangedFields(state, draft, config, ['text'])) return changed(config.name);
         record.body_done = true; clearPending(record); await checkpoint(ctx, config, state);
       }
@@ -946,9 +981,15 @@ export function videoAdapter(config, operations = {}) {
       clickAttempted = true;
       await page.click(target);
       if (config.key === 'douyin' && config.successOnClick) return await finishDouyinClick(ctx, config, rollbackLock);
+      if(config.key==='kuaishou'&&draft.target) {
+        draft.submission_clicked_at=new Date().toISOString();
+        draft.submission_target=draft.target;
+        await checkpoint(ctx,config);
+      }
       await page.waitForFunction(kuaishouPostReceipt, {waitKey:receiptKey,
         token:config.key === 'kuaishou' ? draft.token : '', caption:draft.kuaishou?.last_text,
-        started:Date.parse(draft.submission_started_at)}, {timeout:30000}).catch(ordinaryTimeout);
+        clickedTarget:!!draft.target&&draft.submission_target===draft.target,
+        started:Date.parse(draft.submission_clicked_at||draft.submission_started_at)}, {timeout:30000}).catch(ordinaryTimeout);
       return confirmSubmission(ctx, config);
     } catch (error) {
       if (!clickAttempted && draft.submission_started) await releaseBeforeClick();

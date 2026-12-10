@@ -77,70 +77,65 @@ export async function saveSourceWorkspace(filename, state) {
   await persistWorkspace(filename, record);
 }
 
-function selectionPage(url, key, boundMarker = false) {
-  try {
-    const source = new URL(url);
-    if (source.username || source.password) return false;
-    const expectedBase = source.origin === 'https://csdjk.github.io' ? '/x-picks-preview/'
-      : ['http://127.0.0.1:18741', 'http://localhost:18741'].includes(source.origin) ? '/' : null;
-    if (!expectedBase || ![expectedBase, expectedBase + 'index.html'].includes(source.pathname)) return false;
-    if (boundMarker) return true; // The short-lived DOM marker below binds the original selection.
-    const selected = source.searchParams.getAll('pick');
-    return !selected.length || (selected.length === 1 && selected[0] === key.split('/')[1]);
-  } catch {
-    return false;
-  }
+// Metadata-only handoff. A short-lived, per-click random nonce is bound to the
+// request key and expiry. No tab enumeration, adoption, activation or control of
+// the reader's Space. listTaskSpaces is the documented read-only API.
+const MARKER_PREFIX = 'X 每日选题 · ';
+function requestSourceKey(data) {
+  if (data.source_key) return data.source_key;
+  const [,event,...edition] = String(data.draft_key || '').split('/');
+  return 'draft:' + edition.join('/') + '/' + event;
 }
-
+export function sourceMarker(nonce,key,expires) {
+  let hash = 2166136261;
+  for (const ch of key) {
+    hash ^= ch.codePointAt(0);
+    hash = Math.imul(hash,16777619) >>> 0;
+  }
+  return MARKER_PREFIX + nonce + ' · ' + expires.toString(36) + ' · ' + hash.toString(16).padStart(8,'0');
+}
 export async function openSourceWorkspace(data) {
   if (typeof data.source_nonce !== 'string' || !/^[a-f0-9]{32}$/.test(data.source_nonce)) {
     throw new Error('请刷新选题页，再从发布入口重试。');
   }
-  const title = 'X 每日选题 · ' + data.source_nonce;
+  const key = requestSourceKey(data);
+  const prefix = MARKER_PREFIX + data.source_nonce + ' · ';
   const deadline = Date.now() + 4000;
-  let source;
+  let source, expires;
   do {
-    const matches = (await listTaskSpaces()).filter(space => space.recentTabTitles?.includes(title));
+    const matches = [];
+    for (const space of await listTaskSpaces()) {
+      for (const title of space.recentTabTitles || []) {
+        if (typeof title !== 'string' || !title.startsWith(prefix)) continue;
+        const match = /^([0-9a-z]{8,12}) · ([a-f0-9]{8})$/.exec(title.slice(prefix.length));
+        const time = match ? parseInt(match[1],36) : 0;
+        if (!match || !Number.isSafeInteger(time) || time <= Date.now()
+            || time > Date.now()+65000 || title !== sourceMarker(data.source_nonce,key,time)) {
+          throw new Error('本次选题操作已过期或与请求不符，请刷新选题页重试。');
+        }
+        matches.push({space,time});
+      }
+    }
     if (matches.length > 1) throw new Error('无法唯一识别本次点击的选题页，请回到该页重试。');
-    if (matches.length) { source = matches[0]; break; }
+    if (matches.length) {source=matches[0].space;expires=matches[0].time;break;}
     await sleep(180);
   } while (Date.now() < deadline);
-  if (!source) throw new Error('没有找到发起点击的 Ego 选题页。请回到选题页重试，或使用 X 网页版。');
-
+  if (!source) throw new Error('没有找到有效的选题页发布标记，请刷新页面后重试。');
+  if (!['user','agentDelegatedToUser'].includes(source.ownership)) throw new Error('选题页所在空间正由其他任务使用，请稍后重试。');
+  if (typeof source.profileId !== 'string' || !source.profileId.trim()
+      || source.id == null) throw new Error('无法核实选题页的浏览器账号，请在 Ego 中重试。');
   const record = await readWorkspace(data.workspace_file);
-  const previous = record.sourceSpaces?.[source.id];
-  const known = previous && previous.profileId === source.profileId;
-  let task;
-  try {
-    if (source.ownership === 'user') task = await claimTaskSpace(source.id);
-    else if (source.ownership === 'agentDelegatedToUser') task = await takeOverTaskSpace(source.id);
-    else throw new Error('选题页所在空间正由其他任务使用，请稍后重试。');
-  } catch (error) {
-    if (error instanceof Error && /[\u3400-\u9fff]/u.test(error.message)) throw error;
-    throw new Error('Ego 暂未允许操作选题页所在空间，可使用 X 网页版。', {cause: error});
+  const consumed = record.sourceClaims?.[data.source_nonce];
+  if (consumed && (consumed.key !== key || consumed.expires >= expires)) {
+    throw new Error('本次选题操作已使用或过期，请重新点击。');
   }
-  try {
-    const matches = (await task.tabs()).filter(tab => tab.title === title && selectionPage(tab.url, data.draft_key, Boolean(data.source_key)));
-    if (matches.length !== 1) throw new Error('无法核对发起点击的选题页和版本，请从原选题页重试。');
-    if (data.source_key) {
-      const sourceTab = matches[0];
-      const sourcePage = sourceTab.label ? task.page(sourceTab.label) : await task.adopt(sourceTab.page);
-      const bound = await sourcePage.evaluate(({nonce, key}) => {
-        const marker = window.__xPicksSource;
-        if (!marker || marker.nonce !== nonce || marker.key !== key || !(marker.expires > Date.now())) return false;
-        if (document.title === 'X 每日选题 · ' + nonce) document.title = marker.title || 'X 每日选题';
-        delete window.__xPicksSource;
-        return true;
-      }, {nonce: data.source_nonce, key: data.source_key});
-      if (!bound) throw new Error('本次选题操作已过期，请在原页面重试。');
-    }
-    return { task, state: { id: source.id, profileId: source.profileId, record, drafts: known ? previous.drafts || {} : {} } };
-  } catch (error) {
-    try { await task.handOff(); } catch {}
-    throw error;
-  }
+  record.sourceClaims = Object.fromEntries(Object.entries(record.sourceClaims || {})
+    .filter(([,item]) => item?.expires > Date.now()));
+  record.sourceClaims[data.source_nonce] = {key,expires};
+  const previous=record.sourceSpaces?.[source.id];
+  const known=previous&&previous.profileId===source.profileId;
+  return {state:{id:source.id,profileId:source.profileId,record,drafts:known?previous.drafts||{}:{}}};
 }
-
 
 const OWNER = 'x-picks-task-space-v1';
 const humanControl = entry => /user|inactive|unassigned/i.test(String(entry?.ownership || ''));
@@ -260,10 +255,9 @@ function stateFrom(data, record, key, item) {
 
 export async function openTaskWorkspace(data) {
   const key = taskKey(data);
-  // Verify the existing click/URL/DOM binding, then immediately return the original Space.
-  // Uploads and editing happen only in the separately owned task Space below.
+  // Resolve the account from metadata without claiming the reader's Space.
+  // Consume the action with the first durable task checkpoint.
   const source = await openSourceWorkspace(data);
-  await source.task.handOff();
   const record = source.state.record;
   const previous = taskRecord(record, key);
   if (previous?.profileId && previous.profileId !== source.state.profileId) {
@@ -279,6 +273,7 @@ export async function openTaskWorkspace(data) {
     if (entry && String(entry.id) !== String(source.state.id)) {
       if (entry.profileId !== source.state.profileId) throw new Error('任务账号与发起发布的浏览器账号不一致，请回到原账号继续。');
       state = stateFrom(data, record, key, previous);
+      await persistWorkspace(data.workspace_file,record);
       // A fresh action from the verified source authorizes continuing this task's manual step.
       if (entry.ownership === 'user') task = await claimTaskSpace(entry.id);
       else if (entry.ownership === 'agentDelegatedToUser') task = await takeOverTaskSpace(entry.id);

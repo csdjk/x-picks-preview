@@ -905,3 +905,26 @@ test('platform verification and ordinary submit errors do not block independent 
     assert.equal(clicks(ctx.page),1);
   }
 });
+
+test('a real click receipt can survive native management navigation losing the DOM token',async()=>{
+ for(const mode of ['exact','different-target','different-caption','duplicate','wrong-time']){
+  const {ctx,data}=await prepared(),page=ctx.page;
+  ctx.draft.target='owned-native-tab';
+  const original=page.evaluate.bind(page);
+  page.beforeClick=()=>Object.assign(page.state,{url:config.reviewUrl,hasEditor:false,token:''});
+  page.evaluate=async(fn,arg)=>{
+   if(fn.name!=='kuaishouPostReceipt')return original(fn,arg);
+   const time=new Date(arg.started+(mode==='wrong-time'?-60000:0));
+   const date=new Date(time.getTime()-time.getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ');
+   const values={title:arg.caption+(mode==='different-caption'?'?':''),date,status:'已发布'};
+   const row={checkVisibility:()=>true,querySelector:selector=>({checkVisibility:()=>true,innerText:values[selector.split('__').at(-1)]})};
+   const document={documentElement:{getAttribute:()=>''},querySelector:()=>null,querySelectorAll:()=>mode==='duplicate'?[row,row]:[row]};
+   return vm.runInNewContext('('+fn+')(input)',{input:arg,window:{},document,URLSearchParams,location:new URL(config.reviewUrl)});
+  };
+  if(mode==='different-target')page.onWait=(arg,fn)=>{if(fn.name==='kuaishouPostReceipt')ctx.draft.target='different-tab';};
+  const expected=mode==='exact'?'published':'uncertain';
+  assert.equal((await publish(data,ctx)).state,expected,mode);
+  assert.equal((await publish(data,ctx)).state,expected,mode);
+  assert.equal(clicks(page),1,mode);
+ }
+});

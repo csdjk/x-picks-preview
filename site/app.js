@@ -2,7 +2,7 @@ import {mountComments} from "./comments.js?v=1";
 import {mountAnalytics} from "./analytics.js?v=3";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
 import {mountPublisher} from "./publisher.js?v=5";
-import {mountXImport, mountAttachments} from "./x-import.js?v=1";
+import {mountXImport, mountAttachments} from "./x-import.js?v=2";
 import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=2";
 import {mountGenerationPrompt} from "./generation-prompt.js?v=1";
 import {publications, publicationFor, refreshPublications, subscribePublications,
@@ -381,8 +381,9 @@ function renderPublicationSummary(detail, entry) {
 }
 
 function shortBody(entry) {
-  return entry.url && entry.body.endsWith('\n' + entry.url)
-    ? entry.body.slice(0, -(entry.url.length + 1)).trimEnd()
+  const url = entry.publish_url ?? entry.url;
+  return url && entry.body.endsWith('\n' + url)
+    ? entry.body.slice(0, -(url.length + 1)).trimEnd()
     : entry.body;
 }
 
@@ -812,9 +813,14 @@ function markDraftSource(key) {
   }
   draftGestures.set(key, {nonce, until: now + 240000});
   clearTimeout(markerTimer);
-  sourceMarkerTitle = 'X 每日选题 · ' + nonce;
+  const expires = now + 60000;
+  let binding = 2166136261;
+  for (const ch of key) {
+    binding ^= ch.codePointAt(0);
+    binding = Math.imul(binding,16777619) >>> 0;
+  }
+  sourceMarkerTitle = 'X 每日选题 · ' + nonce + ' · ' + expires.toString(36) + ' · ' + binding.toString(16).padStart(8,'0');
   document.title = sourceMarkerTitle;
-  window.__xPicksSource = {nonce, key, expires: now + 60000, title: picksPageTitle};
   markerTimer = setTimeout(clearSourceMarker, 60000);
   return nonce;
 }
@@ -851,7 +857,7 @@ function configureCompose(detail, entry, attachment, context) {
         return;
       }
       requestedAt = performance.now();
-      compose.href = nativeUrl + '&source=' + markDraftSource(nativeUrl);
+      compose.href = nativeUrl + '&source=' + markDraftSource('draft:' + context.edition + '/' + entry.id);
       compose.removeAttribute('target');
       // The default click follows the protocol in this document. Other gestures keep the ordinary web link.
       setTimeout(() => {
@@ -1004,11 +1010,12 @@ function renderPreview(entry, direction = 0) {
     inform('在 GitHub 确认后，本页会检查移除结果。');
   });
   refresh.addEventListener('click', () => load(true));
-  if (entry.url) {
+  const postingUrl = entry.publish_url ?? entry.url;
+  if (postingUrl && entry.body.endsWith('\n' + postingUrl)) {
     const official = query('.official');
-    official.before(entry.body.slice(bodyText.length, -entry.url.length));
-    official.href = entry.url;
-    official.textContent = entry.url;
+    official.before(entry.body.slice(bodyText.length, -postingUrl.length));
+    official.href = postingUrl;
+    official.textContent = postingUrl;
   } else {
     query('.official').hidden = true;
   }

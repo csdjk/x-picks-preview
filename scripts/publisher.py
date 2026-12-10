@@ -287,6 +287,8 @@ def media_for_job(archives, cache, job):
         if platform in PLATFORM_ORDER[2:]:
             require(data["media_file"] and data["mime"] == "video/mp4", PLATFORM_NAMES[platform] + "需要视频素材，请选择带视频的选题。")
             data.update(source_credit(entry))
+            if "publish_url" in entry:
+                data["source_in_caption"] = False
             if platform == "douyin" and cover:
                 data.update(douyin_covers(cover, cache))
             if platform == "channels" and cover:

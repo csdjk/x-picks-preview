@@ -71,7 +71,7 @@ def validate_xhs(value):
     rendered = body + ("\n\n" + " ".join("#" + tag for tag in tags) if tags else "")
     if length(rendered) > 1000:
         raise ValueError("小红书正文和话题合计请控制在1000字以内。")
-    return {"title": title.strip(), "body": body.strip(), "tags": list(tags)}
+    return {"title": title.strip(), "body": body, "tags": list(tags)}
 
 def xhs_copy(entry, supplied=None):
     value = supplied if supplied is not None else entry.get("xhs")
@@ -175,6 +175,16 @@ def video_copy(entry, platform):
     tags = list(base["tags"])[:PLATFORM_LIMITS[platform]["tags"]]
     if platform == "bilibili" and not tags:
         tags = ["AI" if entry.get("scope") == "ai" else "游戏开发"]
+    if "publish_url" in entry:
+        # The reviewed X copy already contains the complete core facts. Reuse
+        # the full short copy instead of cutting an arbitrary third paragraph.
+        # Bilibili can use the longer reviewed XHS draft when it fits.
+        body = base["body"] if platform == "bilibili" else entry["body"]
+        part = {"title": title, "body": body, "tags": tags}
+        try:
+            return validate_video_copy(part, platform)
+        except ValueError:
+            return validate_video_copy({**part, "body": entry["body"]}, platform)
     credit = source_credit(entry)
     repository = entry.get("repository")
     main_url = repository.get("url") if isinstance(repository, dict) else repository if isinstance(repository, str) else None
