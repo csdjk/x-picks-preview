@@ -102,9 +102,16 @@ def matching_site(batch, source_sha=None):
         if visible != expected:
             return False
         if source_sha:
+            from selection_history import retained
             history = requests.get(PAGES + "data/history.json", params={"verify": time.time_ns()}, timeout=12)
-            if not history.ok or not any(entry.get("id") == source_sha
-                                         for entry in history.json().get("entries", [])):
+            if not history.ok:
+                return False
+            index = history.json()
+            if (not isinstance(index, dict) or index.get("current_edition") != batch["updated_at"]
+                    or not isinstance(index.get("entries"), list)):
+                return False
+            if retained(batch["date"]) and not any(isinstance(entry, dict) and entry.get("id") == source_sha
+                                                    for entry in index["entries"]):
                 return False
         for path in validate_manifest(visible):
             asset = requests.head(PAGES + path, allow_redirects=True, timeout=12)
