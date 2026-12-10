@@ -15,6 +15,7 @@ export const CHANNELS_SELECTORS = Object.freeze({
   editor:'[data-xpicks-channels-editor="true"]',
   choice:'[data-xpicks-channels-choice="true"]',
   publish:'[data-xpicks-channels-publish="true"]',
+  publishConfirm:'[data-xpicks-channels-publish-confirm="true"]',
   coverEntry:'[data-xpicks-channels-cover-entry="true"]',
   coverFile:'[data-xpicks-channels-cover-file="true"]',
   coverConfirm:'[data-xpicks-channels-cover-confirm="true"]',
@@ -404,6 +405,22 @@ function channelsDOM(request={mode:'inspect'}) {
   const receiptLink=receiptScope?[...receiptScope.querySelectorAll('a[href]')].find(el=>/^https:\/\/channels\.weixin\.qq\.com\//.test(el.href))?.href||'':'';
   const receiptSignature=success?JSON.stringify([location.href,successNodes.map(ownText),receiptTitle,receiptLink]):'';
   const unknownDialogs=dialogs.filter(el=>!coverDialogs.includes(el)&&!cropDialogs.includes(el));
+  // Only a plain, standalone publish confirmation belongs to this click.
+  // Terms, originality, scheduling and permission prompts always stay manual.
+  let confirmButton=null;
+  if(dialogs.length===1&&unknownDialogs.length===1) {
+    const dialog=dialogs[0],copy=dialog.cloneNode(true);
+    copy.querySelectorAll('button,[role=button]').forEach(node=>node.remove());
+    const prompt=clean(copy.textContent).replace(/\s+/g,'');
+    const buttons=[...dialog.querySelectorAll('button,[role=button]')].filter(el=>visible(el)&&enabled(el)
+      &&(/^(?:确认|确定)(?:发表|发布)$/.test(ownText(el))||prompt&&/^(?:确认|确定|发表|发布)$/.test(ownText(el))));
+    if(buttons.length===1&&!dialog.querySelector('a,input,select,textarea,[contenteditable],[role=checkbox],[role=switch]')
+      &&/^(?:(?:是否|确认|确定)(?:要|立即)?(?:发表|发布)(?:(?:该|这条|本条|此|当前|这个)?(?:视频|作品|动态))?吗?[？?]?)?$/.test(prompt)) {
+      confirmButton=buttons[0];
+    }
+  }
+  mark('publish-confirm',confirmButton);
+  const submitConfirmation=confirmButton?ownText(confirmButton):unknownDialogs.length?'blocked':'';
   const state={url:location.href,isChannels,login,challenge,hasEntry:entries.length===1,hasUpload:uploadInputs.length===1,
     hasTitle:!!title,hasEditor:!!editor,title:clean(title?.value),text:readEditable(editor),
     token:document.documentElement.getAttribute('data-xpicks-channels-token')||'',
@@ -415,7 +432,7 @@ function channelsDOM(request={mode:'inspect'}) {
       coverDialogs.length===1?preview(coverDialogs[0]):{signature:'',loaded:false},
     coverCanvas:canvasState,coverUploadFiles:coverFiles,coverSlot,initialCoversReady,
     coverRecommendationOpen:recommendations.length>0,coverRecommendationSlot:recommendationSlot,
-    blockedDialog:unknownDialogs.length>0,submitEnabled:enabled(submit),errors,
+    blockedDialog:unknownDialogs.length>0,submitConfirmation,submitEnabled:enabled(submit),errors,
     success,receiptTitle,receiptLink,receiptSignature};
   if(request.mode==='waitValue')return state[request.kind]===request.value||login||challenge||errors.length>0||state.blockedDialog;
   if(request.mode==='waitMedia')return state.mediaReady||login||challenge||errors.length>0||state.blockedDialog;
@@ -424,7 +441,10 @@ function channelsDOM(request={mode:'inspect'}) {
     ||Date.now()>=request.notBefore&&state.mediaReady&&initialCoversReady||login||challenge||errors.length>0||state.blockedDialog;
   if(request.mode==='waitHome')return state.hasEntry||state.hasUpload||hasEditor||login||challenge||state.blockedDialog;
   if(request.mode==='waitEditor')return state.hasUpload||hasEditor||login||challenge||state.blockedDialog;
-  if(request.mode==='waitReceipt')return success||login||challenge||errors.length>0;
+  // The same dialog can remain visible briefly during its dismissal animation.
+  if(request.mode==='waitSubmitPrompt'||request.mode==='waitAfterConfirm') {
+    return request.mode==='waitSubmitPrompt'&&state.blockedDialog||login||challenge||errors.length>0||!hasEditor||success;
+  }
   if(request.mode==='waitCover')return state.coverOpen||state.cropOpen||state.coverRecommendationOpen||state.blockedDialog;
   if(request.mode==='waitCoverEditor')return state.coverOpen||state.cropOpen||state.blockedDialog;
   if(request.mode==='waitCoverPreview')return state.cropOpen||state.coverDialogPreview.loaded||state.blockedDialog;
@@ -436,6 +456,11 @@ function channelsDOM(request={mode:'inspect'}) {
 }
 export const inspectChannels=page=>page.evaluate(channelsDOM,{mode:'inspect'});
 export const inspectChannelsCover=page=>page.evaluate(channelsDOM,{mode:'coverProof'});
+const channelsNoInput=Symbol('channels-no-input');
+function noInputFailure(error) {
+  const failure=new Error(String(error?.message||error),{cause:error});
+  failure[channelsNoInput]=true;return failure;
+}
 export async function clickChannels(page,selector,beforeFallback=null) {
   try {await page.click(selector);}
   catch(error) {
@@ -444,13 +469,17 @@ export async function clickChannels(page,selector,beforeFallback=null) {
     // Other timeouts, control loss and uncertain clicks must never be retried.
     if(!/matched 1 elements?,? but none can receive input/i.test(message)
       ||!/<wujie-app[^>]*> intercepts pointer events/i.test(message))throw error;
-    let point=await page.evaluate(channelsDOM,{mode:'clickPoint',selector});
-    if(!point||!page.mouse?.click)throw error;
-    if(beforeFallback) {
-      if(!await beforeFallback())throw new Error('原生点击前草稿发生变化，已停止操作。');
+    let point;
+    try {
       point=await page.evaluate(channelsDOM,{mode:'clickPoint',selector});
-      if(!point)throw error;
-    }
+      if(!point||!page.mouse?.click)throw error;
+      if(beforeFallback) {
+        if(!await beforeFallback())throw new Error('原生点击前草稿发生变化，已停止操作。');
+        point=await page.evaluate(channelsDOM,{mode:'clickPoint',selector});
+        if(!point)throw error;
+      }
+    } catch(blocked) {throw noInputFailure(blocked);}
+    // Do not attach no-input proof to errors after native mouse dispatch begins.
     await page.mouse.click(point.x,point.y,{label:'操作视频号表单'});
   }
 }
@@ -782,11 +811,72 @@ export async function prepareChannels(data,ctx) {
     draft.ready=true;await checkpoint(ctx,state);return result('ready');
   }catch(error){return {...result(human(error)||draft.channels?'user_editing':'error',error?.message||'视频号备稿尚未完成，已保留进度。'),...interruption(error)};}
 }
+function submissionCheckpoint(draft) {
+  return [[draft,'submission_started'],[draft,'submission_started_at'],
+    [draft.channels,'submission_url'],[draft.channels,'before_receipt']]
+    .map(([target,key])=>({target,key,present:Object.hasOwn(target,key),value:target[key]}));
+}
+function restoreSubmissionCheckpoint(values) {
+  for(const {target,key,present,value} of values) {
+    if(present)target[key]=value;else delete target[key];
+  }
+}
+async function rollbackUnsubmittedDraft(ctx,before) {
+  const armed=submissionCheckpoint(ctx.draft);
+  restoreSubmissionCheckpoint(before);
+  try {await checkpoint(ctx);return true;}
+  catch {restoreSubmissionCheckpoint(armed);return false;}
+}
+// A completed native click is the success boundary for this adapter. Only
+// inspect the current page for an immediate refusal or a required second click.
+async function finishChannelsClick(ctx,beforeSubmission) {
+  const {page,draft}=ctx;
+  const sameEditor=state=>state.isChannels&&state.token===draft.token&&state.url===draft.channels.submission_url&&state.hasEditor;
+  const canConfirm=state=>sameEditor(state)&&unchanged(state,draft)&&!state.login&&!state.challenge
+    &&!state.success&&!state.errors.length&&state.mediaReady&&!state.uploadBusy&&!state.coverOpen&&!state.cropOpen
+    &&/^(?:(?:确认|确定)(?:发表|发布)?|发表|发布)$/.test(state.submitConfirmation);
+  let after,interrupted,clickedAt;
+  for(let step=0;step<2;step++) {
+    clickedAt=new Date().toISOString();
+    try {after=await wait(page,step===0?'waitSubmitPrompt':'waitAfterConfirm',600);}
+    catch(error) {
+      // A normal post-click navigation can destroy the editor immediately.
+      // Neither a lost DOM nor a missing toast calls for another submission.
+      interrupted=interruption(error);break;
+    }
+    if(after.success&&!after.errors.length&&!after.login&&!after.challenge)break;
+    if(step===0&&canConfirm(after)) {
+      const choice=after.submitConfirmation;
+      await clickChannels(page,CHANNELS_SELECTORS.publishConfirm,async()=>{
+        const current=await inspectChannels(page);
+        return current.submitConfirmation===choice&&canConfirm(current);
+      });
+      continue;
+    }
+    const refusal=after.errors.length?result('error',after.errors[0]):pauseForState(after);
+    if(!refusal&&!after.submitConfirmation)break;
+    // Only the same visible composer can prove that a refusal belongs to us.
+    if(sameEditor(after)&&await rollbackUnsubmittedDraft(ctx,beforeSubmission)) {
+      return refusal||result('user_editing','视频号仍有待处理的发表提示，草稿已保留。');
+    }
+    return result('uncertain','视频号显示发布阻碍，已保留提交记录，避免重复发表。');
+  }
+  draft.submission_clicked_at=clickedAt;draft.published_at=clickedAt;
+  draft.published=true;draft.ready=false;draft.url=CHANNELS_REVIEW_URL;
+  let message='视频号已点击发表，按发布成功处理。';
+  try {await checkpoint(ctx);}
+  catch {message+='本机草稿标记未能保存，已保留提交锁。';}
+  return {...result('published',message,draft.url),...interrupted};
+}
 export async function publishChannels(data,ctx) {
   if(data?.confirm_publish!==true)return result('error','请在选题工具明确确认发布到视频号。');
   const {page,draft}=ctx;
   if(draft.published)return result('published',null,draft.url);
   if(draft.submission_started)return confirmSubmission(ctx);
+  // Only this invocation knows whether its newly armed lock preceded any input.
+  // A lock can be released only on proven zero input or a visible refusal
+  // from this exact composer. A generic click failure keeps its lock.
+  let beforeSubmission=null,clickAttempted=false,observedSuccess=false;
   try {
     const input=validateChannelsInput(data),state=await inspectChannels(page);
     if(pauseForState(state))return pauseForState(state);
@@ -795,28 +885,39 @@ export async function publishChannels(data,ctx) {
     if(!state.mediaReady||state.uploadBusy||!state.submitEnabled||state.coverOpen||state.cropOpen||state.errors.length
       ||!settingsReady(state)||!coversReady(state,input,draft)||state.contentLabel!==input.label
       ||state.title!==input.title||state.text!==input.body)return result('user_editing',state.errors[0]||'视频号草稿尚未通过核对，暂未提交。');
+    beforeSubmission=submissionCheckpoint(draft);
     draft.submission_started=true;draft.submission_started_at=new Date().toISOString();
     draft.channels.submission_url=state.url;draft.channels.before_receipt=state.receiptSignature;
     await checkpoint(ctx); // Must durably succeed before the only final click.
     // Persistence can yield to a human edit or native processing. Recheck the
     // same owned draft after the durable marker and immediately before clicking.
     const current=await inspectChannels(page);
-    if(pauseForState(current)||!current.isChannels||!unchanged(current,draft)||current.success
+    // A person may have submitted this page while the lock was being saved.
+    // Observe its receipt; local no-click evidence cannot dismiss that success.
+    if(current.success)return confirmSubmission(ctx);
+    if(pauseForState(current)||!current.isChannels||!unchanged(current,draft)
       ||!current.mediaReady||current.uploadBusy||!current.submitEnabled||current.coverOpen||current.cropOpen||current.errors.length
       ||!settingsReady(current)||!coversReady(current,input,draft)||current.contentLabel!==input.label
       ||current.title!==input.title||current.text!==input.body) {
-      return result('uncertain','草稿在提交前发生变化，已停止，请查看视频号当前页面。');
+      if(await rollbackUnsubmittedDraft(ctx,beforeSubmission)) {
+        beforeSubmission=null;
+        return result('user_editing','视频号提交前状态发生变化，尚未提交，请核对后重试。');
+      }
+      return result('uncertain','草稿在提交前发生变化，提交锁未能清除，请查看视频号当前页面。');
     }
+    clickAttempted=true;
     await clickChannels(page,CHANNELS_SELECTORS.publish,async()=>{
       const latest=await inspectChannels(page);
+      observedSuccess=latest.success===true;
       return !pauseForState(latest)&&latest.isChannels&&unchanged(latest,draft)&&!latest.success
         &&latest.mediaReady&&!latest.uploadBusy&&latest.submitEnabled&&!latest.coverOpen&&!latest.cropOpen&&!latest.errors.length
         &&settingsReady(latest)&&coversReady(latest,input,draft)&&latest.contentLabel===input.label
         &&latest.title===input.title&&latest.text===input.body;
     });
-    await wait(page,'waitReceipt',25000);
-    return confirmSubmission(ctx);
+    return await finishChannelsClick(ctx,beforeSubmission);
   }catch(error) {
+    if(observedSuccess)return confirmSubmission(ctx);
+    if(beforeSubmission&&(!clickAttempted||error?.[channelsNoInput]===true))await rollbackUnsubmittedDraft(ctx,beforeSubmission);
     if(draft.submission_started)return {...result('uncertain',workspaceInterrupted(error)?
       '视频号发表结果待核对，浏览器需要先处理当前权限或接管状态。':'视频号发表结果待核对，请到平台检查，系统不会重复提交。'),...interruption(error)};
     return {...result(human(error)?'user_editing':'error',error?.message||'视频号发表前检查失败，尚未提交。'),...interruption(error)};

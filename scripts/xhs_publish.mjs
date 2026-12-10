@@ -246,25 +246,75 @@ async function applyTags(input, ctx) {
   return true;
 }
 
-async function applyDeclaration(input, ctx) {
-  if (!input.ai_generated || ctx.draft.xhs.ai_done) return true;
-  const state = await inspectXhs(ctx.page);
-  if (state.declaration === '笔记含AI合成内容') {
-    ctx.draft.xhs.ai_done = true; await checkpoint(ctx); return true;
+const aiLabel = '笔记含AI合成内容';
+const declarationPicker = '[aria-label="内容类型声明"]';
+const declarationOptions = '.declaration-drop-down .d-option-content';
+
+// A sticky xhs-publish-btn can cover the declaration after the cover editor closes.
+// Use native locator clicks only after proving the center hits the requested control.
+async function clickDeclaration(ctx, option) {
+  const {page, draft} = ctx;
+  const spec = {token:draft.token, selector:option ? declarationOptions : declarationPicker,
+    label:option ? aiLabel : '添加内容类型声明', option};
+  const marker = '[data-xpicks-declaration-target="true"]';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const located = await page.evaluate(({token, selector, label, option}) => {
+      if (!token || document.documentElement.getAttribute('data-xpicks-xhs-token') !== token) return false;
+      document.querySelectorAll('[data-xpicks-declaration-target]').forEach(e => e.removeAttribute('data-xpicks-declaration-target'));
+      const nodes = [...document.querySelectorAll(selector)].filter(e =>
+        e.getBoundingClientRect().width && e.getBoundingClientRect().height
+        && (option ? e.textContent.trim() === label : !e.innerText.trim() || e.innerText.trim() === label));
+      if (nodes.length !== 1 || nodes[0].closest('xhs-publish-btn')) return false;
+      const target = nodes[0];
+      target.scrollIntoView({block:option ? 'nearest' : 'center', inline:'nearest', behavior:'instant'});
+      target.setAttribute('data-xpicks-declaration-target','true');
+      return true;
+    }, spec);
+    if (!located) return false;
+    await page.waitForFunction(({marker, token}) => {
+      if (document.documentElement.getAttribute('data-xpicks-xhs-token') !== token) return false;
+      const node = document.querySelector(marker);
+      if (!node) return false;
+      const rect = node.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return !!hit && !hit.closest('xhs-publish-btn') && node.contains(hit);
+    }, {marker, token:draft.token}, {timeout:3500});
+    const state = await inspectXhs(page);
+    if (!state.isCreator || state.login || !unchanged(state,draft,true) || state.coverOpen || state.errors.length
+        || state.declaration && state.declaration !== '添加内容类型声明') return false;
+    try {
+      await page.click(marker);
+      return true;
+    } catch (error) {
+      // This exact pre-dispatch obstruction proves no input was sent.
+      if (attempt || !/none can receive input;\s*<xhs-publish-btn\b[^>]*> intercepts pointer events/i.test(error?.message || '')) throw error;
+    }
   }
-  if (state.declaration && state.declaration !== '添加内容类型声明') return false;
-  await ctx.page.click('[aria-label="内容类型声明"]');
-  const found = await ctx.page.evaluate(() => {
-    const e = [...document.querySelectorAll('.declaration-drop-down .d-option-content')]
-      .find(e => e.textContent.trim() === '笔记含AI合成内容');
-    if (!e) return false;
-    e.setAttribute('data-xpicks-ai-declaration', 'true'); return true;
-  });
-  if (!found) throw new Error('未找到小红书 AI 内容声明，请查看草稿。');
-  await ctx.page.click('[data-xpicks-ai-declaration="true"]');
-  await ctx.page.waitForFunction(() => document.querySelector('[aria-label="内容类型声明"]')?.innerText.trim() === '笔记含AI合成内容',
-    undefined, {timeout: 10000});
-  ctx.draft.xhs.ai_done = true; await checkpoint(ctx);
+  return false;
+}
+
+async function applyDeclaration(input, ctx) {
+  if (!input.ai_generated) return true;
+  const {page, draft} = ctx;
+  const state = await inspectXhs(page);
+  if (!unchanged(state,draft,true)) return false;
+  if (state.declaration !== aiLabel) {
+    if (draft.xhs.ai_done || state.declaration && state.declaration !== '添加内容类型声明') return false;
+    const hasOption = ({selector,label}) => [...document.querySelectorAll(selector)].some(e =>
+      e.textContent.trim() === label && e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0);
+    const choice = {selector:declarationOptions, label:aiLabel};
+    if (!await page.evaluate(hasOption,choice)) {
+      if (!await clickDeclaration(ctx,false)) return false;
+      await page.waitForFunction(hasOption,choice,{timeout:5000});
+    }
+    if (!await clickDeclaration(ctx,true)) return false;
+    await page.waitForFunction(({selector,label}) => document.querySelector(selector)?.innerText.trim() === label,
+      {selector:declarationPicker,label:aiLabel}, {timeout:10000});
+    const after = await inspectXhs(page);
+    if (after.declaration !== aiLabel || !unchanged(after,draft,true)) return false;
+  }
+  draft.xhs.ai_done = true;
+  await checkpoint(ctx);
   return true;
 }
 

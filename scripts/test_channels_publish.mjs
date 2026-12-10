@@ -243,36 +243,174 @@ test('explicit confirmation is required before final submission',async()=>{
   const {ctx,input}=await ready();ctx.page.actions=[];
   assert.equal((await publishChannels({...input,confirm_publish:false},ctx)).state,'error');assert.deepEqual(ctx.page.actions,[]);
 });
-test('durable submission marker precedes one native click and only new matching success is accepted',async()=>{
+test('durable submission marker precedes exactly one native publish click',async()=>{
   const {ctx,writes,input}=await ready();ctx.page.successAfterClick=true;
   ctx.page.beforeClick=selector=>{if(selector===CHANNELS_SELECTORS.publish)assert.equal(writes.at(-1).submission_started,true);};
   assert.equal((await publishChannels(input,ctx)).state,'published');assert.equal(ctx.draft.published,true);assert.equal(submitted(ctx.page),1);
   assert.equal((await publishChannels(input,ctx)).state,'published');assert.equal(submitted(ctx.page),1);
 });
-test('navigation, disappearing buttons, unrelated receipts and interrupted clicks remain locked',async()=>{
-  for(const patch of [{},{navigateWithoutReceipt:true},{submitError:true},{successAfterClick:true,receiptTitle:'其他作品的短标题'}]) {
-    const {ctx,input}=await ready();Object.assign(ctx.page,patch);
-    assert.equal((await publishChannels(input,ctx)).state,'uncertain');
-    assert.equal((await publishChannels(input,ctx)).state,'uncertain');
-    assert.equal((await prepareChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),1);
+test('a completed click is sufficient without a toast, including navigation and stale unrelated receipts',async()=>{
+  for(const patch of [{},{navigateWithoutReceipt:true},{successAfterClick:true,receiptTitle:'其他作品的短标题'}]) {
+    const {ctx,input,writes}=await ready();Object.assign(ctx.page,patch);
+    const waits=[];
+    ctx.page.waitForFunction=async(fn,request,options)=>{waits.push([request.mode,options.timeout]);};
+    const outcome=await publishChannels(input,ctx);
+    assert.equal(outcome.state,'published');assert.match(outcome.message,/已点击发表/);
+    assert.deepEqual(waits,[['waitSubmitPrompt',600]]);
+    assert.equal(ctx.draft.ready,false);assert.equal(writes.at(-1).published,true);
+    assert.equal(new Date(ctx.draft.submission_clicked_at).toISOString(),ctx.draft.published_at);
+    assert.equal(writes.at(-1).submission_clicked_at,ctx.draft.published_at);
+    assert.equal((await publishChannels(input,ctx)).state,'published');
+    assert.equal((await prepareChannels(input,ctx)).state,'published');assert.equal(submitted(ctx.page),1);
+    assert.equal(ctx.page.actions.filter(([name])=>name==='goto').length,0);
   }
 });
-test('throwing or false durable writes prevent the final click and keep the uncertainty lock',async()=>{
+test('an interrupted click stays locked without a clicked timestamp',async()=>{
+  const {ctx,input}=await ready();ctx.page.submitError=true;
+  assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+  assert.equal(ctx.draft.submission_clicked_at,undefined);assert.equal(ctx.draft.published,undefined);
+  assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+  assert.equal((await prepareChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),1);
+});
+test('terminal click remains successful even if the final checkpoint fails',async()=>{
+  for(const fail of [async()=>false,async()=>{throw new Error('disk full');}]) {
+    const {ctx,input,writes}=await ready(),save=ctx.saveDraft;
+    ctx.saveDraft=()=>ctx.draft.published?fail():save();
+    const outcome=await publishChannels(input,ctx);
+    assert.equal(outcome.state,'published');assert.match(outcome.message,/未能保存/);
+    assert.equal(writes.at(-1).submission_started,true);assert.equal(writes.at(-1).published,undefined);
+    assert.equal((await publishChannels(input,ctx)).state,'published');assert.equal(submitted(ctx.page),1);
+  }
+});
+test('post-click errors and login or verification prompts are not published',async()=>{
+  for(const patch of [{errors:['发表失败']},{errors:['发表失败'],success:true},{login:true},{challenge:true},{blockedDialog:true,submitConfirmation:'blocked'}]) {
+    const {ctx,input,writes}=await ready();
+    ctx.page.beforeClick=()=>Object.assign(ctx.page.state,patch);
+    const outcome=await publishChannels(input,ctx);
+    assert.equal(outcome.state,patch.login?'login':patch.errors?'error':'user_editing');
+    assert.equal(ctx.draft.published,undefined);assert.equal(ctx.draft.submission_clicked_at,undefined);
+    assert.equal(writes.at(-1).submission_started,undefined);assert.equal(submitted(ctx.page),1);
+  }
+});
+test('same-draft publish confirmation is clicked once and cannot loop or cross to an edited draft',async()=>{
+  for(const mode of ['confirmed','edited','repeated','interrupted','rejected']) {
+    const {ctx,input}=await ready(),page=ctx.page,click=page.click.bind(page);
+    let confirms=0;
+    page.waitForFunction=async(fn,request)=>{
+      if(mode==='confirmed'&&request.mode==='waitAfterConfirm')Object.assign(page.state,{blockedDialog:false,submitConfirmation:''});
+    };
+    page.click=async selector=>{
+      if(selector===CHANNELS_SELECTORS.publishConfirm) {
+        confirms++;
+        assert.equal(ctx.draft.published,undefined);
+        if(mode==='interrupted')throw new Error('connection lost after dispatch');
+        if(mode!=='repeated'&&mode!=='confirmed')Object.assign(page.state,{blockedDialog:false,submitConfirmation:''});
+        if(mode==='rejected')page.state.errors=['发布失败'];
+        return;
+      }
+      await click(selector);
+      Object.assign(page.state,{blockedDialog:true,submitConfirmation:'确认发表'});
+      if(mode==='edited')page.state.title='用户已编辑';
+    };
+    const outcome=await publishChannels(input,ctx);
+    assert.equal(outcome.state,({confirmed:'published',edited:'user_editing',repeated:'user_editing',
+      interrupted:'uncertain',rejected:'error'})[mode]);
+    assert.equal(confirms,mode==='edited'?0:1);assert.equal(submitted(page),1);
+    assert.equal(!!ctx.draft.submission_clicked_at,mode==='confirmed');
+    if(mode==='interrupted'||mode==='confirmed') {
+      await publishChannels(input,ctx);assert.equal(confirms,1);assert.equal(submitted(page),1);
+    }
+  }
+});
+test('failed arming and rollback writes retain the uncertainty lock without clicking',async()=>{
   for(const save of [async()=>{throw new Error('Disk full');},async()=>false]) {
     const {ctx,input}=await ready();ctx.saveDraft=save;
     assert.equal((await publishChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),0);
     assert.equal((await publishChannels(input,ctx)).state,'uncertain');assert.equal(submitted(ctx.page),0);
   }
 });
-test('edits and native blockers during durable write stop before the only final click',async()=>{
+test('edits and native blockers before clicking durably release only this invocation lock',async()=>{
   for(const patch of [{text:'用户刚修改的正文'},{title:'用户刚修改短标题'},{schedule:'scheduled'},
     {mediaReady:false},{submitEnabled:false},{blockedDialog:true},{token:'lost'}]) {
-    const {ctx,input}=await ready(),save=ctx.saveDraft;
+    const {ctx,input,writes}=await ready(),save=ctx.saveDraft,before=structuredClone(ctx.page.state);
     ctx.saveDraft=async()=>{const value=await save();Object.assign(ctx.page.state,patch);return value;};
-    assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+    assert.equal((await publishChannels(input,ctx)).state,'user_editing');
     assert.equal(submitted(ctx.page),0);
-    assert.equal(ctx.draft.submission_started,true);
+    assert.equal(ctx.draft.submission_started,undefined);
+    assert.equal(writes.at(-1).submission_started,undefined);
+    // The page and approval snapshot are never overwritten by recovery.
+    for(const [key,value] of Object.entries(patch))assert.deepEqual(ctx.page.state[key],value);
+    ctx.saveDraft=save;ctx.page.state=before;ctx.page.successAfterClick=true;
+    assert.equal((await publishChannels(input,ctx)).state,'published');
+    assert.equal(submitted(ctx.page),1);
   }
+});
+
+test('a success appearing during final recheck is observed without unlocking or clicking again',async()=>{
+  for(const receipt of ['matching','unrelated','unidentified','missing-signature']) {
+    const {ctx,input,writes}=await ready(),save=ctx.saveDraft;
+    ctx.saveDraft=async()=>{
+      const value=await save();
+      Object.assign(ctx.page.state,{success:true,receiptSignature:receipt==='missing-signature'?'':'concurrent-success',
+        receiptTitle:receipt==='matching'?input.title:receipt==='unrelated'?'其他作品的短标题':''});
+      return value;
+    };
+    const expected=receipt==='matching'?'published':'uncertain';
+    assert.equal((await publishChannels(input,ctx)).state,expected);
+    assert.equal(submitted(ctx.page),0);assert.equal(ctx.draft.submission_started,true);
+    assert.equal(writes.at(-1).submission_started,true);
+    assert.equal((await publishChannels(input,ctx)).state,expected);
+    assert.equal((await prepareChannels(input,ctx)).state,expected);
+    assert.equal(submitted(ctx.page),0);
+  }
+});
+
+test('a transient arming write failure is rolled back before a later explicit publish can click',async()=>{
+  for(const failure of ['throw','false']) {
+    const {ctx,input,writes}=await ready(),save=ctx.saveDraft;let saves=0;
+    ctx.saveDraft=async()=>{
+      const value=await save();
+      if(++saves===1){if(failure==='throw')throw new Error('Temporary disk failure');return false;}
+      return value;
+    };
+    assert.equal((await publishChannels(input,ctx)).state,'error');
+    assert.equal(submitted(ctx.page),0);assert.equal(saves,2);
+    assert.equal(ctx.draft.submission_started,undefined);
+    assert.equal(ctx.draft.submission_started_at,undefined);
+    assert.equal(ctx.draft.channels.submission_url,undefined);
+    assert.equal(writes.at(-1).submission_started,undefined);
+    ctx.page.successAfterClick=true;
+    assert.equal((await publishChannels(input,ctx)).state,'published');
+    assert.equal(submitted(ctx.page),1);
+  }
+});
+
+test('a failed rollback after final recheck keeps the persisted and in-memory lock',async()=>{
+  const {ctx,input,writes}=await ready(),save=ctx.saveDraft;let saves=0;
+  ctx.saveDraft=async()=>{
+    if(++saves>1)return false;
+    const value=await save();ctx.page.state.submitEnabled=false;return value;
+  };
+  assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+  assert.equal(submitted(ctx.page),0);assert.equal(saves,2);
+  assert.equal(ctx.draft.submission_started,true);assert.equal(writes.at(-1).submission_started,true);
+  ctx.saveDraft=save;ctx.page.state.submitEnabled=true;ctx.page.successAfterClick=true;
+  assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+  assert.equal(submitted(ctx.page),0);
+});
+
+test('a pre-click inspection interruption releases the new lock and preserves workspace handoff',async()=>{
+  const {ctx,input,writes}=await ready(),evaluate=ctx.page.evaluate.bind(ctx.page);let inspections=0;
+  ctx.page.evaluate=async(fn,request)=>{
+    if(request?.mode==='inspect'&&++inspections===2)throw new Error('EGO_USER_CONTROL: control is with user');
+    return evaluate(fn,request);
+  };
+  const out=await publishChannels(input,ctx);
+  assert.equal(out.state,'user_editing');assert.equal(out.workspace_blocked,true);assert.equal(out.control_required,true);
+  assert.equal(submitted(ctx.page),0);assert.equal(ctx.draft.submission_started,undefined);
+  assert.equal(writes.at(-1).submission_started,undefined);
+  ctx.page.evaluate=evaluate;ctx.page.successAfterClick=true;
+  assert.equal((await publishChannels(input,ctx)).state,'published');assert.equal(submitted(ctx.page),1);
 });
 test('stale success, disabled buttons, busy processing or open dialogs cannot submit',async()=>{
   for(const patch of [{success:true,receiptSignature:'old'},{submitEnabled:false},{uploadBusy:true},{mediaReady:false},{coverOpen:true},{cropOpen:true},{errors:['上传失败']}]) {
@@ -281,7 +419,8 @@ test('stale success, disabled buttons, busy processing or open dialogs cannot su
   }
 });
 test('later matching receipt resolves an uncertain job without another submission',async()=>{
-  const {ctx,input}=await ready();assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+  const {ctx,input}=await ready();ctx.page.submitError=true;
+  assert.equal((await publishChannels(input,ctx)).state,'uncertain');
   Object.assign(ctx.page.state,{success:true,receiptTitle:input.title,receiptSignature:'later-success',receiptLink:'https://channels.weixin.qq.com/platform/post/list'});
   assert.equal((await publishChannels(input,ctx)).state,'published');assert.equal(submitted(ctx.page),1);
 });
@@ -367,6 +506,30 @@ function nativeComposer(extra='') {
     extra+'<div class="form-btns"><button>保存草稿</button><button>发表</button></div></div>'+
     '<video src="blob:https://channels.weixin.qq.com/fixture-video"></video></div></div>';
 }
+test('only a single unambiguous publish confirmation can be marked inside the shadow composer',async()=>{
+  for(const [content,want] of [
+    ['是否发表该视频？<button>取消</button><button>确认发表</button>','确认发表'],
+    ['<button>确定发布</button>','确定发布'],
+    ['确认发表这条视频吗？<button>取消</button><button>确定</button>','确定'],
+    ['是否发布？<button>发布</button>','发布'],
+    ['确定要删除这条视频吗？<button>确定</button>','blocked'],
+    ['<button>确认</button>','blocked'],
+    ['是否发表该视频？<button disabled>确认发表</button>','blocked'],
+    ['声明原创并发表<button>确认发表</button>','blocked'],
+    ['<input type="checkbox"><button>确认发表</button>','blocked'],
+    ['<button>确认发表</button><button>确认发布</button>','blocked']
+  ]) {
+    await inspectMarkup(nativeComposer()+'<div role="dialog">'+content+'</div>',{shadow:true,run:async(page,window)=>{
+      const state=await inspectChannels(page);
+      assert.equal(state.submitConfirmation,want,content);
+      const root=window.document.querySelector('wujie-app').shadowRoot;
+      assert.equal(root.querySelectorAll(CHANNELS_SELECTORS.publishConfirm).length,want==='blocked'?0:1);
+      const check=async mode=>inspectChannels({evaluate:fn=>fn({mode})});
+      assert.equal(await check('waitSubmitPrompt'),true);
+      assert.equal(await check('waitAfterConfirm'),false);
+    }});
+  }
+});
 test('actual blank contenteditable attribute is read from the verified shadow composer',async()=>{
   const state=await inspectMarkup(nativeComposer(),{shadow:true});
   assert.equal(state.hasEditor,true);
@@ -624,6 +787,69 @@ test('a final native mouse fallback rechecks approval after the locator delay',a
   assert.equal(clicks,1);
 });
 
+test('proven Wujie zero-input failures release the new lock before an explicit retry',async()=>{
+  for(const failure of ['no-hit','changed-before-fallback','lost-hit-after-recheck','hit-test-threw']) {
+    const {ctx,input,writes}=await ready(),page=ctx.page,click=page.click.bind(page),evaluate=page.evaluate.bind(page);
+    let locatorAttempts=0,mouseDispatches=0,hitReads=0;
+    page.click=async selector=>{
+      if(selector!==CHANNELS_SELECTORS.publish)return click(selector);
+      locatorAttempts++;
+      if(failure==='changed-before-fallback')page.state.submitEnabled=false;
+      throw new Error('Locator matched 1 elements, but none can receive input; <wujie-app> intercepts pointer events');
+    };
+    page.evaluate=async(fn,request)=>{
+      if(request?.mode==='clickPoint') {
+        hitReads++;
+        if(failure==='hit-test-threw')throw new Error('frame detached before mouse input');
+        return failure==='no-hit'||failure==='lost-hit-after-recheck'&&hitReads===2?null:{x:10,y:20};
+      }
+      return evaluate(fn,request);
+    };
+    page.mouse={click:async()=>{mouseDispatches++;throw new Error('Unexpected mouse input');}};
+    const out=await publishChannels(input,ctx);
+    assert.equal(out.state,'error');assert.equal(locatorAttempts,1);assert.equal(mouseDispatches,0);
+    assert.equal(ctx.draft.submission_started,undefined);assert.equal(writes.at(-1).submission_started,undefined);
+    page.click=click;page.evaluate=evaluate;page.state.submitEnabled=true;page.successAfterClick=true;
+    assert.equal((await publishChannels(input,ctx)).state,'published');
+    assert.equal(submitted(page),1);assert.equal(mouseDispatches,0);
+  }
+});
+
+test('any native fallback mouse dispatch failure retains the lock even with a lookalike no-input message',async()=>{
+  for(const message of ['Transport lost after mouse dispatch','EGO_USER_CONTROL: control is with user',
+    'Locator matched 1 elements, but none can receive input; <wujie-app> intercepts pointer events']) {
+    const {ctx,input}=await ready(),page=ctx.page,evaluate=page.evaluate.bind(page);
+    let locatorAttempts=0,mouseDispatches=0;
+    page.click=async()=>{
+      locatorAttempts++;
+      throw new Error('Locator matched 1 elements, but none can receive input; <wujie-app> intercepts pointer events');
+    };
+    page.evaluate=async(fn,request)=>request?.mode==='clickPoint'?{x:10,y:20}:evaluate(fn,request);
+    page.mouse={click:async()=>{mouseDispatches++;throw new Error(message);}};
+    assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+    assert.equal(ctx.draft.submission_started,true);
+    assert.equal((await publishChannels(input,ctx)).state,'uncertain');
+    assert.equal(locatorAttempts,1);assert.equal(mouseDispatches,1);
+  }
+});
+
+test('a success observed during the Wujie fallback check is reconciled without clearing its lock',async()=>{
+  for(const matching of [true,false]) {
+    const {ctx,input}=await ready(),page=ctx.page,evaluate=page.evaluate.bind(page);let mouseDispatches=0;
+    page.click=async()=>{
+      Object.assign(page.state,{success:true,receiptSignature:'concurrent-fallback-success',
+        receiptTitle:matching?input.title:'其他作品的短标题'});
+      throw new Error('Locator matched 1 elements, but none can receive input; <wujie-app> intercepts pointer events');
+    };
+    page.evaluate=async(fn,request)=>request?.mode==='clickPoint'?{x:10,y:20}:evaluate(fn,request);
+    page.mouse={click:async()=>mouseDispatches++};
+    const expected=matching?'published':'uncertain';
+    assert.equal((await publishChannels(input,ctx)).state,expected);
+    assert.equal(ctx.draft.submission_started,true);assert.equal(mouseDispatches,0);
+    assert.equal((await publishChannels(input,ctx)).state,expected);assert.equal(mouseDispatches,0);
+  }
+});
+
 test('native clearing input.files after decoding still accepts exact approved complete canvas pixels',async()=>{
   const page=new FakePage(),{ctx}=context(page),input=pairedInput('cleared-input'),upload=page.setInputFiles.bind(page);
   page.setInputFiles=async(selector,files)=>{await upload(selector,files);if(selector===CHANNELS_SELECTORS.coverFile){page.nativeCoverProof.files=[];page.state.coverUploadFiles=[];}};
@@ -633,7 +859,7 @@ test('native clearing input.files after decoding still accepts exact approved co
 });
 
 test('browser-level interruptions remain structured even after the durable submission boundary',async()=>{
-  for(const point of ['prepare','click','receipt','reconcile']) {
+  for(const point of ['prepare','click','reconcile']) {
     const message='EGO_USER_CONTROL: control is with user; do not retry';
     let ctx,input=data();
     if(point==='prepare') {
@@ -643,16 +869,20 @@ test('browser-level interruptions remain structured even after the durable submi
     }
     ({ctx,input}=await ready());
     if(point==='click')ctx.page.beforeClick=selector=>{if(selector===CHANNELS_SELECTORS.publish)throw new Error(message);};
-    if(point==='receipt')ctx.page.waitForFunction=async()=>{throw new Error(message);};
     if(point==='reconcile'){ctx.draft.submission_started=true;ctx.page.evaluate=async()=>{throw new Error(message);};}
     const out=await publishChannels(input,ctx);
     assert.equal(out.state,'uncertain');assert.equal(out.workspace_blocked,true);assert.equal(out.control_required,true);
     assert.equal(ctx.draft.submission_started,true);
   }
 });
-test('ordinary missing receipt stays uncertain without blocking independent platforms',async()=>{
-  const {ctx,input}=await ready(),out=await publishChannels(input,ctx);
-  assert.equal(out.state,'uncertain');assert.equal(out.workspace_blocked,undefined);assert.equal(out.control_required,undefined);
+test('a completed click survives a page transition and propagates browser-level control loss',async()=>{
+  for(const blocked of [false,true]) {
+    const {ctx,input}=await ready();
+    ctx.page.beforeClick=()=>{ctx.page.evaluate=async()=>{throw new Error(blocked?'EGO_USER_CONTROL: control is with user':'Execution context destroyed');};};
+    const out=await publishChannels(input,ctx);
+    assert.equal(out.state,'published');assert.equal(!!out.workspace_blocked,blocked);assert.equal(!!out.control_required,blocked);
+    assert.equal(submitted(ctx.page),1);
+  }
 });
 
 test('native default covers finish and stabilize before the first copy baseline is recorded',async()=>{

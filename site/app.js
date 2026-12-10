@@ -2,6 +2,7 @@ import {mountComments} from "./comments.js?v=1";
 import {mountAnalytics} from "./analytics.js?v=3";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
 import {mountPublisher} from "./publisher.js?v=5";
+import {mountXImport, mountAttachments} from "./x-import.js?v=1";
 import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=2";
 import {mountGenerationPrompt} from "./generation-prompt.js?v=1";
 import {publications, publicationFor, refreshPublications, subscribePublications,
@@ -21,6 +22,7 @@ const get = (id) => document.getElementById(id);
 let entries = [];
 let scope = 'all';
 let collection = 'pending';
+let linkedImport = '';
 let retainedEntry;
 let shownEntry;
 let refreshingHistory = false;
@@ -254,6 +256,8 @@ function pendingEntries() {
 }
 
 function contextFor(entry) {
+  const job = xImports.jobFor(entry);
+  if (job) return {edition: job.edition, date:job.edition.slice(0,10), imported:true};
   if (entries.includes(entry)) return {edition: batchEdition, date: batchDate, selectionHistory: Boolean(batchId)};
   const record = publicationFor(entry.id);
   return {edition: record?.edition || batchEdition, date: record?.edition?.slice(0, 10) || batchDate, history: true};
@@ -268,8 +272,10 @@ function matchesState(entry, value) {
 }
 
 function changeCollection(next) {
-  if (!['pending', 'sent'].includes(next) || next === collection) return;
+  if (!['pending', 'sent', 'imports'].includes(next) || next === collection) return;
   navigationRevision++;
+  linkedImport = '';
+  if (next === 'imports') void xImports.refresh();
   retainedEntry = undefined;
   collection = next;
   selectedId = undefined;
@@ -483,12 +489,15 @@ function renderList(previous) {
     const hasFilters = get('query').value.trim() || scope !== 'all' || get('media-filter').value !== 'all' || get('state-filter').value !== 'all';
     const connection = historyConnection();
     const msg = hasFilters ? '没有符合当前筛选的选题。'
+      : collection === 'imports' ? xImports.emptyMessage()
       : collection === 'sent' ? (connection.loading && !connection.loaded ? '正在读取发送记录…' : '还没有发送记录。')
       : entries.length ? '待发送已清空。' : '这期暂时没有选题。';
     if (list.firstElementChild?.dataset.message !== msg) {
       const historyAvailable = collection === 'pending' && sentEntries().length;
-      const panel = empty(msg, hasFilters ? '清除筛选' : historyAvailable ? '查看已发送' : '',
-        hasFilters ? clearFilters : () => changeCollection('sent'));
+      const panel = collection === 'imports' && !hasFilters
+        ? empty(msg, '导入 X 链接', () => xImports.open())
+        : empty(msg, hasFilters ? '清除筛选' : historyAvailable ? '查看已发送' : '',
+            hasFilters ? clearFilters : () => changeCollection('sent'));
       panel.dataset.message = msg;
       for (const node of list.children) {
         cardVisibility.unobserve(node);
@@ -552,8 +561,11 @@ function renderList(previous) {
 
 function writeRoute(push = false) {
   const url = new URL(location.href);
-  const values = {batch: batchId, scope, view: collection === 'sent' ? 'sent' : '', media: get('media-filter').value, state: get('state-filter').value,
-    q: get('query').value, pick: detailRequested ? selectedId : ''};
+  const importing = collection === 'imports';
+  const job = importing && detailRequested && xImports.jobFor(visible.find(entry => entry.id === selectedId));
+  const values = {batch: batchId, scope, view: collection === 'pending' ? '' : collection,
+    media:get('media-filter').value, state:get('state-filter').value, q:get('query').value,
+    pick: !importing && detailRequested ? selectedId : '', import: importing ? linkedImport || job?.id : ''};
   for (const [key, value] of Object.entries(values)) {
     const isFilter = ['scope', 'media', 'state'].includes(key);
     if (!value || (isFilter && value === 'all')) url.searchParams.delete(key);
@@ -565,7 +577,9 @@ function writeRoute(push = false) {
 
 function readRoute() {
   const params = new URLSearchParams(location.search);
-  collection = params.get('view') === 'sent' || params.get('state') === 'posted' ? 'sent' : 'pending';
+  linkedImport = /^[1-9]\d{0,19}$/.test(params.get('import')) ? params.get('import') : '';
+  collection = linkedImport || params.get('view') === 'imports' ? 'imports'
+    : params.get('view') === 'sent' || params.get('state') === 'posted' ? 'sent' : 'pending';
   retainedEntry = undefined;
   scope = Object.hasOwn(scopeLabels, params.get('scope')) ? params.get('scope') : 'all';
   for (const [id, key] of [['media-filter', 'media'], ['state-filter', 'state']]) {
@@ -575,7 +589,9 @@ function readRoute() {
   }
   get('query').value = params.get('q') || '';
   selectedId = params.get('pick') || history.state?.picksFocus;
-  detailRequested = Boolean(params.get('pick'));
+  detailRequested = collection !== 'imports' && Boolean(params.get('pick'));
+  if (linkedImport) xImports.open(linkedImport);
+  else if (collection === 'imports') void xImports.refresh();
 }
 
 function focusList(id, scroll, top) {
@@ -816,9 +832,9 @@ function configureCompose(detail, entry, attachment, context) {
     return;
   }
   web.href = webUrl;
-  if (context.history) {
+  if (context.history || context.imported) {
     composeLabel.textContent = '去 X 网页版';
-    hint.textContent = '历史素材可从下方下载。';
+    hint.textContent = '素材可从下方下载。';
     return;
   }
   if (/^Win/i.test(navigator.userAgentData?.platform || navigator.platform)) {
@@ -1003,7 +1019,11 @@ function renderPreview(entry, direction = 0) {
   mountPublisher(detail, entry, {...context, markSource: markDraftSource, inform, copyBody});
   renderPublicationSummary(detail, entry);
   query('.owner-tools').hidden = collection === 'sent' || !entries.includes(entry);
-  if (publicationFor(entry.id)?.context_available === false && !entries.includes(entry)) query('.publish-open').hidden = true;
+  if (context.imported) {
+    query('.votes').hidden = true;
+    query('.publish-local').href = 'http://127.0.0.1:18741/?import=' + xImports.jobFor(entry).id;
+    mountAttachments(detail, entry);
+  } else if (publicationFor(entry.id)?.context_available === false && !entries.includes(entry)) query('.publish-open').hidden = true;
   if (entry.media && postFile) {
     const attachment = entry.media;
     const view = query('.media-view');
@@ -1165,7 +1185,7 @@ function renderPreview(entry, direction = 0) {
 
 function changeFlag(id, key, value, message, selector) {
   const old = flagFor(id)[key] ?? (key === 'saved' ? false : '');
-  const original = entries.find(item => item.id === id) || visible.find(item => item.id === id) || (shownEntry?.id === id ? shownEntry : undefined);
+  const original = visible.find(item => item.id === id) || (shownEntry?.id === id ? shownEntry : undefined) || entries.find(item => item.id === id);
   const context = original ? contextFor(original) : {edition: batchEdition};
   const oldManualAt = publicationFor(id)?.manual_at ?? null;
   const restoreScroll = window.scrollY;
@@ -1281,7 +1301,7 @@ function render({passive = false} = {}) {
   const focusInDetail = get('preview').contains(document.activeElement);
   const sent = sentEntries();
   const pending = pendingEntries();
-  const pool = collection === 'sent' ? sent : pending;
+  const pool = collection === 'imports' ? xImports.entries() : collection === 'sent' ? sent : pending;
   for (const entry of pool) if (!searchIndex.has(entry.id) || cardEntries.get(entry.id) !== entry) searchIndex.set(entry.id, searchableText(entry));
   const candidates = pool.filter(entry =>
     (scope === 'all' || entry.scope === scope || entry.repository?.domain === scope || (scope === 'github' && entry.repository))
@@ -1315,12 +1335,12 @@ function render({passive = false} = {}) {
   for (const button of get('collections').querySelectorAll('button')) button.setAttribute('aria-pressed', String(button.dataset.collection === collection));
   get('sent-count').textContent = sent.length || '';
   get('state-filter').hidden = collection === 'sent';
-  get('query').placeholder = collection === 'sent' ? '搜索发送记录' : '搜索选题';
+  get('query').placeholder = collection === 'imports' ? '搜索导入记录' : collection === 'sent' ? '搜索发送记录' : '搜索选题';
   const connection = historyConnection();
   const historyStatus = get('history-status');
   historyStatus.hidden = collection !== 'sent' || !connection.disconnected;
   historyStatus.querySelector('span').textContent = connection.loaded ? '本机未连接，显示已保存记录' : '连接本机后可读取发送记录';
-  get('workspace').querySelector('.filters').hidden = !entries.length && !sent.length;
+  get('workspace').querySelector('.filters').hidden = !entries.length && !sent.length && !pool.length;
   get('list').toggleAttribute('data-long', pool.length > 40);
   const count = (filtered ? visible.length + ' / ' + pool.length : pool.length) + ' 条';
   if (get('count').textContent !== count) {
@@ -1435,7 +1455,7 @@ async function load(refresh = false, automatic = false, targetId = new URLSearch
     workspace.dataset.edition = batchEdition;
     workspace.dataset.batch = batchId;
     get('return-latest').hidden = !batchId;
-    get('return-latest').href = historyURL('', location.href);
+    get('return-latest').href = historyURL('', batchHref());
     batchHistory.setCurrent(batchId,batchEdition);
     document.dispatchEvent(new Event('picks:edition'));
     workspace.querySelector('.filters').hidden = !entries.length;
@@ -1468,7 +1488,7 @@ async function load(refresh = false, automatic = false, targetId = new URLSearch
 }
 
 async function selectBatch(id) {
-  const url = historyURL(id, location.href);
+  const url = historyURL(id, batchHref());
   if (id === batchId && batchLoaded) { changeCollection('pending'); return true; }
   navigationRevision++;
   history.pushState(null, '', url);
@@ -1480,7 +1500,42 @@ async function selectBatch(id) {
   return selected;
 }
 
+// The import identifies one local post. Do not carry it to an unrelated daily batch.
+function batchHref() {
+  const url = new URL(location.href);
+  url.searchParams.delete('import');
+  return url.href;
+}
+
+const xImports = mountXImport({
+  inform,
+  changed() {
+    if (collection === 'imports') render({passive:true});
+  },
+  dismiss() {
+    if (linkedImport) { linkedImport = ''; render(); }
+  },
+  select(job) {
+    navigationRevision++;
+    linkedImport = '';
+    collection = 'imports';
+    retainedEntry = undefined;
+    scope = 'all';
+    get('query').value = '';
+    get('media-filter').value = get('state-filter').value = 'all';
+    selectedId = job.entry.id;
+    detailRequested = true;
+    render();
+    keepSelectedVisible();
+    const opener = get('preview').querySelector('.publish-open');
+    if (shownEntry === job.entry && opener?.getAttribute('aria-expanded') === 'false') opener.click();
+    get('preview').querySelector('.detail-title')?.focus({preventScroll:true});
+    if (mobile.matches) window.scrollTo(0, 0);
+  }
+});
+
 const batchHistory = mountBatchHistory({
+  href: batchHref,
   button:get('batch-history-open'), panel:get('batch-history-panel'),
   list:get('batch-history-list'), status:get('batch-history-status'),
   latest:get('batch-history-latest'), close:get('batch-history-close'), select:selectBatch, inform,

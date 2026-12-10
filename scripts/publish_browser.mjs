@@ -1,3 +1,4 @@
+import {appendFileSync} from 'node:fs';
 import {readFile, stat} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
@@ -5,9 +6,10 @@ import {prepareX, publishX} from './x_draft.mjs';
 import {prepareXhs, publishXhs} from './xhs_publish.mjs';
 import {prepareDouyin, publishDouyin} from './douyin_publish.mjs';
 import {prepareKuaishou, publishKuaishou} from './kuaishou_publish.mjs';
+import {isLegacyKuaishouBodyDraft} from './shortvideo_common.mjs';
 import {prepareBilibili, publishBilibili} from './bilibili_publish.mjs';
 import {prepareChannels, publishChannels} from './channels_publish.mjs';
-import {openTaskWorkspace, saveTaskWorkspace, finishTaskWorkspace, cleanupTaskWorkspace, hasTaskControl} from './task_space.mjs';
+import {openTaskWorkspace, saveTaskWorkspace, finishTaskWorkspace, cleanupTaskWorkspace, hasTaskControl, hasPendingDrafts} from './task_space.mjs';
 
 const originsFor = {
   x: ['https://x.com'], xhs: ['https://creator.xiaohongshu.com','https://www.xiaohongshu.com'],
@@ -32,7 +34,20 @@ const platformURL = (platform, value) => {
     return !url.username && !url.password && originsFor[platform].includes(url.origin);
   } catch { return false; }
 };
-const output = event => console.log('PUBLISH_EVENT ' + JSON.stringify(event));
+// Ego can deliver console output in a single batch at the end of a round.
+// The request directory belongs to just this invocation, including retries.
+let eventNumber = 0;
+const output = event => {
+  if (globalThis.xPicksPublishProgress && globalThis.xPicksPublishRequest) {
+    const line = JSON.stringify({...event, _progress: ++eventNumber});
+    try {
+      appendFileSync(path.join(path.dirname(globalThis.xPicksPublishRequest), 'events.ndjson'), line + '\n', 'utf8');
+    } catch { /* The ordinary CLI stream still carries the same event. */ }
+    console.log('PUBLISH_EVENT ' + line);
+  } else {
+    console.log('PUBLISH_EVENT ' + JSON.stringify(event));
+  }
+};
 const platformNames = {x:'X',xhs:'小红书',douyin:'抖音',kuaishou:'快手',bilibili:'B 站',channels:'视频号'};
 // A platform may need manual review without preventing independent approved platforms
 // from finishing. Only a browser-level interruption stops the whole owned Space.
@@ -70,7 +85,8 @@ async function selectPage(task, state, data, platform, save) {
   const tab = previous && tabs.find(tab => tab.targetId === previous.target && platformURL(platform, tab.url));
   if (tab) {
     const page = tab.label ? task.page(tab.label) : await task.adopt(tab.page);
-    return {page, draft: previous, resumeDraft: previous.resumeDraft, saveDraft: () => save(data.workspace_file, state)};
+    return {page, draft: previous, resumeDraft: previous.resumeDraft, freshUpload: previous.freshUpload === true,
+      saveDraft: () => save(data.workspace_file, state)};
   }
   const submitted = previous?.submission_started || previous?.published;
   if (data.action !== 'open' && submitted) return {draft: previous, locked: true};
@@ -79,14 +95,39 @@ async function selectPage(task, state, data, platform, save) {
   const page = blank ? task.page(blank.label) : await task.newPage();
   const target = (await task.tabs()).find(tab => tab.label === page.label)?.targetId;
   if (!target) throw new Error('没有找到平台编辑标签页。');
+  // A lost editor may retain only the original, same-revision recovery candidate.
+  // Per-page review proof is deliberately not inherited by the replacement target.
   const restore = !submitted && ['douyin','kuaishou'].includes(platform)
-    ? (previous?.ready ? previous : previous?.resumeDraft) : null;
+    ? (previous?.ready ? previous : previous?.resumeDraft ||
+      (platform === 'kuaishou' && isLegacyKuaishouBodyDraft(previous) ? previous : null)) : null;
   const resumeDraft = restore ? {...restore, resumeDraft: undefined} : undefined;
   const draft = submitted ? {...previous, target} : {target, token: randomUUID(), ready: false,
-    ...(resumeDraft ? {resumeDraft} : {})};
+    ...(resumeDraft ? {resumeDraft} : {}),
+    ...(platform === 'kuaishou' && previous?.freshUpload ? {freshUpload:true} : {})};
   state.drafts[key] = draft;
   await save(data.workspace_file, state);
-  return {page, draft, created: true, resumeDraft, saveDraft: () => save(data.workspace_file, state)};
+  return {page, draft, created: true, resumeDraft, freshUpload: draft.freshUpload === true,
+    saveDraft: () => save(data.workspace_file, state)};
+}
+
+// Kuaishou sometimes restores a different native video after an upload starts.
+// Isolate it in its original tab. It must survive cleanup even if the new post succeeds.
+async function separateKuaishouUpload(task, state, data, context, save) {
+  const key = data.draft_key + '/kuaishou/' + (data.revisions.kuaishou || 0);
+  const previous = state.drafts[key];
+  if (previous !== context.draft || !previous?.kuaishou?.upload_started || previous.ready
+      || previous.submission_started || previous.published || previous.freshUpload
+      || state.drafts[key + '/preserved']) return null;
+  const page = await task.newPage();
+  const tab = (await task.tabs()).find(t => t.label === page.label && t.openedBy === 'agent'
+    && t.url === 'about:blank' && t.targetId && t.targetId !== previous.target);
+  if (!tab) throw new Error('没有找到新的快手上传页，已保留原草稿。');
+  const draft = {target:tab.targetId, token:randomUUID(), ready:false, freshUpload:true};
+  state.drafts[key + '/preserved'] = previous;
+  state.drafts[key] = draft;
+  const saveDraft = () => save(data.workspace_file, state);
+  if (await saveDraft() === false) throw new Error('无法保存新上传页记录，已停止操作。');
+  return {page, draft, created:true, freshUpload:true, saveDraft};
 }
 
 export async function runPublish(data, {
@@ -102,7 +143,7 @@ export async function runPublish(data, {
   let manual = data.action === 'open';
   const report = (platform, value) => {
     result.platforms[platform] = value;
-    manual ||= needsUser(value) || value?.keep_draft_workspace === true;
+    manual ||= needsUser(value) || value?.keep_draft_workspace === true || value?.state === 'ready';
     emit({platform, ...value});
   };
   const paused = (message = '任务 Space 已暂停，恢复控制后可继续。', blockedBy = 'workspace') =>
@@ -117,9 +158,10 @@ export async function runPublish(data, {
   };
   const handoffReason = () => {
     if (data.action === 'open') return '请在任务 Space 中查看草稿。';
-    const pending = Object.entries(result.platforms).filter(([,value]) => (needsUser(value) || value.keep_draft_workspace === true) && value.state !== 'blocked');
+    const pending = Object.entries(result.platforms).filter(([,value]) => (needsUser(value) || value.keep_draft_workspace === true || ['ready','error'].includes(value.state)) && value.state !== 'blocked');
     if (pending.length) return pending.map(([platform,value]) =>
-      platformNames[platform] + '：' + String(value.message || '请核对平台状态。').slice(0, 90)).join('；').slice(0, 300);
+      platformNames[platform] + '：' + String(value.message || (value.state === 'ready' ? '草稿已准备，编辑页已保留，可继续发布。' : '请核对平台状态。')).slice(0, 90)).join('；').slice(0, 300);
+    if (Object.keys(state.drafts).some(key => key.endsWith('/preserved'))) return '原快手草稿已保留在任务 Space 中。';
     return Object.values(result.platforms).find(value => value.state === 'blocked')?.message || '待你在任务 Space 中处理。';
   };
   emit({workspace:{state:'running'}});
@@ -134,6 +176,9 @@ export async function runPublish(data, {
         const intent = data.actions[platform];
         const part = {...data.copy[platform], draft_key: data.draft_key,
           confirm_publish: intent === 'publish' && data.confirm_publish === true};
+        if (platform !== 'kuaishou' || data.action !== 'publish' || !part.confirm_publish || part.resume_legacy_cover !== true) {
+          delete part.resume_legacy_cover;
+        }
         if (data.action === 'open') {
           if (context.created && !context.draft.submission_started && !context.draft.published) {
             emit({platform, state:'preparing', message:'正在恢复草稿…'});
@@ -158,6 +203,20 @@ export async function runPublish(data, {
         }
         emit({platform, state:'preparing', message:'正在上传素材并填写文案…'});
         let value = await adapters[platform].prepare(part, context);
+        if (platform === 'kuaishou' && value.state === 'user_editing' && value.recovery === 'kuaishou_fresh_upload'
+            && !blocksWorkspace(value) && !context.freshUpload) {
+          if (!await control(state)) { retainRemaining(index); break; }
+          if (await cancelled(data.cancel_file)) { report(platform, {state:'cancelled', message:'已取消，原草稿已保留。'}); continue; }
+          const fresh = await separateKuaishouUpload(task, state, data, context, save);
+          if (fresh) {
+            context = fresh;
+            if (!await control(state)) { retainRemaining(index); break; }
+            if (await cancelled(data.cancel_file)) { report(platform, {state:'cancelled', message:'已取消，原草稿已保留。'}); continue; }
+            emit({platform, state:'preparing', message:'已保留快手旧稿，正在独立页面上传本次视频…'});
+            delete part.resume_legacy_cover;
+            value = await adapters[platform].prepare(part, context);
+          }
+        }
         if (needsUser(value)) {
           report(platform, value);
           if (blocksWorkspace(value)) { stopForWorkspace(index + 1, value, platform); break; }
@@ -192,6 +251,14 @@ export async function runPublish(data, {
     }
   } finally {
     try {
+      // Preserve live, unfinished editors through transient errors and retries.
+      // Historical revisions without a tab must not keep completed work open.
+      let liveDrafts = state.drafts;
+      try {
+        const targets = new Set((await task.tabs()).map(tab => tab.targetId));
+        liveDrafts = Object.fromEntries(Object.entries(state.drafts).filter(([,draft]) => targets.has(draft.target)));
+      } catch { /* Lost observation must preserve pending work. */ }
+      manual ||= hasPendingDrafts(liveDrafts);
       result.workspace = await complete(task, state, {
         mode: manual ? 'handoff' : 'close',
         reason: manual ? handoffReason() : undefined,

@@ -156,17 +156,76 @@ test('submission lock is durable before the only final click and success is idem
   assert.equal((await publish(data,ctx)).state,'published');assert.equal(ctx.draft.published,true);assert.equal(clicks(ctx.page),1);
   assert.equal((await publish(data,ctx)).state,'published');assert.equal((await prepare(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
 });
-test('a pre-existing success label cannot be treated as this submission receipt', async () => {
-  const {ctx,data}=await prepared();ctx.page.state.receipt={key:'old',success:true,observed_at:Date.now(),url:config.reviewUrl};
-  assert.equal((await publish(data,ctx)).state,'uncertain');assert.equal(ctx.draft.published,undefined);assert.equal(clicks(ctx.page),1);
+test('a completed Douyin click publishes without waiting for a receipt or navigating to management', async () => {
+  assert.equal(config.successOnClick,true);
+  for(const oldReceipt of [null,{key:'old',success:true,observed_at:Date.now(),url:config.reviewUrl}]) {
+    const {ctx,data,writes}=await prepared();
+    ctx.page.state.receipt=oldReceipt;
+    ctx.page.actions.length=0;
+    let receiptWaits=0;
+    ctx.page.onWait=(_,fn)=>{if(String(fn).includes('__xpicksShortvideoReceipt'))receiptWaits++;};
+    const outcome=await publish(data,ctx);
+    assert.equal(outcome.state,'published');assert.match(outcome.message,/已点击发布/);
+    assert.equal(ctx.draft.ready,false);assert.equal(writes.at(-1).published,true);
+    assert.equal(new Date(ctx.draft.submission_clicked_at).toISOString(),ctx.draft.published_at);
+    assert.equal(writes.at(-1).submission_clicked_at,ctx.draft.published_at);
+    assert.equal(receiptWaits,0);assert.equal(ctx.page.actions.includes('goto'),false);
+    assert.equal((await publish(data,ctx)).state,'published');
+    assert.equal((await prepare(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
+  }
+});
+test('a rejected submission or an intervening prompt cannot count as published',async()=>{
+  for(const patch of [{errors:['发布失败']},{login:true},{blocked:true},{submitConfirmation:'blocked'}]){
+    const {ctx,data,writes}=await prepared();
+    ctx.page.beforeClick=()=>Object.assign(ctx.page.state,patch);
+    const outcome=await publish(data,ctx);
+    assert.ok(['error','login','user_editing'].includes(outcome.state),outcome.message);
+    assert.equal(clicks(ctx.page),1);assert.equal(ctx.draft.submission_clicked_at,undefined);
+    assert.equal(ctx.draft.published,undefined);assert.equal(writes.at(-1).submission_started,undefined);
+  }
+});
+test('a final checkpoint failure keeps the click successful and the prior submission lock intact',async()=>{
+  for(const fail of [async()=>false,async()=>{throw new Error('disk full');}]) {
+    const {ctx,data,writes}=await prepared(),save=ctx.saveDraft;
+    ctx.saveDraft=()=>ctx.draft.published?fail():save();
+    const outcome=await publish(data,ctx);
+    assert.equal(outcome.state,'published');assert.equal(ctx.draft.published,true);
+    assert.equal(writes.at(-1).submission_started,true);
+    assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
+  }
+});
+test('one exact confirmation of the same Douyin draft is allowed, never an unrelated edited draft',async()=>{
+  for(const mode of ['accepted','edited','rejected','interrupted']) {
+    const {ctx,data}=await prepared(),page=ctx.page;
+    let actions=0;
+    page.beforeClick=()=>{
+      actions++;
+      assert.equal(ctx.draft.submission_clicked_at,undefined);
+      if(actions===1) {
+        page.state.submitConfirmation='确认发布';
+        if(mode==='edited')page.state.title='刚修改的标题';
+      } else {
+        if(mode==='interrupted')throw new Error('connection lost after dispatch');
+        page.state.submitConfirmation='';
+        if(mode==='rejected')page.state.errors=['发布失败'];
+      }
+    };
+    const outcome=await publish(data,ctx);
+    assert.equal(actions,mode==='edited'?1:2,mode+': '+outcome.message);
+    assert.equal(outcome.state,({accepted:'published',edited:'user_editing',rejected:'error',interrupted:'uncertain'})[mode],mode);
+    assert.equal(!!ctx.draft.submission_clicked_at,mode==='accepted');
+    if(mode==='interrupted'||mode==='accepted'){
+      await publish(data,ctx);assert.equal(actions,2);
+    }
+  }
 });
 test('a lost click receipt never triggers a second click', async () => {
   const {ctx,data}=await prepared();ctx.page.clickError=true;
   assert.equal((await publish(data,ctx)).state,'uncertain');assert.equal((await publish(data,ctx)).state,'uncertain');
   assert.equal((await prepare(data,ctx)).state,'uncertain');assert.equal(clicks(ctx.page),1);
 });
-test('missing or wrong fresh receipt remains uncertain; correct late receipt resolves once', async () => {
-  const {ctx,data}=await prepared();
+test('an interrupted click retains the lock until an exact late receipt can confirm it', async () => {
+  const {ctx,data}=await prepared();ctx.page.clickError=true;
   assert.equal((await publish(data,ctx)).state,'uncertain'); const key=ctx.draft.submission_receipt_key;
   ctx.page.state.receipt={key:'other',success:true,observed_at:Date.now(),url:config.reviewUrl};
   assert.equal((await publish(data,ctx)).state,'uncertain');
@@ -182,9 +241,57 @@ test('both throwing and false persistence prevent the final click', async () => 
     assert.equal((await publish(data,ctx)).state,'uncertain');assert.equal(clicks(ctx.page),0);
   }
 });
-test('user edits during durable write stop before clicking', async () => {
+test('user edits during durable write stop without retaining an unattempted submit lock', async () => {
   const {ctx,data}=await prepared();ctx.saveDraft=async()=>{if(ctx.draft.submission_started)ctx.page.state.text='用户刚改了';};
-  assert.equal((await publish(data,ctx)).state,'uncertain');assert.equal(clicks(ctx.page),0);
+  assert.equal((await publish(data,ctx)).state,'user_editing');assert.equal(clicks(ctx.page),0);
+  assert.equal(ctx.draft.submission_started,undefined);
+  assert.equal(ctx.page.state.text,'用户刚改了');
+  assert.equal((await publish(data,ctx)).state,'user_editing');assert.equal(clicks(ctx.page),0);
+});
+
+test('a transient lock save failure can retry after durable rollback without duplicating uploads', async () => {
+  for (const failure of ['throw','false']) {
+    const {ctx,data,writes}=await prepared(), save=ctx.saveDraft;
+    let first=true;
+    ctx.saveDraft=async()=>{await save();if(first){first=false;if(failure==='throw')throw new Error('temporary disk failure');return false;}};
+    assert.equal((await publish(data,ctx)).state,'error');
+    assert.equal(clicks(ctx.page),0);assert.equal(ctx.draft.submission_started,undefined);
+    assert.equal(writes.at(-1).submission_started,undefined);
+    ctx.page.publishSuccess=true;
+    assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
+    assert.equal(ctx.page.actions.filter(a=>a==='upload').length,1);
+  }
+});
+
+test('a final readiness change keeps the draft retryable and never clicks a disabled button', async () => {
+  for (const change of [{submitEnabled:false},{mediaReady:false},{uploadBusy:true},{coverOpen:true},{errors:['暂时处理中']}]) {
+    const {ctx,data,writes}=await prepared(), save=ctx.saveDraft, before=structuredClone(ctx.page.state);
+    let once=true;
+    ctx.saveDraft=async()=>{await save();if(once&&ctx.draft.submission_started){once=false;Object.assign(ctx.page.state,change);}};
+    assert.equal((await publish(data,ctx)).state,'error');assert.equal(clicks(ctx.page),0);
+    assert.equal(writes.at(-1).submission_started,undefined);
+    Object.assign(ctx.page.state,before);ctx.page.publishSuccess=true;
+    assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
+  }
+});
+
+test('a final observation failure before click is recoverable after its lock is cleared on disk', async () => {
+  const {ctx,data,writes}=await prepared(), save=ctx.saveDraft, evaluate=ctx.page.evaluate.bind(ctx.page);
+  let fail=false, once=true;
+  ctx.saveDraft=async()=>{await save();if(once&&ctx.draft.submission_started){once=false;fail=true;}};
+  ctx.page.evaluate=async(fn,arg)=>{if(fail&&String(fn).includes('const shortvideoState')){fail=false;throw new Error('temporary page observation failure');}return evaluate(fn,arg);};
+  assert.equal((await publish(data,ctx)).state,'error');assert.equal(clicks(ctx.page),0);
+  assert.equal(writes.at(-1).submission_started,undefined);
+  ctx.page.publishSuccess=true;
+  assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
+});
+
+test('a fresh success arriving before our click is confirmed without clearing its submission evidence', async () => {
+  const {ctx,data,writes}=await prepared(), save=ctx.saveDraft;
+  ctx.saveDraft=async()=>{await save();if(ctx.draft.submission_started)ctx.page.state.receipt={key:ctx.draft.submission_receipt_key,success:true,observed_at:Date.now(),url:config.reviewUrl};};
+  assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),0);
+  assert.equal(ctx.draft.submission_started,true);assert.equal(writes.at(-1).published,true);
+  assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),0);
 });
 test('upload, modal, validation error and disabled submit are not publishable', async () => {
   for(const extra of [{uploadBusy:true},{coverOpen:true},{errors:['正文超出长度']},{submitEnabled:false}]){
@@ -470,15 +577,13 @@ test('a prepared draft without a restorable fingerprint keeps its editor availab
   assert.equal(clicks(ctx.page),1);
 });
 
-for (const phase of ['click', 'receipt wait', 'locked receipt read']) {
+for (const phase of ['click', 'locked receipt read']) {
   test('native control interruption during ' + phase + ' preserves the submit lock and blocks the workspace', async () => {
     const {ctx,data} = await prepared();
     const failure = new Error('Browser permission prompt requires user action.');
     if (phase === 'click') ctx.page.beforeClick = () => { throw failure; };
-    if (phase === 'receipt wait') ctx.page.onWait = (arg,fn) => {
-      if (String(fn).includes('__xpicksShortvideoReceipt')) throw failure;
-    };
     if (phase === 'locked receipt read') {
+      ctx.page.clickError=true;
       assert.equal((await publish(data,ctx)).state,'uncertain');
       const evaluate = ctx.page.evaluate.bind(ctx.page);
       ctx.page.evaluate = async (fn,arg) => {

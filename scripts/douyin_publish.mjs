@@ -16,7 +16,7 @@ export const DOUYIN_SELECTORS = Object.freeze({
 });
 export const DOUYIN_CONFIG = Object.freeze({
   key: 'douyin', name: '抖音', host: 'creator.douyin.com', entryUrl: DOUYIN_ENTRY_URL,
-  reviewUrl: DOUYIN_REVIEW_URL,
+  reviewUrl: DOUYIN_REVIEW_URL, successOnClick: true,
   editPaths: ['/creator-micro/content/upload', '/creator-micro/content/post/video'],
   textLimit: 1000, maxBytes: 16 * 1024 ** 3, selectors: DOUYIN_SELECTORS,
   resultHosts: ['www.douyin.com', 'douyin.com'], resultPathPrefixes: ['/video/'],

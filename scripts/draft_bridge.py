@@ -42,7 +42,30 @@ def parse_link(raw):
     return parts[1], parts[2], edition, source
 
 
+@contextmanager
+def open_asset(archive, name):
+    """Use only the sealed local import directory or a validated batch archive."""
+    source = Path(archive)
+    if source.is_dir():
+        from publication_history import verified_asset
+        file = verified_asset(source / "media", name.removeprefix("media/"))
+        require(file is not None and file.stat().st_size <= MAX_SITE_BYTES, "导入原片缺失或已变化。")
+        with file.open("rb") as stream:
+            yield stream
+    else:
+        with ZipFile(source) as bundle:
+            info = bundle.getinfo(name)
+            require(0 < info.file_size <= MAX_SITE_BYTES, "原片大小异常")
+            with bundle.open(info) as stream:
+                yield stream
+
+
 def find_entry(directory, day, event, edition):
+    from x_imports import imported_entry
+    if day == edition[:10]:
+        imported = imported_entry(directory, event, edition)
+        if imported:
+            return imported
     archives = sorted(directory.glob(f"x-picks-{day}*.zip"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
     # Retained selection history remains publishable even when the original Temp ZIP has moved.
     history_root = directory / "x-picks-selection-history"
@@ -88,15 +111,13 @@ def prepare_request(link, directory, cache):
             except OSError:
                 pass
     if not target.is_file() or digest(target) != expected:
-        with ZipFile(path) as archive:
-            info = archive.getinfo(name)
-            require(0 < info.file_size <= MAX_SITE_BYTES, "原片大小异常")
+        with open_asset(path, name) as incoming:
             with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stage:
                 pending = Path(stage.name)
             try:
-                with archive.open(info) as source, pending.open("wb") as output:
-                    shutil.copyfileobj(source, output, 1024 * 1024)
-                require(digest(pending) == expected, "原片指纹与选题包不符，请重新导出选题包。")
+                with pending.open("wb") as output:
+                    shutil.copyfileobj(incoming, output, 1024 * 1024)
+                require(digest(pending) == expected, "原片指纹与选题不符，请重新准备素材。")
                 os.replace(pending, target)
             finally:
                 pending.unlink(missing_ok=True)

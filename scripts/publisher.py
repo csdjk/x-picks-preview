@@ -16,10 +16,9 @@ import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote, urlsplit
-from zipfile import ZipFile
 
 from batch import EVENT, digest, require, timestamp
-from draft_bridge import ego_browser, find_entry, prepare_request
+from draft_bridge import ego_browser, find_entry, open_asset, prepare_request
 from platform_copy import default_copy, validate_copy, PLATFORM_ORDER, PLATFORM_NAMES, PLATFORM_LIMITS, source_credit
 from publication_history import aggregate, publish_targets, retain_media, verified_asset, MEDIA_FIELDS, instant
 
@@ -30,6 +29,7 @@ FINAL_LOCK = {"published", "uncertain"}
 STATES = BUSY | FINAL_LOCK | {"ready", "login", "user_editing", "blocked", "error", "cancelled"}
 RETRYABLE = {"error", "login", "user_editing", "blocked", "cancelled"}
 MAX_JOB_BYTES = 512000  # Durable entry/media snapshots; the HTTP request limit remains 120000.
+MAX_WORKSPACE_BYTES = 8 * 1024 * 1024
 WORKSPACE_STATES = {"running", "closed", "waiting_user", "cleanup_pending"}
 
 RESULT_HOSTS = {
@@ -57,8 +57,8 @@ def result_url(platform, value):
 @lru_cache(maxsize=128)
 def _animated_gif(archive, name, expected):
     from PIL import Image
-    with ZipFile(archive) as source:
-        data = source.read(name)
+    with open_asset(archive, name) as source:
+        data = source.read()
     require(hashlib.sha256(data).hexdigest() == expected, "动图校验失败，请重新准备。")
     with Image.open(io.BytesIO(data)) as picture:
         return getattr(picture, "n_frames", 1) > 1
@@ -263,8 +263,8 @@ def media_for_job(archives, cache, job):
             target = cache / Path(name).name
             if not target.is_file() or digest(target) != assets[name]:
                 require(archive is not None, "历史封面不可用，请重新准备。")
-                with ZipFile(archive) as source:
-                    data = source.read(name)
+                with open_asset(archive, name) as source:
+                    data = source.read()
                 require(hashlib.sha256(data).hexdigest() == assets[name], "封面校验失败，请重新准备。")
                 target.write_bytes(data)
             cover = str(target)
@@ -363,12 +363,54 @@ def compatible_gif(source, cache):
         pending.unlink(missing_ok=True)
     return str(target), "video/mp4"
 
+class _BrowserProgress:
+    """Consume live and delayed copies once, preserving order within each platform."""
+    def __init__(self, directory, notify):
+        self.path = Path(directory) / "events.ndjson"
+        self.notify = notify
+        self.offset = 0
+        self.latest = {}
+
+    def accept(self, line):
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            return
+        if not isinstance(event, dict):
+            return
+        channel = event.get("platform", "workspace")
+        if not isinstance(channel, str) or channel not in PLATFORMS | {"workspace"}:
+            return
+        seq = event.pop("_progress", None)
+        if seq is not None:
+            if type(seq) is not int or seq <= self.latest.get(channel, 0):
+                return
+            self.latest[channel] = seq
+        self.notify(event)
+
+    def drain(self):
+        try:
+            with self.path.open("rb") as stream:
+                stream.seek(self.offset)
+                data = stream.read(MAX_JOB_BYTES)
+        except OSError:
+            return  # The file appears on the first event. stdout remains a fallback.
+        # A concurrent append may end inside a UTF-8 code point.
+        end = data.rfind(b"\n") + 1
+        if end:
+            self.offset += end
+            for line in data[:end].splitlines():
+                self.accept(line)
+
+
 def run_browser(request, notify, root):
     with tempfile.TemporaryDirectory(prefix="request-", dir=root) as directory:
         request_file = Path(directory) / "request.json"
         atomic_json(request_file, request)
         script = PROJECT / "scripts/publish_browser.mjs"
-        code = "globalThis.xPicksPublishRequest=" + json.dumps(str(request_file)) + "; await import(" + json.dumps(script.as_uri()) + ")"
+        progress = _BrowserProgress(directory, notify)
+        code = ("globalThis.xPicksPublishProgress=true; globalThis.xPicksPublishRequest="
+                + json.dumps(str(request_file)) + "; await import(" + json.dumps(script.as_uri()) + ")")
         process = subprocess.Popen([str(ego_browser()), "nodejs", "-e", code], cwd=PROJECT,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
                                    errors="replace", bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -382,6 +424,7 @@ def run_browser(request, notify, root):
         deadline, finished, result = time.monotonic() + (60 if request["action"] == "cleanup" else max(900, 300 * len(request.get("platforms", [])))), False, None
         try:
             while not finished:
+                progress.drain()
                 if time.monotonic() > deadline:
                     raise TimeoutError("平台处理超时，请核对已打开的草稿。")
                 try:
@@ -389,10 +432,10 @@ def run_browser(request, notify, root):
                 except queue.Empty:
                     continue
                 if line is None:
+                    progress.drain()
                     finished = True
                 elif "PUBLISH_EVENT " in line:
-                    event = json.loads(line.split("PUBLISH_EVENT ", 1)[1])
-                    notify(event)
+                    progress.accept(line.split("PUBLISH_EVENT ", 1)[1])
                 elif "PUBLISH_RESULT " in line:
                     result = json.loads(line.split("PUBLISH_RESULT ", 1)[1])
             process.wait(timeout=5)
@@ -468,7 +511,71 @@ class Publisher:
                     atomic_json(self.root / ("job-" + job["id"] + ".json"), job)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
+        self._sync_workspace_receipts()
         self._kick_cleanup()
+
+    def _sync_workspace_receipts(self, event=None):
+        """Recover only exact, durable submission receipts, including late workers."""
+        jobs = [job for job in self.jobs.values()
+                if job["id"] != self.active and (event is None or job["event"] == event)
+                and any(item.get("state") != "published" for item in job["platforms"].values())]
+        if not jobs:
+            return
+        try:
+            file = self.root / "workspace.json"
+            if file.stat().st_size > MAX_WORKSPACE_BYTES:
+                return
+            record = json.loads(file.read_text(encoding="utf-8"))
+            tasks = record.get("taskSpaces") if isinstance(record, dict) else None
+            if not isinstance(tasks, dict):
+                return
+        except (OSError, ValueError):
+            return
+        for job in jobs:
+            prefix = "/".join((job["edition"][:10], job["event"], job["edition"], job["id"]))
+            key = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
+            task = tasks.get(key)
+            if (not isinstance(task, dict) or task.get("owner") != "x-picks-task-space-v1"
+                    or task.get("key") != key or not isinstance(task.get("name"), str)
+                    or not task["name"].startswith("选题任务 " + key[:10] + "-")
+                    or not isinstance(task.get("drafts"), dict)):
+                continue
+            changed = False
+            for platform, item in job["platforms"].items():
+                revision = item.get("revision")
+                if (platform not in PLATFORMS or item.get("intent") != "publish"
+                        or type(revision) is not int or revision < 0 or item.get("state") == "published"
+                        or item.get("receipt_job_id", job["id"]) != job["id"]
+                        or item.get("receipt_edition", job["edition"]) != job["edition"]):
+                    continue
+                draft = task["drafts"].get(prefix + "/" + platform + "/" + str(revision))
+                if not isinstance(draft, dict) or draft.get("submission_started") is not True:
+                    continue
+                state = "published" if draft.get("published") is True else "uncertain"
+                if item.get("state") == state:
+                    continue
+                item.update(state=state, can_retry=False, updated_at=time.time(),
+                            message="已恢复平台发布成功回执。" if state == "published"
+                            else "已恢复提交记录，请到平台核对结果，避免重复发布。")
+                item.pop("blocked_by", None)
+                url = result_url(platform, draft.get("url"))
+                if url:
+                    item["url"] = url
+                if state == "published":
+                    item["receipt_edition"], item["receipt_job_id"] = job["edition"], job["id"]
+                    # A workspace write or submit-lock time is not a publication time.
+                    observed = instant(draft.get("published_at"))
+                    if observed is not None:
+                        item["published_at"] = observed
+                changed = True
+            if changed:
+                job["state"] = job_state(job)
+                try:
+                    self._save(job)
+                except OSError:
+                    # The browser receipt remains durable and can be read next time.
+                    # Keep the recovered lock in memory even when this write fails.
+                    pass
 
     def _cleanup_request(self, job):
         return {"action": "cleanup", "confirm_publish": False,
@@ -552,6 +659,7 @@ class Publisher:
 
     def history(self):
         with self.lock:
+            self._sync_workspace_receipts()
             return {"version": 1, "items": aggregate(self.jobs.values(), self.history_cache)}
 
     def history_media(self, name):
@@ -605,6 +713,7 @@ class Publisher:
     def status(self, edition, event, job_id=None):
         identity(edition, event)
         with self.lock:
+            self._sync_workspace_receipts(event)
             job = self._find(edition, event, job_id)
             entry = self._entry(edition, event, job)
             if job:
@@ -629,6 +738,7 @@ class Publisher:
         nonce = payload.get("source_nonce", "")
         require(isinstance(nonce, str) and re.fullmatch(r"[a-f0-9]{32}", nonce), "请从当前选题页重新操作。")
         with self.lock:
+            self._sync_workspace_receipts(event)
             job = self._find(edition, event, payload.get("job_id"))
             entry = self._entry(edition, event, job)
             if job:
@@ -673,6 +783,7 @@ class Publisher:
                 plan.update(platforms)
             job["publish_targets"] = [p for p in PLATFORM_ORDER if p in plan]
             targets = []
+            resume_legacy_cover = False
             for platform in platforms:
                 previous = job["platforms"].get(platform)
                 if action != "open" and previous and previous["state"] in FINAL_LOCK:
@@ -685,6 +796,14 @@ class Publisher:
                     continue
                 changed = job["copy"].get(platform) != content[platform]
                 revision = (previous or {}).get("revision", 0) + int(changed)
+                if platform == "kuaishou":
+                    # Only a separate, explicit retry of the same approved row may
+                    # replace the old native cover. Never carry this grant in copy.
+                    prompted = job.pop("_kuaishou_legacy_cover_revision", None)
+                    resume_legacy_cover = (action == "retry" and platforms == ["kuaishou"] and not changed
+                                           and previous["state"] == "user_editing" and previous.get("intent") == "publish"
+                                           and type(prompted) is int and type(previous.get("revision")) is int
+                                           and prompted == revision)
                 if action == "prepare" and previous and previous["state"] == "ready" and not changed:
                     continue
                 job["copy"][platform] = content[platform]
@@ -704,11 +823,11 @@ class Publisher:
             (self.root / ("cancel-" + job["id"] + ".json")).unlink(missing_ok=True)
             self.active = job["id"]
             snapshot = copy.deepcopy(job)
-            thread = threading.Thread(target=self._execute, args=(snapshot, action), daemon=True)
+            thread = threading.Thread(target=self._execute, args=(snapshot, action, resume_legacy_cover), daemon=True)
             thread.start()
             return self._public(job)
 
-    def _execute(self, snapshot, action):
+    def _execute(self, snapshot, action, resume_legacy_cover=False):
         ident = snapshot["id"]
         def progress(event):
             workspace = workspace_status(event.get("workspace"))
@@ -735,6 +854,12 @@ class Publisher:
                     previous["receipt_edition"], previous["receipt_job_id"] = job["edition"], job["id"]
                 previous.update(state=state, message=str(event.get("message", ""))[:300], can_retry=state in RETRYABLE,
                                 updated_at=time.time())
+                if platform == "kuaishou":
+                    if (state == "user_editing" and event.get("recovery") == "kuaishou_legacy_cover"
+                            and previous.get("intent") == "publish" and type(previous.get("revision")) is int):
+                        job["_kuaishou_legacy_cover_revision"] = previous["revision"]
+                    else:
+                        job.pop("_kuaishou_legacy_cover_revision", None)
                 blocked_by = event.get("blocked_by")
                 if state == "blocked" and isinstance(blocked_by, str) and blocked_by in {*PLATFORMS, "workspace"}:
                     previous["blocked_by"] = blocked_by
@@ -771,6 +896,8 @@ class Publisher:
                        "actions": {p: ("open" if action == "open" else snapshot["platforms"][p].get("intent", "prepare")) for p in snapshot["requested"]},
                        "revisions": {p:snapshot["platforms"][p].get("revision", 0) for p in snapshot["requested"]},
                        "activate": action == "open", "confirm_publish": action != "open" and snapshot["intent"] == "publish"}
+            if resume_legacy_cover:
+                request["copy"]["kuaishou"] = {**request["copy"]["kuaishou"], "resume_legacy_cover": True}
             result = self.runner(request, progress, self.root)
             for p, item in result.get("platforms", {}).items():
                 progress({"platform": p, **item})

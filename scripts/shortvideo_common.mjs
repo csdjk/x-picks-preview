@@ -141,6 +141,16 @@ export async function shortvideoDOM(config) {
       declaration, coverOpen, hasSavedDraft, submitEnabled, settingsSafe, errors: errorTexts, uploadAvailable: !!upload,
       receipt: receipt && receipt.platform === config.key ? {key: receipt.key, success: receipt.success,
         observed_at: receipt.observed_at, url: receipt.url || ''} : null};
+    if (config.key === 'douyin' && config.successOnClick) {
+      const dialogs = [...document.querySelectorAll('[role=dialog],.semi-modal')].filter(visible);
+      const inner = dialogs.filter(e => !dialogs.some(child => child !== e && e.contains(child)));
+      const dialog = inner.length === 1 ? inner[0] : null;
+      const buttons = dialog ? [...dialog.querySelectorAll('button')].filter(e => visible(e) && !e.disabled
+        && e.getAttribute('aria-disabled') !== 'true' && /^(确认|确定)发布$/.test(clean(e.innerText))) : [];
+      const plain = dialog && !dialog.querySelector('input,textarea,a[href],[role=checkbox],[contenteditable=true]')
+        && !/协议|同意|声明|权限|授权|验证|违规|版权|删除|覆盖|取消发布|风险|警告|付费|公开范围|无法发布/.test(dialog.innerText);
+      state.submitConfirmation = !inner.length ? '' : plain && buttons.length === 1 ? clean(buttons[0].innerText) : 'blocked';
+    }
     const waiting = config.waitFor;
     if (waiting) {
       if (login || blocked || errorTexts.length) return true;
@@ -332,15 +342,110 @@ async function armReceipt(page, config, key) {
   }, {config, key});
 }
 
+// Douyin counts a dispatched final click as sent. Inspect only the current
+// composer for an immediate refusal or one plain confirmation, never management.
+async function finishDouyinClick(ctx, config, rollback) {
+  const {page, draft} = ctx;
+  const sameEditor = s => s.isCreator && s.hasEditor && s.token === draft.token;
+  const confirmable = s => sameEditor(s) && unchanged(s, draft, config)
+    && s.settingsSafe && s.mediaReady && !s.uploadBusy && !s.errors.length
+    && !s.login && !s.blocked && /^(确认|确定)发布$/.test(s.submitConfirmation);
+  let clickedAt, interrupted, link;
+  for (let step = 0; step < 2; step++) {
+    clickedAt = new Date().toISOString();
+    let state;
+    try {
+      // Give an already-clicked confirmation time to animate away.
+      await page.waitForFunction(first => !document.querySelector('[data-slate-editor="true"]')
+        || [...document.querySelectorAll('[role=alert],.semi-toast-content,.captcha_verify_container'
+          + (first ? ',[role=dialog],.semi-modal' : ''))]
+          .some(e => e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})),
+        step === 0, {timeout:550}).catch(ordinaryTimeout);
+      state = await inspectVideo(page, config);
+    } catch (error) {
+      // Navigating away after a completed click is normal.
+      interrupted = interruption(error);
+      break;
+    }
+    if (state.receipt?.success && state.receipt.key === draft.submission_receipt_key
+        && !state.errors.length && !state.blocked && !state.login) {
+      link = safeReceiptURL(state.receipt.url, config);
+      break;
+    }
+    if (!step && confirmable(state)) {
+      const label = state.submitConfirmation;
+      const button = await markExact(page, '[role=dialog] button,.semi-modal button', label, 'data-xpicks-confirm-submit');
+      state = await inspectVideo(page, config);
+      if (state.submitConfirmation === label && confirmable(state)) {
+        await page.click(button);
+        continue;
+      }
+    }
+    const refusal = blockedResult(state, config) || (state.errors.length ? result('error', state.errors[0]) : null);
+    if (!refusal && !state.submitConfirmation) break;
+    if (sameEditor(state) && await rollback()) {
+      return refusal || result('user_editing', '抖音还有待处理的发布提示，已保留草稿。');
+    }
+    return result('uncertain', '抖音发布遇到阻碍，已保留提交记录，避免重复提交。');
+  }
+  draft.submission_clicked_at = clickedAt;
+  draft.published_at = clickedAt;
+  draft.published = true;
+  draft.ready = false;
+  draft.url = link || config.reviewUrl;
+  let message = '抖音已点击发布，按发布成功处理。';
+  try { await checkpoint(ctx, config); }
+  catch { message += '本机草稿标记未能保存，已保留提交锁。'; }
+  return {...result('published', message, draft.url), ...interrupted};
+}
+
+// The native success toast often disappears as Kuaishou routes to its
+// management page. Match this exact submission, never a tab heading or a
+// similarly titled post. Kuaishou displays a local timestamp to the minute.
+function kuaishouPostReceipt({token, caption, started, waitKey}) {
+  // Only the wait may end on a toast. confirmSubmission re-reads its key and timestamp.
+  if (waitKey && window.__xpicksShortvideoReceipt?.key === waitKey
+      && window.__xpicksShortvideoReceipt.success) return true;
+  if (location.origin !== 'https://cp.kuaishou.com' || location.pathname !== '/article/manage/video'
+    || new URLSearchParams(location.search).get('from') !== 'publish'
+    || !token || document.documentElement.getAttribute('data-xpicks-kuaishou-token') !== token
+    || document.querySelector('#work-description-edit[contenteditable="true"]')
+    || !Number.isFinite(started) || !caption?.trim()) return false;
+  const normalize = value => String(value || '').normalize('NFKC').replace(/[\s\u200b]+/g, '');
+  const visible = node => node?.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+  const matches = [...document.querySelectorAll('.video-item.video-item--published')].filter(row => {
+    const field = key => row.querySelector('.video-item__detail__row__' + key);
+    const title = field('title'), status = field('status'), date = field('date');
+    if (![row,title,status,date].every(visible) || status.innerText.trim() !== '已发布'
+        || normalize(title.innerText) !== normalize(caption)) return false;
+    const displayed = date.innerText.trim();
+    if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(displayed)) return false;
+    const minute = Date.parse(displayed.replace(' ', 'T') + ':00');
+    return minute >= Math.floor(started / 60000) * 60000 && minute <= started + 180000
+      && minute <= Date.now() + 60000;
+  });
+  return matches.length === 1;
+}
+
 async function confirmSubmission(ctx, config) {
   const uncertain = error => ({...result('uncertain', config.name + '已尝试提交，请在作品管理确认结果，避免重复发布。', config.reviewUrl), ...interruption(error)});
   let state;
   try { state = await inspectVideo(ctx.page, config); } catch (error) { return uncertain(error); }
-  const receipt = state.receipt;
-  if (!state.isCreator || !receipt?.success || receipt.key !== ctx.draft.submission_receipt_key
-    || receipt.observed_at < Date.parse(ctx.draft.submission_started_at || '')) return uncertain();
-  ctx.draft.published = true; ctx.draft.ready = false;
-  ctx.draft.url = safeReceiptURL(receipt.url, config) || config.reviewUrl;
+  const {draft} = ctx, receipt = state.receipt;
+  const started = Date.parse(draft.submission_started_at || '');
+  const fresh = state.isCreator && receipt?.success && receipt.key === draft.submission_receipt_key
+    && receipt.observed_at >= started;
+  if (!fresh) {
+    if (config.key !== 'kuaishou' || !state.isCreator || state.hasEditor || state.login || state.blocked
+        || !draft.submission_started
+        || !draft.submission_receipt_key || !draft.token || state.token !== draft.token) return uncertain();
+    try {
+      if (!await ctx.page.evaluate(kuaishouPostReceipt, {token:draft.token,
+        caption:draft.kuaishou?.last_text, started})) return uncertain();
+    } catch (error) { return uncertain(error); }
+  }
+  draft.published = true; draft.ready = false;
+  draft.url = fresh && safeReceiptURL(receipt.url, config) || config.reviewUrl;
   try { await checkpoint(ctx, config); } catch (error) { return uncertain(error); }
   return result('published', null, ctx.draft.url);
 }
@@ -498,6 +603,77 @@ function onlyKuaishouDateReset(current, previous, config) {
   } catch {return false;}
 }
 
+// Older Kuaishou jobs checkpointed a first-frame data URL before pasting the
+// caption. A reopened platform draft has a new video URL and a recompressed
+// cover. Never infer that this cover is approved just from the matching text.
+export function isLegacyKuaishouBodyDraft(previous) {
+  const saved=previous?.kuaishou;
+  if (!saved || previous.ready !== false || previous.submission_started || previous.published
+    || saved.upload_started !== true || saved.media_ready !== true || saved.operation_pending !== 'body'
+    || saved.last_text !== '' || saved.last_title !== '' || saved.tags_done !== 0 || saved.body_done
+    || saved.cover_done || saved.declaration_done || saved.operation_expected !== undefined
+    || ![saved.request_hash,saved.settings_signature,saved.media_signature]
+      .every(value=>typeof value === 'string' && value.trim())) return false;
+  try {
+    const covers=JSON.parse(saved.cover_signature);
+    return Array.isArray(covers) && covers.length === 1 && typeof covers[0] === 'string'
+      && covers[0].startsWith('nullimage/png;base64,') && covers[0].length > 21;
+  } catch {return false;}
+}
+
+async function recoverLegacyKuaishouBody(input,ctx,config,state,data,previous) {
+  const saved=previous.kuaishou;
+  if (saved.request_hash !== input.request_hash || !input.cover_file || state.token
+    || !state.isCreator || !config.editPaths.includes(new URL(state.url).pathname)) return changed(config.name);
+  if (state.hasSavedDraft && !state.hasEditor) {
+    await ctx.page.click(await markExact(ctx.page,'button,div,span,a','继续编辑','data-xpicks-resume-draft'));
+    await ctx.page.waitForFunction(selector=>!!document.querySelector(selector),config.selectors.editor,{timeout:25000});
+    state=await waitForMedia(ctx.page,config);
+  }
+  const gate=blockedResult(state,config); if (gate) return gate;
+  const exact=state=>state.isCreator && config.editPaths.includes(new URL(state.url).pathname)
+    && !state.token && state.hasEditor && state.mediaReady && !state.uploadBusy && !state.coverOpen
+    && !state.login && !state.blocked && !state.errors.length && state.settingsSafe && state.submitEnabled
+    && state.title === saved.last_title && state.text === input.text
+    && state.settingsSignature === saved.settings_signature && !state.declaration;
+  if (!exact(state)) return changed(config.name);
+  const fingerprint=await nativeFingerprint(ctx.page,config);
+  const sourceSize=fs.statSync(input.media_file).size;
+  if (!fingerprint?.available || fingerprint.method !== 'sha256' || fingerprint.platform !== config.key
+    || sourceSize > PUBLIC_VIDEO_LIMIT || fingerprint.media?.size !== sourceSize
+    || fingerprint.media.sha256 !== crypto.createHash('sha256').update(fs.readFileSync(input.media_file)).digest('hex')
+    || !Array.isArray(fingerprint.covers) || fingerprint.covers.length !== 1
+    || !/^[0-9a-f]{64}$/.test(fingerprint.covers[0]?.sha256 || '')
+    || !Number.isSafeInteger(fingerprint.covers[0].size) || fingerprint.covers[0].size <= 0) return changed(config.name);
+  const fresh=await inspectVideo(ctx.page,config);
+  if (!exact(fresh) || !sameSnapshot(state,fresh)) return changed(config.name);
+  const reviewProof=digest([config.key,input.request_hash,fingerprint,state.text,state.settingsSignature]);
+  if (data.confirm_publish !== true || data.resume_legacy_cover !== true
+    || ctx.draft.legacy_cover_review !== reviewProof) {
+    ctx.draft.legacy_cover_review=reviewProof;
+    await checkpoint(ctx,config);
+    const message='快手旧稿的视频和正文已核对，但平台重存后的封面无法与旧记录核对。'
+      + (data.confirm_publish === true
+        ? '确认使用本次选题封面、话题和作者声明，请单独点击快手「重试发布」。'
+        : '原稿已保留，请在选题页选择发布后核对封面。');
+    return {...result('user_editing',message),recovery:'kuaishou_legacy_cover'};
+  }
+  // This grant is issued only for a dedicated retry of this exact draft. All
+  // reviewed bytes and fields must still match before changing any form value.
+  ctx.draft.token ||= crypto.randomBytes(16).toString('hex');
+  await ctx.page.evaluate(({token,key})=>document.documentElement.setAttribute('data-xpicks-'+key+'-token',token),
+    {token:ctx.draft.token,key:config.key});
+  const owned=await inspectVideo(ctx.page,config);
+  if (owned.token !== ctx.draft.token || !exact({...owned,token:''})
+    || !sameSnapshot(state,{...owned,token:''})) return changed(config.name);
+  ctx.draft[config.key]={...saved,body_done:true};
+  clearPending(ctx.draft[config.key]);
+  delete ctx.draft.resumeDraft;
+  delete ctx.draft.legacy_cover_review;
+  await checkpoint(ctx,config,owned);
+  return null; // Continue the normal cover, tag and declaration checks, never paste again.
+}
+
 async function restoreOwnedDraft(input, ctx, config, state) {
   const previous = ctx.resumeDraft || ctx.draft.resumeDraft;
   const saved = previous?.[config.key];
@@ -550,23 +726,48 @@ export function videoAdapter(config, operations = {}) {
       }
       const gate = blockedResult(state, config); if (gate) return gate;
       if (!state.isCreator || !config.editPaths.some(p => new URL(state.url).pathname === p)) return changed(config.name);
-      const x = draft[config.key];
+      let x = draft[config.key];
       if (!x && (ctx.resumeDraft || draft.resumeDraft) && (state.hasSavedDraft || state.hasEditor)) {
-        return await restoreOwnedDraft(input, ctx, config, state);
+        const previous = ctx.resumeDraft || draft.resumeDraft;
+        if (config.key !== 'kuaishou' || !isLegacyKuaishouBodyDraft(previous)) {
+          return await restoreOwnedDraft(input, ctx, config, state);
+        }
+        const stopped = await recoverLegacyKuaishouBody(input,ctx,config,state,data,previous);
+        if (stopped) return stopped;
+        x = draft[config.key];
+        state = await inspectVideo(page,config);
       }
+      const changedUpload = async state => {
+        const recovery = await operations.staleUpload?.(input,ctx,state);
+        if (!recovery || !sameSnapshot(state,await inspectVideo(page,config))) return changed(config.name);
+        return recovery;
+      };
       if (x) {
         if (x.request_hash !== input.request_hash) return changed(config.name);
         if (x.operation_pending) {
           if (!await reconcilePending(input,ctx,config,state)) return changed(config.name);
           state = await inspectVideo(page,config);
         }
-        if (!unchanged(state, draft, config, !!x.media_ready)) return changed(config.name);
+        if (!unchanged(state, draft, config, !!x.media_ready)) return await changedUpload(state);
       }
       if (!x) {
-        if (state.token || state.title || state.text || state.mediaPresent || state.hasEditor || state.coverOpen || state.hasSavedDraft) return changed(config.name);
+        const fresh = config.key === 'kuaishou' && (ctx.freshUpload || draft.freshUpload);
+        if (operations.waitForFreshUpload && state.uploadAvailable && !state.token && !state.hasEditor && !state.coverOpen && !state.mediaPresent) {
+          await operations.waitForFreshUpload(page);
+          state = await inspectVideo(page,config);
+          const gate = blockedResult(state,config); if (gate) return gate;
+        }
+        if (!state.isCreator || !config.editPaths.includes(new URL(state.url).pathname) || state.token || state.title
+          || state.text || state.mediaPresent || state.hasEditor || state.coverOpen) return changed(config.name);
+        if (state.hasSavedDraft && !await operations.inlineUploadAvailable?.(page)) {
+          return config.key === 'kuaishou'
+            ? result('user_editing','快手还有一份未发布的视频，无法确认属于本选题。请先在快手处理原稿，再重试本条。')
+            : changed(config.name);
+        }
         if (!state.uploadAvailable) return result('error', '未找到' + config.name + '视频上传入口。');
         draft.token ||= crypto.randomBytes(16).toString('hex');
         draft[config.key] = {request_hash: input.request_hash, last_title: '', last_text: '', tags_done: 0};
+        if (fresh || state.hasSavedDraft) draft[config.key].verify_upload = true;
         draft.ready = false;
         await page.evaluate(({token, key}) => document.documentElement.setAttribute('data-xpicks-' + key + '-token', token),
           {token: draft.token, key: config.key});
@@ -588,19 +789,38 @@ export function videoAdapter(config, operations = {}) {
       if (record.upload_started && state.uploadFailed) return result('error', config.name + '视频上传失败，请查看草稿；未重复上传。');
       if (!record.upload_started) {
         record.upload_started = true; await checkpoint(ctx, config);
+        if (operations.waitForFreshUpload) {
+          // The platform can restore an older editor while the upload lock is being saved.
+          const latest = await inspectVideo(page,config);
+          const gate = blockedResult(latest,config);
+          if (gate || !latest.isCreator || !config.editPaths.includes(new URL(latest.url).pathname)
+              || !unchanged(latest,draft,config) || !latest.uploadAvailable || latest.hasEditor
+              || latest.mediaPresent || latest.coverOpen || latest.errors.length
+              || latest.hasSavedDraft && (!record.verify_upload || !await operations.inlineUploadAvailable(page))) {
+            delete record.upload_started;
+            await checkpoint(ctx,config);
+            return gate || changed(config.name);
+          }
+        }
         await page.setInputFiles(config.selectors.upload, [input.media_file]);
       }
       state = await waitForMedia(page, config);
       const mediaGate = blockedResult(state, config); if (mediaGate) return mediaGate;
-      if (!unchanged(state, draft, config, false)) return changed(config.name);
+      if (!unchanged(state, draft, config, false)) return await changedUpload(state);
       if (state.errors.length) return result('error', state.errors[0]);
       if (!state.mediaReady) return result('error', config.name + '素材还在上传或处理，已保留进度，请稍后继续。');
       if (!record.media_ready) {
         state = await waitForNativeState(page,config,{kind:'initialMedia'},30000);
         const initialGate = blockedResult(state,config); if (initialGate) return initialGate;
-        if (!unchanged(state,draft,config,false)) return changed(config.name);
+        if (!unchanged(state,draft,config,false)) return await changedUpload(state);
         if (state.errors.length) return result('error',state.errors[0]);
         if (!state.mediaReady || !state.initialMediaReady || !state.initialMediaStable || state.coverOpen) return result('error',config.name + '视频或默认封面仍在初始化，已保留上传进度。');
+        if (record.verify_upload) {
+          if (!await operations.verifyFreshUpload?.(input,page)) {
+            return result('user_editing','快手编辑页视频与本次素材未能匹配，已保留原稿，未提交。');
+          }
+          if (!sameSnapshot(state,await inspectVideo(page,config))) return changed(config.name);
+        }
       } else if (!unchanged(state,draft,config)) return changed(config.name);
       record.media_ready = true; await checkpoint(ctx, config, state);
       // Finish the approved cover before text: native first-frame initialization
@@ -678,6 +898,19 @@ export function videoAdapter(config, operations = {}) {
     if (data?.confirm_publish !== true) return result('error', '请在选题工具中确认发布。');
     if (draft.published) return result('published', null, draft.url);
     if (draft.submission_started) return confirmSubmission(ctx, config);
+    let clickAttempted = false;
+    const previousLock = Object.fromEntries(['submission_started','submission_started_at','submission_receipt_key']
+      .filter(key => Object.hasOwn(draft,key)).map(key => [key,draft[key]]));
+    const rollbackLock = async () => {
+      if (!draft.submission_started) return true;
+      const activeLock = Object.fromEntries(['submission_started','submission_started_at','submission_receipt_key']
+        .filter(key => Object.hasOwn(draft,key)).map(key => [key,draft[key]]));
+      for (const key of ['submission_started','submission_started_at','submission_receipt_key']) delete draft[key];
+      Object.assign(draft,previousLock);
+      try { await checkpoint(ctx,config); return true; }
+      catch { Object.assign(draft,activeLock); return false; }
+    };
+    const releaseBeforeClick = () => !clickAttempted && rollbackLock();
     try {
       const input = validateVideoInput(data, config), state = await inspectVideo(page, config);
       const gate = blockedResult(state, config); if (gate) return gate;
@@ -691,18 +924,34 @@ export function videoAdapter(config, operations = {}) {
       const target = await markExact(page, config.selectors.publishCandidates, '发布', 'data-xpicks-final-submit');
       const receiptKey = crypto.randomBytes(16).toString('hex');
       if (!await armReceipt(page, config, receiptKey)) throw new Error('未能建立发布结果确认，暂未提交。');
-      // This is the irrevocable boundary. Persist the lock BEFORE the only final click.
+      // Persist before final input. This invocation can undo its own lock only
+      // while it can prove that page.click has not been entered.
       draft.submission_started = true;
       draft.submission_started_at = new Date().toISOString();
       draft.submission_receipt_key = receiptKey;
       await checkpoint(ctx, config);
-      // Recheck user edits after the durable write, which can take time.
-      if (!unchanged(await inspectVideo(page, config), draft, config)) return result('uncertain', '草稿在提交前发生变化，已停止，请查看当前页面。', config.reviewUrl);
+      // Recheck all publish gates after the durable write, which can take time.
+      const finalState = await inspectVideo(page,config);
+      // The user may already have submitted the page while we were saving.
+      if (finalState.receipt?.success && finalState.receipt.key === receiptKey) return confirmSubmission(ctx,config);
+      const finalGate = blockedResult(finalState,config);
+      const finalChanged = !finalState.isCreator || !unchanged(finalState,draft,config);
+      const finalUnready = !finalState.settingsSafe || !finalState.mediaReady || finalState.uploadBusy
+        || finalState.coverOpen || !finalState.submitEnabled || finalState.errors.length;
+      if (finalGate || finalChanged || finalUnready) {
+        if (!await releaseBeforeClick()) return result('uncertain',config.name + '未发出提交点击，但状态保存失败，请先核对当前页面。',config.reviewUrl);
+        return finalGate || (finalChanged ? changed(config.name)
+          : result('error',finalState.errors[0] || config.name + '提交前页面仍在处理，尚未点击发布，请稍后重试。'));
+      }
+      clickAttempted = true;
       await page.click(target);
-      await page.waitForFunction(key => window.__xpicksShortvideoReceipt?.key === key
-        && window.__xpicksShortvideoReceipt.success, receiptKey, {timeout: 30000}).catch(ordinaryTimeout);
+      if (config.key === 'douyin' && config.successOnClick) return await finishDouyinClick(ctx, config, rollbackLock);
+      await page.waitForFunction(kuaishouPostReceipt, {waitKey:receiptKey,
+        token:config.key === 'kuaishou' ? draft.token : '', caption:draft.kuaishou?.last_text,
+        started:Date.parse(draft.submission_started_at)}, {timeout:30000}).catch(ordinaryTimeout);
       return confirmSubmission(ctx, config);
     } catch (error) {
+      if (!clickAttempted && draft.submission_started) await releaseBeforeClick();
       return {...(draft.submission_started
         ? result('uncertain', config.name + '提交结果未确认，请在作品管理检查，避免重复发布。', config.reviewUrl)
         : result(workspaceInterrupted(error) || needsHuman(error) ? 'user_editing' : 'error', error?.message || config.name + '未能提交，草稿已保留。')),

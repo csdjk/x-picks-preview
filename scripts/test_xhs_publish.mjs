@@ -63,6 +63,92 @@ async function prepared() {
   return {...bundle, input};
 }
 
+function restoredAiDraft() {
+  const page = new FakePage({token:'owned', hasEditor:true, hasTitle:true, mediaReady:true,
+    mediaPresent:true, fileName:path.basename(media), mediaSignature:'owned-video', coverSignature:'cover',
+    title:'寄居蟹精灵', text:'图片转精灵帧\n\n#游戏开发 #精灵图 #AI工作流'});
+  const input = {...data(), title:page.state.title, text:'图片转精灵帧', ai_generated:true,
+    tags:['游戏开发','精灵图','AI工作流']};
+  const {ctx, writes} = context(page);
+  ctx.draft = {token:'owned',ready:false,xhs:{request_hash:validateXhsInput(input).request_hash,
+    last_title:page.state.title,last_text:page.state.text,tags_done:3,title_done:true,body_done:true,
+    upload_started:true,media_signature:'owned-video',cover_done:true,cover_signature:'cover'}};
+  const evaluate = page.evaluate.bind(page);
+  page.evaluate = async (fn,arg) => {
+    if (fn.name === 'hasOption') return !!page.open;
+    if (String(fn).includes('target.scrollIntoView')) {
+      assert.equal(arg.token,'owned');
+      assert.equal(arg.option,!!page.open);
+      page.actions.push(arg.option?'position-option':'center-picker');
+      return true;
+    }
+    return evaluate(fn,arg);
+  };
+  page.waitForFunction = async fn => {
+    if (String(fn).includes('document.elementFromPoint')) {
+      if (page.hitTest) page.hitTest();
+      page.actions.push('safe-hit');
+    }
+  };
+  page.click = async selector => {
+    assert.equal(selector,'[data-xpicks-declaration-target="true"]');
+    assert.equal(page.actions.at(-1),'safe-hit');
+    page.actions.push(page.open?'select':'open');
+    if (page.beforeClick) page.beforeClick();
+    if (page.open) { page.state.declaration='笔记含AI合成内容'; page.open=false; }
+    else page.open=true;
+  };
+  return {ctx,writes,input,page};
+}
+
+test('AI declaration scrolls an obstructed restored draft and selects the exact option without resubmitting', async () => {
+  const {ctx,input,page,writes} = restoredAiDraft();
+  page.beforeClick = () => {
+    page.beforeClick = null;
+    throw new Error('page.click timed out: matched 1 elements, but none can receive input; <xhs-publish-btn> intercepts pointer events');
+  };
+  assert.equal((await prepareXhs(input,ctx)).state,'ready');
+  assert.deepEqual(page.actions,['center-picker','safe-hit','open','center-picker','safe-hit','open','position-option','safe-hit','select']);
+  assert.equal(writes.at(-1).xhs.ai_done,true);
+  assert.equal(ctx.draft.submission_started,undefined);
+  assert.equal((await prepareXhs(input,ctx)).state,'ready');
+  assert.equal(page.actions.length,9);
+});
+
+test('AI declaration respects an already open menu and a pre-existing correct selection', async () => {
+  for (const done of [false,true]) {
+    const {ctx,input,page} = restoredAiDraft();
+    if (done) page.state.declaration='笔记含AI合成内容';
+    else page.open=true;
+    assert.equal((await prepareXhs(input,ctx)).state,'ready');
+    assert.deepEqual(page.actions,done?[]:['position-option','safe-hit','select']);
+  }
+});
+
+test('AI declaration never clicks through an obstruction or an edited draft', async () => {
+  for (const cause of ['cover','ownership','body','media','blocked','other choice']) {
+    const {ctx,input,page} = restoredAiDraft();
+    page.hitTest = () => {
+      if (cause==='blocked') throw new Error('obstructed');
+      if (cause==='ownership') page.state.token='new';
+      if (cause==='body') page.state.text='changed';
+      if (cause==='cover') page.state.coverSignature='changed';
+      if (cause==='media') page.state.mediaSignature='changed';
+      if (cause==='other choice') page.state.declaration='内容为转载';
+    };
+    assert.equal((await prepareXhs(input,ctx)).state,cause==='blocked'?'error':'user_editing');
+    assert.equal(page.actions.includes('open'),false);
+    assert.equal(ctx.draft.ready,false);
+  }
+});
+
+test('an ambiguous AI menu click is not repeated automatically', async () => {
+  const {ctx,input,page} = restoredAiDraft();
+  page.beforeClick=()=>{throw new Error('connection lost after dispatch');};
+  assert.equal((await prepareXhs(input,ctx)).state,'error');
+  assert.deepEqual(page.actions,['center-picker','safe-hit','open']);
+});
+
 test('input limits fail before touching the browser', async () => {
   const {ctx} = context();
   assert.equal((await prepareXhs({...data(), title: '字'.repeat(21)}, ctx)).state, 'error');

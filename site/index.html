@@ -6,11 +6,11 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=21">
+  <link rel="stylesheet" href="style.css?v=22">
   <link rel="stylesheet" href="analytics.css?v=1">
   <link rel="stylesheet" href="comments.css?v=1">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=27"></script>
+  <script type="module" src="app.js?v=28"></script>
   <script type="module" src="regenerate.js?v=2"></script>
 </head>
 <body>
@@ -54,6 +54,10 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 8a8.5 8.5 0 0 0-15-2L3 9m0-5v5h5M4 16a8.5 8.5 0 0 0 15 2l2-3m0 5v-5h-5"/></svg>
             <span class="regenerate-label">换一批</span>
           </button>
+          <button type="button" class="regenerate" id="x-import-open" aria-haspopup="dialog" aria-controls="x-import-dialog">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m9 15 6-6M11 7l2-2a4.3 4.3 0 0 1 6 6l-2 2M7 11l-2 2a4.3 4.3 0 0 0 6 6l2-2"/></svg>
+            <span>导入 X 链接</span>
+          </button>
         </div>
         <p id="update" aria-live="polite">正在读取选题…</p>
         <a id="return-latest" class="return-latest" href="./" hidden>返回最新一批 ↗</a>
@@ -87,6 +91,7 @@
           <h2 id="result-label" class="sr-only">选题列表</h2>
           <div id="collections" class="collection-switch" role="group" aria-label="选题列表">
             <button type="button" data-collection="pending" aria-pressed="true"><span id="pending-label">待发送</span></button>
+            <button type="button" data-collection="imports" aria-pressed="false">已导入</button>
             <button type="button" data-collection="sent" aria-pressed="false">已发送<span id="sent-count"></span></button>
           </div>
           <div class="queue-tools"><span id="count" aria-live="polite"></span><button id="clear-filters" type="button" hidden>清除筛选</button></div>
@@ -98,6 +103,23 @@
     </div>
     <div id="toast" class="toast" hidden><span class="toast-message" role="status"></span><button class="toast-undo" hidden type="button">撤销</button></div>
   </main>
+  <dialog id="x-import-dialog" aria-labelledby="x-import-heading">
+    <div class="x-import-head">
+      <h2 id="x-import-heading">导入 X 链接</h2>
+      <button id="x-import-close" class="secondary" type="button" aria-label="关闭导入窗口">×</button>
+    </div>
+    <p class="x-import-help" id="x-import-help">粘贴单条公开帖子的链接，提取素材并生成各平台文案。确认后再发布。</p>
+    <form id="x-import-form">
+      <input id="x-import-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="X 帖子链接" aria-describedby="x-import-help" placeholder="https://x.com/…/status/…" required maxlength="4096" autofocus>
+      <button class="primary" id="x-import-submit" type="submit">导入并转稿</button>
+    </form>
+    <p id="x-import-status" role="status" aria-live="polite"></p>
+    <div class="x-import-head x-import-subhead">
+      <h3>导入记录</h3>
+      <button type="button" id="x-import-refresh">刷新</button>
+    </div>
+    <div id="x-import-items"></div>
+  </dialog>
   <template id="card-template">
     <article class="card">
       <button class="card-open" type="button">

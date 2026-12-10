@@ -23,7 +23,7 @@ async function harness(t) {
   });
   const source = (await readFile(new URL('../site/publisher.js', import.meta.url), 'utf8'))
     .replace(/from '\.\/publication-history\.js\?v=\d+'/, 'from ' + JSON.stringify(historyURL))
-    + '\nexport {makeModel, selectedWork, platformReport, active, applyReport, draw, submit, platformAction};\n';
+    + '\nexport {makeModel, selectedWork, platformReport, workspaceNotice, active, applyReport, draw, submit, platformAction, beginSelection, choosePlatforms, firstTab};\n';
   const publisher = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
   return {history, publisher};
 }
@@ -39,6 +39,93 @@ test('selection excludes a published platform from an older edition', async t =>
   model.selected = ['x', 'xhs'];
   assert.deepEqual(p.selectedWork(model), ['xhs']);
   assert.equal(p.platformReport(model, 'x').url, published.url);
+});
+
+const retryKeys = ['xhs', 'douyin', 'kuaishou', 'channels'];
+function partialRecord() {
+  const failed = {state: 'error', intent: 'publish', can_retry: true, edition: 'same', updated_at: 110};
+  return {event: entry.id, edition: 'same', job_id: 'job', updated_at: 110, publish_targets: ['x', ...retryKeys],
+    platforms: {x: published, ...Object.fromEntries(retryKeys.map(key => [key, {...failed}]))}};
+}
+
+test('reopening a partial post uses its unfinished plan, not stale checks or unrelated prepared drafts', async t => {
+  const {publisher: p, history} = await harness(t);
+  const record = partialRecord();
+  record.platforms.bilibili = {state: 'ready', intent: 'prepare', edition: 'same'};
+  history.ingestPublication(record);
+  const model = p.makeModel(entry, 'same');
+  model.selected = ['x', 'bilibili'];
+  model.tab = 'x';
+  p.beginSelection(model);
+  assert.deepEqual(model.selected, retryKeys);
+  assert.equal(p.firstTab(model), 'xhs');
+  assert.deepEqual(p.selectedWork(model), retryKeys);
+  assert.deepEqual(p.makeModel({...entry, id: 'fresh'}, 'same').selected, ['x', 'xhs']);
+});
+
+test('late receipts narrow the default selection without changing manual edits or global preferences', async t => {
+  const {publisher: p, history} = await harness(t);
+  const model = p.makeModel(entry, 'same');
+  const record = partialRecord();
+  p.beginSelection(model);
+  assert.deepEqual(model.selected, ['x', 'xhs']);
+  p.applyReport(model, {copy, record, job: null});
+  assert.deepEqual(model.selected, retryKeys);
+  p.choosePlatforms(model, ['douyin', 'bilibili']);
+  p.applyReport(model, {copy, record, job: null});
+  assert.deepEqual(model.selected, ['douyin', 'bilibili']);
+  assert.deepEqual(p.makeModel({...entry, id: 'next'}, 'same').selected, ['x', 'xhs']);
+  p.beginSelection(model);
+  assert.deepEqual(model.selected, retryKeys);
+  history.ingestPublication({...record, platforms: {...record.platforms,
+    xhs: {...published, updated_at: 120}, douyin: {state: 'uncertain', updated_at: 120}}, updated_at: 120});
+  assert.deepEqual(model.selected, ['kuaishou', 'channels']);
+  assert.deepEqual(p.selectedWork(model), model.selected);
+});
+
+test('handoff summary follows late receipts without hiding separate workspace instructions', async t => {
+  const {publisher: p, history} = await harness(t);
+  const model = p.makeModel(entry, 'same');
+  const workspace = {state:'waiting_user', message:'小红书：发布失败；快手：待核对；B 站：待核对'};
+  const xhs = {state:'error', edition:'same', updated_at:110};
+  const waiting = {state:'uncertain', edition:'same', updated_at:110};
+  model.job = {id:'job', workspace, platforms:{xhs, kuaishou:waiting, bilibili:waiting}};
+  assert.equal(p.workspaceNotice(model), '小红书 未完成、快手 需要核对、B 站 需要核对');
+  const receipt = {...published, edition:'same', updated_at:120};
+  history.ingestPublication({event:entry.id, edition:'same', updated_at:120, platforms:{kuaishou:receipt, bilibili:receipt}});
+  assert.equal(p.workspaceNotice(model), '小红书 未完成');
+  model.job.platforms.xhs = receipt;
+  assert.equal(p.workspaceNotice(model), '');
+  workspace.message = '原快手草稿已保留在任务 Space 中。';
+  assert.equal(p.workspaceNotice(model), workspace.message);
+});
+
+test('partial history never falls back to completed or unrelated platforms when only verification remains', async t => {
+  const {publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'new');
+  const record = partialRecord();
+  record.platforms.channels.state = 'uncertain';
+  p.applyReport(model, {copy, job: null, record, available_platforms: ['x', 'channels', 'bilibili']});
+  p.beginSelection(model);
+  assert.deepEqual(model.selected, []);
+  assert.deepEqual(p.selectedWork(model), []);
+  assert.equal(p.firstTab(model), undefined);
+  p.applyReport(model, {copy, job: null, record, available_platforms: ['x', 'channels', 'bilibili']});
+  assert.deepEqual(model.selected, []);
+});
+
+test('fresh choices remain preferences and a live partial result drops successes after a submission', async t => {
+  const {publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'same');
+  p.beginSelection(model);
+  p.choosePlatforms(model, ['x','douyin']);
+  const record = partialRecord();
+  record.publish_targets = ['x','douyin'];
+  p.applyReport(model, {copy, record, job: {id: 'job', edition: 'same', event: entry.id,
+    intent: 'publish', state: 'partial', platforms: {x: published, douyin: record.platforms.douyin}}}, true);
+  assert.deepEqual(model.selected, ['douyin']);
+  assert.deepEqual(p.makeModel({...entry, id: 'fresh'}, 'same').selected, ['x','douyin']);
+  assert.deepEqual(JSON.parse(localStorage.getItem('x-picks-publisher-v1')).records[model.key].selected, ['douyin']);
 });
 
 test('published editor data comes from the immutable sent receipt', async t => {
@@ -120,6 +207,26 @@ test('history continuation routes to the updated resume job with the user-visibl
   assert.equal(calls[1].job_id, 'later-job');
   assert.equal(calls[1].edition, 'later');
   assert.equal(calls[1].copy.xhs.body, copy.xhs.body);
+});
+
+test('a success arriving while a historical draft opens is excluded from that same click', async t => {
+  const {publisher: p, history} = await harness(t);
+  const record = partialRecord();
+  history.ingestPublication({...record, resume_job_id: 'job', resume_edition: 'same'});
+  const model = p.makeModel(entry, 'old');
+  model.copy = {...structuredClone(copy), douyin: structuredClone(copy.xhs)};
+  p.beginSelection(model);
+  p.choosePlatforms(model, ['xhs', 'douyin']);
+  const sent = [];
+  const confirmed = {...record, updated_at: 130, platforms: {...record.platforms,
+    xhs: {...published, edition: 'same', job_id: 'job', updated_at: 130}}};
+  globalThis.fetch = async (_url, options) => {
+    if (options.method === 'POST') sent.push(JSON.parse(options.body).platforms);
+    return {ok: true, json: async () => ({copy: model.copy, record: confirmed, job: {
+      id: 'job', event: entry.id, edition: 'same', state: 'partial', platforms: confirmed.platforms}})};
+  };
+  await p.submit(model, {history: true, markSource: () => 'source'}, 'publish');
+  assert.deepEqual(sent, [['douyin']]);
 });
 
 test('a platform retry can resume a different job in the same edition without self-locking', async t => {

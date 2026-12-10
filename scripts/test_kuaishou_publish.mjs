@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
 import {compactCoverSignature,videoAdapter,shortvideoDOM,inspectVideo,nativeFingerprint,fetchPublicKuaishouVideo} from './shortvideo_common.mjs';
-import {prepareKuaishou as prepare, publishKuaishou as publish, validateKuaishouInput as validate, KUAISHOU_CONFIG as config} from './kuaishou_publish.mjs';
+import {kuaishouAdapter, prepareKuaishou as prepare, publishKuaishou as publish, validateKuaishouInput as validate, KUAISHOU_CONFIG as config} from './kuaishou_publish.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpicks-kuaishou-test-'));
 const media = path.join(dir, 'sample.mp4');
@@ -34,6 +34,7 @@ class Page {
     if (src.includes('const shortvideoFingerprint')) return structuredClone(this.fingerprint || {available:true,media:{sha256:'video-hash',size:20},covers:[{sha256:'cover-hash',size:10}],width:720,height:1280,duration:20});
     if (src.includes('const shortvideoState')) return structuredClone(this.state);
     if (src.includes("document.documentElement.setAttribute('data-xpicks-'")) {this.state.token = arg.token; return;}
+    if (src.includes('还有上次未发布的视频')) return false;
     if (src.includes('const stale = new WeakSet')) {
       this.actions.push('arm');
       this.state.receipt = {key: arg.key, success: false, observed_at: 0, url: ''};
@@ -157,6 +158,35 @@ test('submission lock is durable before the only final click and success is idem
   assert.equal((await publish(data,ctx)).state,'published');assert.equal(ctx.draft.published,true);assert.equal(clicks(ctx.page),1);
   assert.equal((await publish(data,ctx)).state,'published');assert.equal((await prepare(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
 });
+test('Kuaishou redirect requires one visible published row for this submission, even after a lost toast', async () => {
+  for (const mode of ['exact','changed text','different token','different route','stale','future',
+    'duplicate','hidden','pending','editor','login','blocked','malformed date']) {
+    const {ctx,data} = await prepared(), {page} = ctx;
+    const evaluate = page.evaluate.bind(page);
+    const url = config.reviewUrl + (mode === 'different route' ? '' : '?status=2&from=publish');
+    page.beforeClick = () => Object.assign(page.state, {url, hasEditor:mode === 'editor',
+      login:mode === 'login', blocked:mode === 'blocked'});
+    const simulate = (fn,arg) => {
+      const time = new Date(arg.started + (mode === 'stale' ? -60000 : mode === 'future' ? 300000 : 0));
+      const minute = new Date(time.getTime() - time.getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ');
+      const fields = {title:arg.caption.replace(/\n/g,' ') + (mode === 'changed text' ? '?' : ''),
+        date:mode === 'malformed date' ? '昨天' : minute, status:mode === 'pending' ? '待发布' : '已发布'};
+      const row = {checkVisibility:()=>mode !== 'hidden', querySelector:selector=>({
+        checkVisibility:()=>true, innerText:fields[selector.split('__').at(-1)]})};
+      const document = {documentElement:{getAttribute:()=>mode === 'different token' ? 'wrong' : page.state.token},
+        querySelector:()=>mode === 'editor' ? {} : null, querySelectorAll:()=>mode === 'duplicate' ? [row,row] : [row]};
+      return vm.runInNewContext('(' + fn + ')(input)', {input:arg,window:{},document,URLSearchParams,location:new URL(url)});
+    };
+    page.evaluate = async (fn,arg)=>fn.name === 'kuaishouPostReceipt' ? simulate(fn,arg) : evaluate(fn,arg);
+    let matched;
+    page.onWait = (arg,fn)=>{if (fn.name === 'kuaishouPostReceipt') matched = simulate(fn,arg);};
+    const expected = mode === 'exact' ? 'published' : 'uncertain';
+    assert.equal((await publish(data,ctx)).state,expected,mode);
+    if (!['login','blocked'].includes(mode)) assert.equal(matched,mode === 'exact','wait: ' + mode);
+    assert.equal((await publish(data,ctx)).state,expected,mode);
+    assert.equal(clicks(page),1,mode);
+  }
+});
 test('a pre-existing success label cannot be treated as this submission receipt', async () => {
   const {ctx,data}=await prepared();ctx.page.state.receipt={key:'old',success:true,observed_at:Date.now(),url:config.reviewUrl};
   assert.equal((await publish(data,ctx)).state,'uncertain');assert.equal(ctx.draft.published,undefined);assert.equal(clicks(ctx.page),1);
@@ -183,9 +213,57 @@ test('both throwing and false persistence prevent the final click', async () => 
     assert.equal((await publish(data,ctx)).state,'uncertain');assert.equal(clicks(ctx.page),0);
   }
 });
-test('user edits during durable write stop before clicking', async () => {
+test('user edits during durable write stop without retaining an unattempted submit lock', async () => {
   const {ctx,data}=await prepared();ctx.saveDraft=async()=>{if(ctx.draft.submission_started)ctx.page.state.text='用户刚改了';};
-  assert.equal((await publish(data,ctx)).state,'uncertain');assert.equal(clicks(ctx.page),0);
+  assert.equal((await publish(data,ctx)).state,'user_editing');assert.equal(clicks(ctx.page),0);
+  assert.equal(ctx.draft.submission_started,undefined);
+  assert.equal(ctx.page.state.text,'用户刚改了');
+  assert.equal((await publish(data,ctx)).state,'user_editing');assert.equal(clicks(ctx.page),0);
+});
+
+test('a transient lock save failure can retry after durable rollback without duplicating uploads', async () => {
+  for (const failure of ['throw','false']) {
+    const {ctx,data,writes}=await prepared(), save=ctx.saveDraft;
+    let first=true;
+    ctx.saveDraft=async()=>{await save();if(first){first=false;if(failure==='throw')throw new Error('temporary disk failure');return false;}};
+    assert.equal((await publish(data,ctx)).state,'error');
+    assert.equal(clicks(ctx.page),0);assert.equal(ctx.draft.submission_started,undefined);
+    assert.equal(writes.at(-1).submission_started,undefined);
+    ctx.page.publishSuccess=true;
+    assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
+    assert.equal(ctx.page.actions.filter(a=>a==='upload').length,1);
+  }
+});
+
+test('a final readiness change keeps the draft retryable and never clicks a disabled button', async () => {
+  for (const change of [{submitEnabled:false},{mediaReady:false},{uploadBusy:true},{coverOpen:true},{errors:['暂时处理中']}]) {
+    const {ctx,data,writes}=await prepared(), save=ctx.saveDraft, before=structuredClone(ctx.page.state);
+    let once=true;
+    ctx.saveDraft=async()=>{await save();if(once&&ctx.draft.submission_started){once=false;Object.assign(ctx.page.state,change);}};
+    assert.equal((await publish(data,ctx)).state,'error');assert.equal(clicks(ctx.page),0);
+    assert.equal(writes.at(-1).submission_started,undefined);
+    Object.assign(ctx.page.state,before);ctx.page.publishSuccess=true;
+    assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
+  }
+});
+
+test('a final observation failure before click is recoverable after its lock is cleared on disk', async () => {
+  const {ctx,data,writes}=await prepared(), save=ctx.saveDraft, evaluate=ctx.page.evaluate.bind(ctx.page);
+  let fail=false, once=true;
+  ctx.saveDraft=async()=>{await save();if(once&&ctx.draft.submission_started){once=false;fail=true;}};
+  ctx.page.evaluate=async(fn,arg)=>{if(fail&&String(fn).includes('const shortvideoState')){fail=false;throw new Error('temporary page observation failure');}return evaluate(fn,arg);};
+  assert.equal((await publish(data,ctx)).state,'error');assert.equal(clicks(ctx.page),0);
+  assert.equal(writes.at(-1).submission_started,undefined);
+  ctx.page.publishSuccess=true;
+  assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),1);
+});
+
+test('a fresh success arriving before our click is confirmed without clearing its submission evidence', async () => {
+  const {ctx,data,writes}=await prepared(), save=ctx.saveDraft;
+  ctx.saveDraft=async()=>{await save();if(ctx.draft.submission_started)ctx.page.state.receipt={key:ctx.draft.submission_receipt_key,success:true,observed_at:Date.now(),url:config.reviewUrl};};
+  assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),0);
+  assert.equal(ctx.draft.submission_started,true);assert.equal(writes.at(-1).published,true);
+  assert.equal((await publish(data,ctx)).state,'published');assert.equal(clicks(ctx.page),0);
 });
 test('upload, modal, validation error and disabled submit are not publishable', async () => {
   for(const extra of [{uploadBusy:true},{coverOpen:true},{errors:['正文超出长度']},{submitEnabled:false}]){
@@ -213,6 +291,207 @@ test('remembered private or scheduled settings require review', async () => {
 test('browser permission gate is preserved for a human', async () => {
   const {ctx}=context();ctx.page.setInputFiles=async()=>{throw new Error('browser permission prompt requires user');};
   assert.equal((await prepare(input(),ctx)).state,'user_editing');assert.equal(clicks(ctx.page),0);
+});
+
+const intendedVideo = {width:1280,height:720,duration:109.087};
+const earlierVideo = {width:1920,height:1080,duration:56.5};
+function interruptedUpload({fresh = false, inline = false} = {}) {
+  const data = input();
+  const page = new Page({hasSavedDraft:inline});
+  const {ctx,writes} = context(page);
+  if (fresh) ctx.freshUpload = ctx.draft.freshUpload = true;
+  const adapter = kuaishouAdapter(async () => intendedVideo);
+  page.videoInfo = intendedVideo;
+  const evaluate = page.evaluate.bind(page);
+  page.evaluate = async (fn,arg) => {
+    if (String(fn).includes('v.videoWidth')) return page.videoInfo;
+    if (String(fn).includes('还有上次未发布的视频') && !String(fn).includes('const shortvideoState')) {
+      return page.inlineAllowed ?? inline;
+    }
+    return evaluate(fn,arg);
+  };
+  return {data,page,ctx,writes,adapter};
+}
+
+test('Kuaishou late restore of a different clip and caption requests a separate editor without touching the first', async () => {
+  const {data,page,ctx,writes,adapter}=interruptedUpload();
+  const upload=page.setInputFiles.bind(page);
+  page.setInputFiles=async(...args)=>{
+    await upload(...args);
+    page.videoInfo=earlierVideo;
+    page.state.text='另一条任务的文案';
+  };
+  const original=await adapter.prepare(data,ctx);
+  assert.equal(original.state,'user_editing');
+  assert.equal(original.recovery,'kuaishou_fresh_upload');
+  assert.equal(ctx.draft.kuaishou.upload_started,true);
+  assert.equal(ctx.draft.kuaishou.media_ready,undefined);
+  assert.equal(ctx.draft.kuaishou.last_text,'');
+  assert.equal(ctx.draft.submission_started,undefined);
+  assert.equal(page.state.text,'另一条任务的文案');
+  const copy=structuredClone(writes.at(-1));
+  assert.equal((await adapter.prepare(data,ctx)).recovery,'kuaishou_fresh_upload');
+  assert.deepEqual(ctx.draft,copy);
+  assert.deepEqual(page.actions,['upload']);
+});
+
+test('a separate editor uses the inline upload control without discarding or resuming a previous draft', async () => {
+  for (const fresh of [false,true]) {
+    const {data,page,ctx,adapter}=interruptedUpload({fresh,inline:true});
+    assert.equal((await adapter.prepare(data,ctx)).state,'ready');
+    assert.equal(ctx.draft.kuaishou.verify_upload,true);
+    assert.deepEqual(page.actions,['upload','paste']);
+    assert.equal(page.state.text,validate(data).text);
+    page.publishSuccess=true;
+    assert.equal((await adapter.publish(data,ctx)).state,'published');
+    assert.equal((await adapter.publish(data,ctx)).state,'published');
+    assert.equal(clicks(page),1);
+  }
+});
+
+test('a fresh editor never writes over an old video, foreign caption, unknown media or a blocking prompt', async () => {
+  for(const kind of ['blocked','editor','old','caption','missing','secondRestore','lateChange']){
+    const {data,page,ctx,adapter}=interruptedUpload({fresh:true,inline:true});
+    if (kind==='blocked') page.inlineAllowed=false;
+    if (kind==='editor') page.onWait=async()=>{page.state.hasEditor=true;page.state.text='手动编辑';};
+    if (kind==='old'||kind==='secondRestore') page.videoInfo=earlierVideo;
+    if (kind==='missing') page.videoInfo=null;
+    const upload=page.setInputFiles.bind(page);
+    page.setInputFiles=async(...args)=>{
+      await upload(...args);
+      if (kind==='caption'||kind==='secondRestore') page.state.text='旧的正文';
+    };
+    if (kind==='lateChange') {
+      const evaluate=page.evaluate.bind(page);
+      page.evaluate=async(fn,arg)=>{
+        const value=await evaluate(fn,arg);
+        if(String(fn).includes('v.videoWidth')) page.state.text='用户正在编辑';
+        return value;
+      };
+    }
+    const result=await adapter.prepare(data,ctx);
+    assert.equal(result.state,'user_editing',kind);
+    assert.equal(result.recovery,undefined,kind);
+    assert.deepEqual(page.actions,['blocked','editor'].includes(kind)?[]:['upload'],kind);
+    assert.equal(ctx.draft.submission_started,undefined,kind);
+  }
+});
+
+test('a user edit or ambiguous media identity cannot trigger a new upload',async()=>{
+  for(const kind of ['equal','duration','size','unknown','token','pending','form','caption','request','media_ready']) {
+    const {data,page,ctx,adapter}=interruptedUpload();
+    const upload=page.setInputFiles.bind(page);
+    page.setInputFiles=async(...args)=>{
+      await upload(...args);page.state.text='编辑中的内容';
+      page.videoInfo=kind==='equal'?intendedVideo:kind==='unknown'?null:kind==='duration'?{...earlierVideo,duration:intendedVideo.duration}
+        :kind==='size'?{...intendedVideo,duration:earlierVideo.duration}:earlierVideo;
+      if(kind==='token')page.state.token='different';
+      if(kind==='pending')ctx.draft.kuaishou.operation_pending='cover';
+      if(kind==='form')page.state.settingsSafe=false;
+      if(kind==='caption')page.state.text=validate(data).text;
+      if(kind==='request')ctx.draft.kuaishou.request_hash='different';
+      if(kind==='media_ready')ctx.draft.kuaishou.media_ready=true;
+    };
+    const result=await adapter.prepare(data,ctx);
+    assert.equal(result.state,'user_editing',kind);
+    assert.equal(result.recovery,undefined,kind);
+    assert.deepEqual(page.actions,['upload'],kind);
+  }
+});
+
+test('a delayed reminder before upload is handled as an inline prompt and a late editor cannot be overwritten', async () => {
+  const delayed=interruptedUpload();
+  delayed.page.inlineAllowed=true;
+  delayed.page.onWait=async args=>{
+    if(args===config.selectors) delayed.page.state.hasSavedDraft=true;
+  };
+  assert.equal((await delayed.adapter.prepare(delayed.data,delayed.ctx)).state,'ready');
+  assert.equal(delayed.ctx.draft.kuaishou.verify_upload,true);
+  const late=interruptedUpload({fresh:true,inline:true});
+  late.ctx.saveDraft=async()=>{
+    if(late.ctx.draft.kuaishou?.upload_started)Object.assign(late.page.state,{hasEditor:true,text:'在原生页面编辑'});
+  };
+  assert.equal((await late.adapter.prepare(late.data,late.ctx)).state,'user_editing');
+  assert.equal(late.ctx.draft.kuaishou.upload_started,undefined);
+  assert.deepEqual(late.page.actions,[]);
+});
+
+function legacyBodyFixture() {
+  const cover=path.join(dir,'legacy-approved.jpg');
+  if(!fs.existsSync(cover))fs.writeFileSync(cover,'approved-cover');
+  const data={...input(),cover_file:cover,tags:['游戏开发']};
+  const checked=validate(data);
+  const previous={ready:false,target:'gone',token:'old-token',kuaishou:{
+    request_hash:checked.request_hash,last_title:'',last_text:'',settings_signature:'defaults',
+    upload_started:true,media_ready:true,operation_pending:'body',tags_done:0,
+    media_signature:'blob:old-video',cover_signature:'["nullimage/png;base64,AAAA"]',
+  }};
+  const page=new Page({hasEditor:true,mediaPresent:true,mediaReady:true,initialMediaReady:true,
+    mediaSignature:'native:restored',coverSignature:'["blob:recompressed"]',text:checked.text});
+  page.fingerprint={available:true,method:'sha256',platform:'kuaishou',
+    media:{size:fs.statSync(media).size,sha256:crypto.createHash('sha256').update(fs.readFileSync(media)).digest('hex')},
+    covers:[{size:42,sha256:'b'.repeat(64)}],width:1920,height:1080,duration:56.5};
+  const {ctx,writes}=context(page);
+  ctx.draft={target:'new-target',token:'current-token',ready:false,resumeDraft:previous};
+  const adapter=videoAdapter(config,{
+    cover:async()=>{page.actions.push('install-approved-cover');page.state.coverSignature='["blob:approved"]';},
+    declaration:async()=>{page.actions.push('apply-declaration');},
+  });
+  return {adapter,data,ctx,page,writes,previous};
+}
+
+test('legacy Kuaishou interrupted body resumes only after a dedicated reviewed-cover retry',async()=>{
+  const {adapter,data,ctx,page,writes}=legacyBodyFixture();
+  const first=await adapter.prepare(data,ctx);
+  assert.equal(first.state,'user_editing');assert.equal(first.recovery,'kuaishou_legacy_cover');
+  assert.match(first.message,/重试发布/);assert.ok(writes.at(-1).legacy_cover_review);
+  assert.deepEqual(page.actions,[]);assert.equal(ctx.draft.submission_started,undefined);
+  assert.equal((await adapter.prepare(data,ctx)).state,'user_editing','ordinary publish grants no cover replacement');
+  assert.equal((await adapter.prepare({...data,confirm_publish:false,resume_legacy_cover:true},ctx)).state,'user_editing');
+  assert.deepEqual(page.actions,[]);
+  assert.equal((await adapter.prepare({...data,resume_legacy_cover:true},ctx)).state,'ready');
+  assert.equal(ctx.draft.resumeDraft,undefined);assert.equal(ctx.draft.legacy_cover_review,undefined);
+  assert.equal(ctx.draft.kuaishou.body_done,true);assert.equal(ctx.draft.kuaishou.cover_done,true);
+  assert.equal(ctx.draft.kuaishou.operation_pending,'');
+  assert.deepEqual(page.actions,['install-approved-cover','type','apply-declaration']);
+  page.publishSuccess=true;
+  assert.equal((await adapter.publish(data,ctx)).state,'published');
+  assert.equal((await adapter.publish(data,ctx)).state,'published');
+  assert.equal(clicks(page),1);assert.equal(page.actions.includes('upload'),false);assert.equal(page.actions.includes('paste'),false);
+});
+
+test('legacy recovery never adopts changed copy, request, settings, unknown video bytes or a new cover without review',async()=>{
+  for(const kind of ['text','request','settings','video','cover','unavailable','alreadySubmitted','notLegacy','tagProgress','reviewMissing']){
+    const {adapter,data,ctx,page,previous}=legacyBodyFixture();
+    if(kind!=='reviewMissing')assert.equal((await adapter.prepare(data,ctx)).recovery,'kuaishou_legacy_cover');
+    if(kind==='text')page.state.text+='改';
+    if(kind==='request')data.title='换个标题';
+    if(kind==='settings')page.state.settingsSignature='some-other-settings';
+    if(kind==='video')page.fingerprint.media.sha256='a'.repeat(64);
+    if(kind==='cover')page.fingerprint.covers[0].sha256='a'.repeat(64);
+    if(kind==='unavailable')page.fingerprint={available:false};
+    if(kind==='alreadySubmitted')previous.submission_started=true;
+    if(kind==='notLegacy')previous.kuaishou.operation_expected=page.state.text;
+    if(kind==='tagProgress')previous.kuaishou.tags_done=1;
+    const result=await adapter.prepare({...data,resume_legacy_cover:true},ctx);
+    assert.equal(result.state,'user_editing',kind);assert.equal(ctx.draft.ready,false,kind);
+    assert.equal(ctx.draft.kuaishou,undefined,kind);assert.equal(page.state.token,'',kind);
+    assert.deepEqual(page.actions,[],kind);
+  }
+});
+
+test('legacy recovery checks unchanged form again after reading the native fingerprint',async()=>{
+  const {adapter,data,ctx,page}=legacyBodyFixture();
+  assert.equal((await adapter.prepare(data,ctx)).recovery,'kuaishou_legacy_cover');
+  const evaluate=page.evaluate.bind(page);
+  page.evaluate=async(fn,arg)=>{
+    const value=await evaluate(fn,arg);
+    if(String(fn).includes('const shortvideoFingerprint'))page.state.text+='人工编辑';
+    return value;
+  };
+  const result=await adapter.prepare({...data,resume_legacy_cover:true},ctx);
+  assert.equal(result.state,'user_editing');assert.deepEqual(page.actions,[]);
+  assert.equal(page.state.token,'');assert.equal(ctx.draft.kuaishou,undefined);
 });
 
 test('exact known native draft resumes across Space without re-uploading or changing copy', async () => {

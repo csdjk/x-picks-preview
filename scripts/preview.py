@@ -47,7 +47,7 @@ class PreviewSite:
         stage = Path(tempfile.mkdtemp(prefix="edition-", dir=self.root))
         try:
             batch = validate_archive(archive, stage)
-            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "publication-history.js", "selection-history.js", "generation-prompt.js", "analytics.js", "analytics.css", "comments.js", "comments.css", "x-text.js"):
+            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "x-import.js", "publication-history.js", "selection-history.js", "generation-prompt.js", "analytics.js", "analytics.css", "comments.js", "comments.css", "x-text.js"):
                 shutil.copyfile(PROJECT / "site" / asset, stage / asset)
             embed_media_sizes(stage, validate_manifest(batch))
             # Media names contain their SHA-256, so editions can safely share them.
@@ -82,11 +82,11 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
     def _api(self):
         path = urlsplit(self.path).path
-        return (path in {"/api/regenerate", "/api/publish", "/api/publish/history",
+        return (path in {"/api/x-import", "/api/regenerate", "/api/publish", "/api/publish/history",
                         "/api/selection/history", "/api/selection/batch",
                         "/api/analytics", "/api/analytics/status", "/api/analytics/reports", "/api/analytics/report",
                         "/api/comments", "/api/comments/status", "/api/comments/items"}
-                or path.startswith(("/api/publish/media/", "/api/selection/media/")))
+                or path.startswith(("/api/publish/media/", "/api/selection/media/", "/api/x-import/media/")))
 
     def _authorize(self, write=False):
         # Check Host as well as Origin before touching the local worker.
@@ -107,6 +107,17 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        # Some POSTs are rejected from their headers alone. On Windows, closing
+        # with unread body bytes can reset the socket before the 4xx reaches the
+        # caller. Discard a bounded amount without parsing it or dispatching work.
+        if self.command == "POST" and 400 <= code < 500 and self.close_connection:
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if size > 0:
+                    self.connection.settimeout(0.15)
+                    self.rfile.read1(min(size, 120000))
+            except (OSError, ValueError):
+                pass
 
     def do_OPTIONS(self):
         if not self._api():
@@ -128,6 +139,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return
         if self._authorize():
             path = urlsplit(self.path).path
+            if path == "/api/x-import":
+                from x_imports import handle
+                handle(self, "GET")
+                return
             if path.startswith("/api/comments"):
                 from comments_api import get
                 get(self)
@@ -142,7 +157,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             if path == "/api/selection/batch":
                 self._selection_batch_get()
                 return
-            if path.startswith("/api/selection/media/"):
+            if path.startswith(("/api/selection/media/", "/api/x-import/media/")):
                 self._selection_media_get()
                 return
             if path == "/api/publish/history":
@@ -168,6 +183,13 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if not self._authorize(write=True):
             return
         path = urlsplit(self.path).path
+        if path == "/api/x-import":
+            from x_imports import handle
+            handle(self, "POST")
+            return
+        if path.startswith("/api/x-import/media/"):
+            self._json(405, {"message": "导入素材只供查看。"})
+            return
         if path.startswith("/api/comments"):
             from comments_api import post
             post(self)
@@ -226,7 +248,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return super().do_HEAD()
         if not self._authorize():
             return
-        if urlsplit(self.path).path.startswith("/api/selection/media/"):
+        if urlsplit(self.path).path.startswith(("/api/selection/media/", "/api/x-import/media/")):
             self._selection_media_get(head_only=True)
             return
         if urlsplit(self.path).path.startswith("/api/publish/media/"):
@@ -283,12 +305,14 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
     def _selection_media_get(self, head_only=False):
         parsed = urlsplit(self.path)
-        name = parsed.path.removeprefix("/api/selection/media/")
+        manual = parsed.path.startswith("/api/x-import/media/")
+        name = parsed.path.removeprefix("/api/x-import/media/" if manual else "/api/selection/media/")
         if parsed.query or not ASSET.fullmatch(name):
             self._json(400, {"message": "历史素材标识无效。"})
             return
         try:
-            self.history_asset = self.server.selection_history.media(name)
+            service = self.server.x_imports if manual else self.server.selection_history
+            self.history_asset = service.media(name)
             source = self.send_head()
             if source:
                 try:
@@ -495,6 +519,8 @@ def main():
                 server.publisher = Publisher(PROJECT.parent / "Temp" / "x-picks-publications")
                 print(f"{batch['date']} · {len(batch['items'])} 条 · {archive.name}", flush=True)
                 print(f"http://127.0.0.1:{server.server_port}/", flush=True)
+                from x_imports import XImports, prior_event
+                server.x_imports = XImports(PROJECT.parent / "Temp", resolve=lambda ident: prior_event(server, ident))
                 from analytics_service import Analytics
                 server.analytics = Analytics()
                 server.analytics.start_scheduler()
@@ -506,6 +532,7 @@ def main():
                 finally:
                     server.comments.close()
                     server.analytics.close()
+                    server.x_imports.close()
     except KeyboardInterrupt:
         pass
     except (BadZipFile, KeyError, OSError, ValueError) as error:

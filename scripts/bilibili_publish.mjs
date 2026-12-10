@@ -126,14 +126,19 @@ export async function inspectBilibili(page) {
       .some(e => /内容为自制/.test(e.textContent || '') && (e.querySelector('.bcc-checkbox-checked,input:checked,[aria-checked=true]') || /(?:^|\s)(?:selected|active)(?:\s|$)/.test(e.className)));
     const copyright = statementInput ? (nativeOriginal ? 'original' : statement === '内容为转载' ? 'repost' : '')
       : checked(repostNode) ? 'repost' : checked(originalNode) ? 'original' : '';
-    const categoryNode = one('.video-human-type .select-item-cont') || one('.partition-select,.type-item-cont,.select-item.selected');
+    const categoryNode = one('.video-human-type .select-item-cont')
+      || (!statementInput && one('.partition-select,.type-item-cont,.select-item.selected'));
     const categoryText = clean(categoryNode?.innerText);
     const category = /请选择|选择分区/.test(categoryText) ? '' : categoryText;
     const declaration = [...document.querySelectorAll('label,[role=checkbox],.check-radio')].filter(visible)
       .filter(e => /AI生成|AI创作|人工智能生成/.test(e.innerText || '')).find(checked);
-    const cover = [...document.querySelectorAll('.cover-image img,.cover-preview img,.cover-main img')]
+    // Use the same saved cover as the native save observer. Other visible
+    // images under .cover-main can be toolbar icons or alternate previews.
+    const mainCover = [...document.querySelectorAll('.cover-main .cover-img')]
+      .find(e => visible(e) && e.style.backgroundImage);
+    const cover = !mainCover && [...document.querySelectorAll('.cover-image img,.cover-preview img,.cover-main img')]
       .find(e => !e.closest('.cover-empty,.cover-empty-pill') && !e.classList.contains('add-icon') && visible(e));
-    const coverNode = cover || [...document.querySelectorAll('.cover-slot .cover-img,.cover-slot .cover-image,.cover-slot .cover-image-inner,.cover-image,.cover-preview')]
+    const coverNode = mainCover || cover || [...document.querySelectorAll('.cover-slot .cover-img,.cover-slot .cover-image,.cover-slot .cover-image-inner,.cover-image,.cover-preview')]
       .find(e => visible(e) && e.style.backgroundImage);
     const coverSignature = cover?.src || coverNode?.style.backgroundImage || '';
     let coverReady=!!cover&&cover.complete&&cover.naturalWidth>=32&&cover.naturalHeight>=32;
@@ -177,11 +182,20 @@ export async function inspectBilibili(page) {
     if (submitNode) submitNode.setAttribute('data-xpicks-bilibili-publish','true');
     const successNodes = [...document.querySelectorAll('[role=status],[role=alert],.success-title,.success-msg')].filter(visible)
       .filter(e => !e.closest('[contenteditable],textarea') && /^(投稿成功|稿件提交成功|发布成功)[！!。.\s]*$/.test(clean(e.innerText)));
+    // The current uploader replaces the form in-place, without a title or a BV link.
+    // Require its dedicated completion step, never text in the post or elsewhere on the page.
+    const nativeStep = isCreator && location.pathname==='/platform/upload/video/frame'
+      && !login && !challenge && !errors.length && !title && !editor && !submitNode
+      && one('.video-complete .content-wrapper .step-des');
+    const frameComplete = !!nativeStep && !nativeStep.closest('[contenteditable],textarea')
+      && /^稿件投递成功[！!。.\s]*$/.test(clean(nativeStep.innerText));
+    if(frameComplete)successNodes.push(nativeStep);
     const success = successNodes.length > 0 || (!title && /\/upload\/(?:video\/)?success/.test(location.pathname) && /投稿成功|稿件提交成功/.test(body));
-    const receiptScope=successNodes[0]?.closest('.success-panel,.success-page,.publish-success,[role=dialog]');
+    const receiptScope=frameComplete?nativeStep.closest('.content-wrapper'):
+      successNodes[0]?.closest('.success-panel,.success-page,.publish-success,[role=dialog]');
     const receiptTitle=clean(receiptScope?.querySelector('.video-title,.title-text')?.textContent);
     const receiptSignature=success?JSON.stringify([location.href,successNodes.map(e=>clean(e.innerText)),receiptTitle]):'';
-    const resultLink = success ? [...document.querySelectorAll('a[href]')].find(e => /^https:\/\/www\.bilibili\.com\/video\/(?:BV|av)[A-Za-z0-9]+/.test(e.href))?.href : '';
+    const resultLink = success ? [...(receiptScope||document).querySelectorAll('a[href]')].find(e => /^https:\/\/www\.bilibili\.com\/video\/(?:BV|av)[A-Za-z0-9]+/.test(e.href))?.href || '' : '';
     const readQuill=node=>{
       if(node.nodeType===3)return node.textContent||'';
       if(node.nodeName==='BR')return '\n';
@@ -189,7 +203,7 @@ export async function inspectBilibili(page) {
       return [...node.childNodes].map(readQuill).join('');
     };
     const richText = nativeEditor ? [...nativeEditor.childNodes].map(readQuill).join('\n') : editor?.value ?? editor?.innerText;
-    return {url:location.href,isCreator,login,challenge,success,resultLink,receiptTitle,receiptSignature,token:document.documentElement.getAttribute('data-xpicks-bilibili-token') || '',
+    return {url:location.href,isCreator,login,challenge,success,frameComplete,resultLink,receiptTitle,receiptSignature,token:document.documentElement.getAttribute('data-xpicks-bilibili-token') || '',
       title:clean(title?.value),text:clean(richText),source:clean(source?.value),tags,tagInput:clean(tagInput?.value),copyright,category,
       hasTitle:!!title,hasEditor:!!editor,hasSource:!!source,hasTags:!!tagInput,hasCategory:!!categoryNode,
       hasStatement:!!statementInput,statement,editRevision:Number(document.documentElement.getAttribute('data-xpicks-bilibili-edit-revision')||0),
@@ -346,7 +360,7 @@ async function armCoverReceipt(ctx,operation) {
     const observer=new MutationObserver(()=>{
       if(record.saved_signature||document.documentElement.getAttribute('data-xpicks-bilibili-token')!==token
         ||[...document.querySelectorAll('.cover-editor')].some(visible))return;
-      const image=[...document.querySelectorAll('.cover-main .cover-img')].find(visible);
+      const image=[...document.querySelectorAll('.cover-main .cover-img')].find(e=>visible(e)&&e.style.backgroundImage);
       const signature=image?.style.backgroundImage||'';
       if(signature&&signature!==before){record.saved_signature=signature;record.observed_at=Date.now();}
     });
@@ -354,11 +368,21 @@ async function armCoverReceipt(ctx,operation) {
     record.observer=observer;window.__xpicksBilibiliCoverSave=record;return true;
   },{token:ctx.draft.token,key:operation.receipt_key,before:operation.before,previews:operation.verified_preview});
 }
+// The partition is a tag-based suggestion, not an explicit part of the request.
+// Bilibili may reclassify an upload while saving its cover. Keep the current
+// native selection only at this checkpoint, after verifying the bound receipt.
+function coverSnapshotMatches(state,draft,input) {
+  if(state.coverOpen||state.cropOpen||pause(state))return false;
+  if(unchanged(state,draft,['coverSignature']))return true;
+  return state.hasStatement&&state.settingsSafe&&categoryReady(state)&&!state.errors.length
+    &&draft.bilibili.last?.category===input.nativeCategory
+    &&unchanged(state,draft,['coverSignature','category']);
+}
 async function reconcileNativeCover(ctx,input,state) {
   const operation=ctx.draft.bilibili?.cover_operation;
   if(!operation||operation.stage!=='saving'||operation.request_hash!==input.request_hash
     ||operation.layout_hash!==input.cover_layout?.sha256||operation.token!==ctx.draft.token
-    ||!unchanged(state,ctx.draft,['coverSignature'])||state.coverOpen)return false;
+    ||!coverSnapshotMatches(state,ctx.draft,input))return false;
   const receipt=await ctx.page.evaluate(()=>{
     const item=window.__xpicksBilibiliCoverSave;
     return item?{token:item.token,key:item.key,previews:item.previews,saved_signature:item.saved_signature,observed_at:item.observed_at}:null;
@@ -372,11 +396,11 @@ async function reconcileNativeCover(ctx,input,state) {
     try {await ctx.page.waitForFunction(()=>window.__xpicksBilibiliCover?.loaded===true,undefined,{timeout:5000});}
     catch(error){if(workspaceInterrupted(error)||human(error))throw error;return false;}
     state=await inspectBilibili(ctx.page);
-    if(!state.coverReady||state.coverOpen||!unchanged(state,ctx.draft,['coverSignature'])
+    if(!state.coverReady||!coverSnapshotMatches(state,ctx.draft,input)
       ||state.coverSignature!==receipt.saved_signature)return false;
   }
   ctx.draft.bilibili.cover_done=true;
-  ctx.draft.bilibili.cover_receipt={...receipt,layout_hash:operation.layout_hash};
+  ctx.draft.bilibili.cover_receipt={...receipt,layout_hash:operation.layout_hash,category:state.category};
   delete ctx.draft.bilibili.cover_operation;delete ctx.draft.bilibili.cover_in_progress;
   await checkpoint(ctx,state);return true;
 }
@@ -503,8 +527,8 @@ async function confirmSubmission(ctx) {
   try {
     const state=await inspectBilibili(ctx.page),job=ctx.draft.bilibili;
     const fresh=state.success&&state.receiptSignature&&state.receiptSignature!==job?.before_receipt;
-    const matched=state.receiptTitle?state.receiptTitle===job?.expected_title:
-      state.token===ctx.draft.token&&state.url===job?.submission_url&&!state.hasEditor;
+    const sameDraft=!!ctx.draft.token&&state.token===ctx.draft.token&&state.url===job?.submission_url&&!state.hasEditor;
+    const matched=state.receiptTitle?state.receiptTitle===job?.expected_title&&(!state.frameComplete||sameDraft):sameDraft;
     if(state.isCreator&&fresh&&matched&&job?.submission_url) {
       ctx.draft.published=true;ctx.draft.ready=false;ctx.draft.url=state.resultLink||BILIBILI_REVIEW_URL;await ctx.saveDraft();
       return answer('published','已提交 B 站，审核结果可在平台查看。',ctx.draft.url);
@@ -680,7 +704,8 @@ export async function prepareBilibili(data,ctx) {
     state=await inspectBilibili(page);
     if(!unchanged(state,draft))return editing();
     if(!state.hasCategory)return answer('user_editing','B 站分区控件尚未核对，请在平台选择合适的分区。');
-    if(state.hasStatement&&state.category!==input.nativeCategory) {
+    const retainedCategory=draft.bilibili.cover_done&&draft.bilibili.cover_receipt?.category===state.category;
+    if(state.hasStatement&&!retainedCategory&&state.category!==input.nativeCategory) {
       if(!await mutate(ctx,async()=>{
         await page.click(BILIBILI_SELECTORS.category);
         await page.waitForFunction(label=>[...document.querySelectorAll('.video-human-type .drop-list-v2-item')]
@@ -704,11 +729,29 @@ export async function prepareBilibili(data,ctx) {
     draft.ready=true;await checkpoint(ctx,state);return answer('ready');
   }catch(error){return {...answer(workspaceInterrupted(error)||human(error)||draft.bilibili?'user_editing':'error',error?.message||'B 站备稿失败，已保留进度。'),...interruption(error)};}
 }
+// Only the invocation that created this lock may release it, and only before
+// entering the browser input API. A prior process's lock remains ambiguous.
+async function releaseBeforeClick(ctx) {
+  const {draft}=ctx,job=draft.bilibili;
+  const lock={submission_started:draft.submission_started,submission_started_at:draft.submission_started_at};
+  const receipt={submission_url:job.submission_url,before_receipt:job.before_receipt};
+  delete draft.submission_started;delete draft.submission_started_at;
+  delete job.submission_url;delete job.before_receipt;
+  try {
+    if(await ctx.saveDraft()===false)throw new Error('B 站未提交状态未能保存。');
+    return true;
+  }catch {
+    // A failed rollback may have left the durable lock behind. Retain it in
+    // memory too; a later invocation cannot infer that no input was dispatched.
+    Object.assign(draft,lock);Object.assign(job,receipt);return false;
+  }
+}
 export async function publishBilibili(data,ctx) {
   if(data?.confirm_publish!==true)return answer('error','请在选题工具明确确认发布到 B 站。');
   const {page,draft}=ctx;
   if(draft.published)return answer('published',null,draft.url);
   if(draft.submission_started)return confirmSubmission(ctx);
+  let clickAttempted=false;
   try {
     const input=validateBilibiliInput(data),state=await inspectBilibili(page);
     if(pause(state))return pause(state);
@@ -721,13 +764,26 @@ export async function publishBilibili(data,ctx) {
     // Saving the durable lock can take time. A changed draft or permission gate must
     // never be submitted merely because the earlier inspection was ready.
     const finalState=await inspectBilibili(page);
-    if(pause(finalState)||!unchanged(finalState,draft)||!draftReady(finalState,input)||finalState.success) {
-      return answer('uncertain','B 站草稿在提交前发生变化，已停止，请在平台核对。');
+    // A result appearing now may be the user's own submission. Keep that evidence
+    // locked for receipt verification even though this invocation sent no input.
+    if(finalState.success)return confirmSubmission(ctx);
+    if(pause(finalState)||!finalState.isCreator||!unchanged(finalState,draft)||!draftReady(finalState,input)) {
+      const outcome=pause(finalState)||answer('user_editing','B 站草稿在提交前发生变化，尚未提交，请核对后重试。');
+      return await releaseBeforeClick(ctx)?outcome:
+        answer('uncertain','B 站尚未提交，但未能保存恢复状态，请在平台核对。');
     }
+    // Once the browser call starts, even a thrown error may follow real input.
+    clickAttempted=true;
     await page.click(BILIBILI_SELECTORS.publish);
-    await page.waitForFunction(()=>/投稿成功|稿件提交成功|发布成功|安全验证|投稿失败/.test(document.body.innerText)&&!document.querySelector('input[placeholder*="标题"]'),undefined,{timeout:25000}).catch(ordinaryTimeout);
+    await page.waitForFunction(()=>/投稿成功|稿件投递成功|稿件提交成功|发布成功|安全验证|投稿失败/.test(document.body.innerText)
+      && ![...document.querySelectorAll('input[placeholder*="标题"]')].some(e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0),
+      undefined,{timeout:25000}).catch(ordinaryTimeout);
     return confirmSubmission(ctx);
   }catch(error) {
+    if(draft.submission_started&&!clickAttempted&&await releaseBeforeClick(ctx)) {
+      return {...answer(workspaceInterrupted(error)||human(error)?'user_editing':'error',
+        'B 站尚未提交，可以重试。'+(error?.message||'投稿前检查失败。')),...interruption(error)};
+    }
     if(draft.submission_started)return {...answer('uncertain','B 站投稿结果待核对，请到平台检查，系统不会重复提交。'),...interruption(error)};
     return {...answer(workspaceInterrupted(error)||human(error)?'user_editing':'error',error?.message||'B 站投稿前检查失败，尚未提交。'),...interruption(error)};
   }

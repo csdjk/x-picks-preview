@@ -1,5 +1,6 @@
 """Publishing orchestration regression tests; no browser, network, or real posts."""
 import copy
+import hashlib
 import json
 import tempfile
 import threading
@@ -572,6 +573,189 @@ class PublisherTest(unittest.TestCase):
             "draft_key": "/".join((EDITION[:10], event, EDITION, ident)),
         })
 
+    def write_browser_workspace(self, job, drafts):
+        prefix = "/".join((job["edition"][:10], job["event"], job["edition"], job["id"]))
+        key = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
+        record = {"taskSpaces": {key: {
+            "owner": "x-picks-task-space-v1", "key": key,
+            "name": "选题任务 " + key[:10] + "-fixture", "phase": "closed",
+            "updated_at": 1796885916837,
+            "drafts": {prefix + "/" + platform + "/" + str(job["platforms"][platform]["revision"]): draft
+                       for platform, draft in drafts.items()},
+        }}}
+        target = self.root / "state" / "workspace.json"
+        target.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        return record, target, key, prefix
+
+    def test_restart_restores_exact_browser_receipt_without_inventing_a_publication_time(self):
+        ident = "1" * 32
+        job = self.seed_workspace_job(ident, {"state": "closed"}, states={"x": "preparing", "xhs": "error"})
+        _, file, _, _ = self.write_browser_workspace(job, {"x": {
+            "ready": True, "submission_started": True, "published": True, "url": URLS["x"],
+        }})
+        original_workspace = file.read_bytes()
+        publisher, runner = self.create()
+        result = self.status(publisher, ident)["job"]
+        item = result["platforms"]["x"]
+        self.assertEqual(item["state"], "published")
+        self.assertFalse(item["can_retry"])
+        self.assertEqual(item["url"], URLS["x"])
+        self.assertEqual((item["receipt_job_id"], item["receipt_edition"]), (ident, EDITION))
+        self.assertNotIn("published_at", item)
+        self.assertEqual(result["platforms"]["xhs"]["state"], "error")
+        self.assertEqual(self.persisted(publisher, ident)["platforms"]["x"]["state"], "published")
+        self.assertEqual(file.read_bytes(), original_workspace)
+        self.assertEqual(runner.calls, [])
+
+    def test_late_browser_receipt_upgrades_uncertainty_after_restart_on_status_query(self):
+        ident = "2" * 32
+        job = self.seed_workspace_job(ident, {"state": "closed"}, states={"x": "preparing"})
+        publisher, runner = self.create()
+        self.assertEqual(self.status(publisher, ident)["job"]["platforms"]["x"]["state"], "error")
+        self.write_browser_workspace(job, {"x": {"submission_started": True}})
+        first = self.status(publisher, ident)["job"]["platforms"]["x"]
+        self.assertEqual(first["state"], "uncertain")
+        self.assertFalse(first["can_retry"])
+        self.write_browser_workspace(job, {"x": {
+            "submission_started": True, "published": True, "url": URLS["x"],
+        }})
+        final = self.status(publisher, ident)["job"]["platforms"]["x"]
+        self.assertEqual(final["state"], "published")
+        self.assertEqual(self.persisted(publisher, ident)["platforms"]["x"]["state"], "published")
+        self.assertEqual(runner.calls, [])
+
+    def test_retry_reconciles_late_success_before_it_can_start_another_worker(self):
+        ident = "3" * 32
+        job = self.seed_workspace_job(ident, {"state": "closed"}, states={"x": "error"})
+        publisher, runner = self.create()
+        self.write_browser_workspace(job, {"x": {
+            "submission_started": True, "published": True, "url": URLS["x"],
+        }})
+        value = publisher.submit(request("retry", ("x",), job_id=ident))
+        self.assertEqual(value["platforms"]["x"]["state"], "published")
+        self.assertEqual(runner.calls, [])
+        self.assertIsNone(publisher.active)
+
+    def test_history_recovers_success_without_requiring_a_result_url(self):
+        ident = "4" * 32
+        job = self.seed_workspace_job(ident, {"state": "closed"}, states={"x": "error"})
+        publisher, runner = self.create()
+        self.write_browser_workspace(job, {"x": {
+            "submission_started": True, "published": True, "url": "https://unrelated.invalid/post/123",
+        }})
+        record = publisher.history()["items"][0]
+        self.assertEqual(record["platforms"]["x"]["state"], "published")
+        self.assertFalse(record["platforms"]["x"].get("url"))
+        self.assertIsNone(record["platforms"]["x"]["published_at"])
+        self.assertEqual(runner.calls, [])
+
+    def test_browser_receipt_requires_exact_task_owner_key_draft_and_revision(self):
+        for variant in ("owner", "key", "lookup-key", "name", "job", "edition", "event", "revision",
+                        "platform", "source-space-only", "draft-prefix", "string-revision"):
+            with self.subTest(variant=variant):
+                ident = "5" * 32
+                job = self.seed_workspace_job(ident, {"state": "closed"}, states={"x": "error"})
+                if variant == "string-revision":
+                    job["platforms"]["x"]["revision"] = "3"
+                    (self.root / "state" / ("job-" + ident + ".json")).write_text(json.dumps(job), encoding="utf-8")
+                record, file, key, prefix = self.write_browser_workspace(job, {"x": {
+                    "submission_started": True, "published": True, "url": URLS["x"],
+                }})
+                task = record["taskSpaces"][key]
+                old_key = next(iter(task["drafts"]))
+                if variant == "owner":
+                    task["owner"] = "another-task"
+                elif variant == "key":
+                    task["key"] = "0" * 64
+                elif variant == "lookup-key":
+                    record["taskSpaces"] = {"0" * 64: task}
+                elif variant == "name":
+                    task["name"] = "选题任务 0000000000-fixture"
+                elif variant == "source-space-only":
+                    record = {"sourceSpaces": {"1": {"drafts": task["drafts"]}}}
+                elif variant != "string-revision":
+                    replacements = {
+                        "job": old_key.replace(ident, "f" * 32),
+                        "edition": old_key.replace(EDITION, "2026-12-08T20:58:29+08:00"),
+                        "event": old_key.replace(EVENT, EVENT + "-different"),
+                        "revision": prefix + "/x/2",
+                        "platform": prefix + "/xhs/3",
+                        "draft-prefix": prefix + "-suffix/x/3",
+                    }
+                    task["drafts"] = {replacements[variant]: task["drafts"][old_key]}
+                file.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+                publisher, runner = self.create()
+                self.assertEqual(self.status(publisher, ident)["job"]["platforms"]["x"]["state"], "error")
+                self.assertEqual(runner.calls, [])
+
+    def test_browser_ready_and_nonboolean_flags_cannot_manufacture_a_publication(self):
+        for draft, expected in [
+            ({"ready": True}, "error"),
+            ({"published": True}, "error"),
+            ({"submission_started": "true", "published": True}, "error"),
+            ({"submission_started": True, "published": "true"}, "uncertain"),
+        ]:
+            with self.subTest(draft=draft):
+                ident = "6" * 32
+                job = self.seed_workspace_job(ident, {"state": "closed"}, states={"x": "error"})
+                self.write_browser_workspace(job, {"x": draft})
+                publisher, _ = self.create()
+                self.assertEqual(self.status(publisher, ident)["job"]["platforms"]["x"]["state"], expected)
+
+    def test_browser_receipt_cannot_turn_prepare_only_intent_into_published(self):
+        ident = "7" * 32
+        job = self.seed_workspace_job(ident, {"state": "closed"}, states={"xhs": "error"})
+        self.write_browser_workspace(job, {"xhs": {
+            "submission_started": True, "published": True, "url": URLS["xhs"],
+        }})
+        publisher, runner = self.create()
+        self.assertEqual(self.status(publisher, ident)["job"]["platforms"]["xhs"]["state"], "error")
+        self.assertEqual(runner.calls, [])
+
+    def test_status_does_not_race_current_worker_by_locking_its_pending_click(self):
+        entered, release = self.gate()
+        def publishing(value, notify, root):
+            notify({"platform": "x", "state": "publishing"})
+            ident = value["draft_key"].rsplit("/", 1)[-1]
+            job = json.loads((root / ("job-" + ident + ".json")).read_text(encoding="utf-8"))
+            self.write_browser_workspace(job, {"x": {"submission_started": True}})
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return {"platforms": {"x": {"state": "published", "url": URLS["x"]}}}
+        publisher, _ = self.create(publishing)
+        started = publisher.submit(request("publish", ("x",)))
+        self.assertTrue(entered.wait(3))
+        self.assertEqual(self.status(publisher, started["id"])["job"]["platforms"]["x"]["state"], "publishing")
+        release.set()
+        self.wait_idle(publisher)
+        self.assertEqual(self.status(publisher, started["id"])["job"]["platforms"]["x"]["state"], "published")
+
+    def test_missing_browser_flags_never_clear_published_or_uncertain_locks(self):
+        ident = "8" * 32
+        job = self.seed_workspace_job(ident, {"state": "closed"}, states={"x": "published", "xhs": "uncertain"})
+        self.write_browser_workspace(job, {"x": {"ready": True}, "xhs": {"ready": True}})
+        publisher, runner = self.create()
+        states = self.status(publisher, ident)["job"]["platforms"]
+        self.assertEqual(states["x"]["state"], "published")
+        self.assertEqual(states["x"]["url"], URLS["x"])
+        self.assertEqual(states["xhs"]["state"], "uncertain")
+        self.assertFalse(states["xhs"]["can_retry"])
+        self.assertEqual(runner.calls, [])
+
+    def test_recovered_receipt_remains_known_when_job_save_is_temporarily_unavailable(self):
+        ident = "9" * 32
+        job = self.seed_workspace_job(ident, {"state": "closed"}, states={"x": "error"})
+        publisher, runner = self.create()
+        self.write_browser_workspace(job, {"x": {
+            "submission_started": True, "published": True, "url": URLS["x"],
+        }})
+        with patch("publisher.atomic_json", side_effect=OSError("temporary disk failure")):
+            self.assertEqual(self.status(publisher, ident)["job"]["platforms"]["x"]["state"], "published")
+        self.assertEqual(self.persisted(publisher, ident)["platforms"]["x"]["state"], "error")
+        restarted, _ = self.create()
+        self.assertEqual(self.status(restarted, ident)["job"]["platforms"]["x"]["state"], "published")
+        self.assertEqual(runner.calls, [])
+
     def test_workspace_running_is_durable_before_runner_for_new_and_closed_jobs(self):
         checkpoints = []
 
@@ -864,6 +1048,112 @@ class PublisherTest(unittest.TestCase):
             self.wait_idle(publisher)
         self.assertEqual(len(runner.calls), 1)
         self.assertEqual(len(cleanup_calls), 1)
+
+    @staticmethod
+    def legacy_cover_prompt(value, notify, root):
+        item = {"state": "user_editing", "recovery": "kuaishou_legacy_cover",
+                "message": "点击「重试发布」后使用选题封面继续。"}
+        notify({"platform": "kuaishou", **item})
+        return {"platforms": {"kuaishou": item}, "workspace": {"state": "waiting_user"}}
+
+    def test_kuaishou_legacy_cover_retry_is_explicit_single_use_and_not_stored_in_copy(self):
+        def interrupted(value, notify, root):
+            return {"platforms": {"kuaishou": {"state": "user_editing", "message": "另一个问题"}}}
+        publisher, runner = self.create(self.legacy_cover_prompt, interrupted, interrupted)
+        initial = publisher.submit(request("publish", ("kuaishou",), include_copy=False))
+        self.wait_idle(publisher)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertNotIn("resume_legacy_cover", runner.calls[0]["copy"]["kuaishou"])
+        row = self.status(publisher, initial["id"])["job"]["platforms"]["kuaishou"]
+        self.assertEqual(row["state"], "user_editing")
+        self.assertNotIn("recovery", row)
+        for expected in (True, False):
+            publisher.submit(request("retry", ("kuaishou",), include_copy=False, job_id=initial["id"]))
+            self.wait_idle(publisher)
+            last = runner.calls[-1]
+            self.assertEqual(last["actions"], {"kuaishou": "publish"})
+            self.assertIs(last["copy"]["kuaishou"].get("resume_legacy_cover", False), expected)
+            stored = self.persisted(publisher, initial["id"])
+            self.assertNotIn("resume_legacy_cover", stored["copy"]["kuaishou"])
+            self.assertNotIn("_kuaishou_legacy_cover_revision", stored)
+        self.assertEqual(len(runner.calls), 3)
+
+    def test_kuaishou_retry_rearms_only_when_adapter_reports_the_same_prompt_again(self):
+        publisher, runner = self.create(self.legacy_cover_prompt, self.legacy_cover_prompt)
+        initial = publisher.submit(request("publish", ("kuaishou",), include_copy=False))
+        self.wait_idle(publisher)
+        for _ in range(2):
+            publisher.submit(request("retry", ("kuaishou",), include_copy=False, job_id=initial["id"]))
+            self.wait_idle(publisher)
+            self.assertIs(runner.calls[-1]["copy"]["kuaishou"]["resume_legacy_cover"], True)
+        self.assertEqual(len(runner.calls), 3)
+
+    def test_kuaishou_cover_prompt_does_not_authorize_normal_actions_other_revisions_or_batch_retries(self):
+        for variant in ("prepare", "publish", "open", "batch", "edited", "revision", "prepare-intent"):
+            with self.subTest(variant=variant):
+                publisher, runner = self.create(self.legacy_cover_prompt, root=self.root / variant)
+                initial = publisher.submit(request("prepare" if variant == "prepare-intent" else "publish",
+                                                   ("kuaishou",), include_copy=False))
+                self.wait_idle(publisher)
+                action = variant if variant in ("prepare", "publish", "open") else "retry"
+                platforms = ("kuaishou", "x") if variant == "batch" else ("kuaishou",)
+                payload = request(action, platforms, include_copy=False, job_id=initial["id"])
+                if variant == "edited":
+                    payload["copy"] = default_copy(self.entry, ("kuaishou",))
+                    payload["copy"]["kuaishou"]["body"] = "这是另一版文案。"
+                if variant == "revision":
+                    publisher.jobs[initial["id"]]["platforms"]["kuaishou"]["revision"] += 1
+                publisher.submit(payload)
+                self.wait_idle(publisher)
+                self.assertEqual(len(runner.calls), 2)
+                self.assertNotIn("resume_legacy_cover", runner.calls[-1]["copy"]["kuaishou"])
+
+    def test_kuaishou_cover_prompt_rejects_forged_client_flags_and_similar_recovery_events(self):
+        def wrong_prompt(value, notify, root):
+            return {"platforms": {
+                "kuaishou": {"state": "user_editing", "recovery": "kuaishou_legacy_cover_extra"},
+                "x": {"state": "user_editing", "recovery": "kuaishou_legacy_cover"},
+            }}
+        publisher, runner = self.create(wrong_prompt)
+        initial = publisher.submit(request("publish", ("kuaishou", "x"), include_copy=False))
+        self.wait_idle(publisher)
+        injected = default_copy(self.entry, ("kuaishou",))
+        injected["kuaishou"]["resume_legacy_cover"] = True
+        with self.assertRaises(ValueError):
+            publisher.submit(request("retry", ("kuaishou",), copy=injected, job_id=initial["id"]))
+        self.assertEqual(len(runner.calls), 1)
+        publisher.submit(request("retry", ("kuaishou",), include_copy=False, job_id=initial["id"]))
+        self.wait_idle(publisher)
+        self.assertNotIn("resume_legacy_cover", runner.calls[-1]["copy"]["kuaishou"])
+
+    def test_click_success_survives_restart_and_only_unfinished_drafts_run_again(self):
+        clicked = ("douyin", "channels")
+        drafts = ("kuaishou", "bilibili")
+        chosen = clicked + drafts
+
+        def partial(value, notify, root):
+            for platform in clicked:
+                notify({"platform": platform, "state": "publishing"})
+                notify({"platform": platform, "state": "published", "message": "已点击发布，按成功处理。",
+                        "url": URLS[platform]})
+            return {"platforms": {p: {"state": "user_editing", "message": "已保留草稿。"} for p in drafts},
+                    "workspace": {"state": "waiting_user"}}
+
+        publisher, runner = self.create(partial)
+        ident = publisher.submit(request(platforms=chosen, include_copy=False))["id"]
+        self.wait_idle(publisher)
+        self.assertEqual(len(runner.calls), 1)
+        restored, retry = self.create()
+        report = self.status(restored, ident)
+        self.assertEqual(report["job"]["state"], "partial")
+        for platform in clicked:
+            item = report["record"]["platforms"][platform]
+            self.assertEqual(item["state"], "published")
+            self.assertFalse(item["can_retry"])
+        restored.submit(request(platforms=chosen, include_copy=False, job_id=ident))
+        self.wait_idle(restored)
+        self.assertEqual([value["platforms"] for value in retry.calls], [list(drafts)])
+        self.assertTrue(self.status(restored, ident)["record"]["completed"])
 
     def test_six_platforms_share_one_media_task_and_keep_separate_receipts(self):
         publisher, runner = self.create()

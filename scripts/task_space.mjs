@@ -1,26 +1,80 @@
-import {readFile, rename, writeFile} from 'node:fs/promises';
+import fs from 'node:fs/promises';
 import {createHash, randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 
-async function readWorkspace(filename) {
-  try {
-    const record = JSON.parse(await readFile(filename, 'utf8'));
-    if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('任务工作区记录已损坏，已保留浏览器现场。');
-    return record;
-  } catch (error) {
-    if (error.code === 'ENOENT') return {};
-    if (error instanceof SyntaxError) throw new Error('任务工作区记录已损坏，已保留浏览器现场。');
-    throw error;
+// Short-lived Windows reader / scanner handles can deny an otherwise valid rename.
+// Never remove the previous durable record to make room for the replacement.
+const transientErrors = new Set(['EPERM', 'EACCES', 'EBUSY', 'EAGAIN', 'ETXTBSY']);
+async function retrySharingViolation(operation) {
+  for (let attempt = 0;; attempt++) {
+    try { return await operation(); }
+    catch (error) {
+      if (attempt >= 5 || !transientErrors.has(error.code)) throw error;
+      await sleep(20 * 2 ** attempt);
+    }
   }
+}
+
+const versions = new WeakMap();
+const digest = text => text === null ? null : createHash('sha256').update(text).digest('hex');
+async function readSnapshot(filename) {
+  try { return await fs.readFile(filename, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+async function readWorkspace(filename) {
+  const text = await retrySharingViolation(() => readSnapshot(filename));
+  let record;
+  try { record = text === null ? {} : JSON.parse(text); }
+  catch { throw new Error('任务工作区记录已损坏，已保留浏览器现场。'); }
+  if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('任务工作区记录已损坏，已保留浏览器现场。');
+  versions.set(record, digest(text));
+  return record;
+}
+
+async function removeTemporary(filename) {
+  await retrySharingViolation(() => fs.unlink(filename)).catch(() => {});
+}
+
+async function replaceWorkspace(filename, record, text) {
+  if (!versions.has(record)) versions.set(record, digest(await retrySharingViolation(() => readSnapshot(filename))));
+  const expected = versions.get(record);
+  const temp = await retrySharingViolation(async () => {
+    const name = filename + '.' + randomUUID() + '.tmp';
+    const file = await fs.open(name, 'wx');
+    try {
+      try { await file.writeFile(text, 'utf8'); await file.sync(); }
+      finally { await file.close(); }
+      return name;
+    } catch (error) { await removeTemporary(name); throw error; }
+  });
+  try {
+    await retrySharingViolation(async () => {
+      // A newer worker may have persisted a submission lock while this one waited.
+      if (digest(await readSnapshot(filename)) !== expected) throw new Error('任务工作区记录已更新，已停止写入旧状态。');
+      await fs.rename(temp, filename);
+    });
+    versions.set(record, digest(text));
+  } catch (error) { await removeTemporary(temp); throw error; }
+}
+
+// Serialize overlapping checkpoints in this process, taking each snapshot at call time.
+const saves = new Map();
+async function persistWorkspace(filename, record) {
+  const text = JSON.stringify(record);
+  const previous = saves.get(filename) || Promise.resolve();
+  const write = previous.catch(() => {}).then(() => replaceWorkspace(filename, record, text));
+  saves.set(filename, write);
+  try { await write; }
+  finally { if (saves.get(filename) === write) saves.delete(filename); }
 }
 
 export async function saveSourceWorkspace(filename, state) {
   // The bridge serializes writes. Legacy dedicated-space records stay untouched.
   const record = state.record;
   record.sourceSpaces = { ...record.sourceSpaces, [state.id]: { profileId: state.profileId, drafts: state.drafts } };
-  await writeFile(filename + '.tmp', JSON.stringify(record), 'utf8');
-  await rename(filename + '.tmp', filename);
+  await persistWorkspace(filename, record);
 }
 
 function selectionPage(url, key, boundMarker = false) {
@@ -128,6 +182,63 @@ function publicWorkspace(state, message) {
   return message ? {state, message} : {state};
 }
 
+const progressFlags = ['ready', 'submission_started', 'text_written', 'upload_started', 'upload_failed',
+  'media_ready', 'media_recorded', 'metadata_seeded', 'title_done', 'body_done', 'source_done', 'cover_done',
+  'cover_in_progress', 'operation_pending', 'pending_operation', 'cover_operation', 'ready_at'];
+const platformDrafts = ['xhs', 'douyin', 'kuaishou', 'bilibili', 'channels'];
+
+function hasMediaEvidence(value) {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return false;
+    if (/^[\[{]/.test(text)) {
+      try { return hasMediaEvidence(JSON.parse(text)); } catch {}
+    }
+    return true;
+  }
+  if (Array.isArray(value)) return value.some(hasMediaEvidence);
+  if (value && typeof value === 'object') return Object.values(value).some(hasMediaEvidence);
+  return value === true || typeof value === 'number' && value > 0;
+}
+
+function recordedProgress(record) {
+  if (!record || typeof record !== 'object') return false;
+  if (progressFlags.some(key => Boolean(record[key])) || Number(record.tags_done) > 0) return true;
+  if (['expected_text', 'last_title', 'last_text'].some(key => typeof record[key] === 'string' && record[key].trim())) return true;
+  if (hasMediaEvidence(record.media_signature)) return true;
+  const last = record.last;
+  return Boolean(last && (['title', 'text', 'source'].some(key => typeof last[key] === 'string' && last[key].trim())
+    || last.tags?.length || hasMediaEvidence(last.mediaSignature)));
+}
+
+// A request hash or target reservation alone is not a draft. Once an edit/upload
+// began, keep the original page until its receipt is known, including after errors.
+export function hasPendingDrafts(drafts) {
+  if (!drafts || typeof drafts !== 'object' || Array.isArray(drafts)) return false;
+  return Object.values(drafts).some(draft => draft && typeof draft === 'object' && !draft.published
+    && (recordedProgress(draft) || platformDrafts.some(key => recordedProgress(draft[key]))
+      || draft.resumeDraft && hasPendingDrafts({resume: draft.resumeDraft})));
+}
+
+async function hasLivePendingDrafts(task, drafts) {
+  if (!hasPendingDrafts(drafts)) return false;
+  try {
+    const tabs = await task.tabs();
+    if (!Array.isArray(tabs)) return true;
+    const targets = new Set(tabs.map(tab => tab.targetId).filter(Boolean));
+    return hasPendingDrafts(Object.fromEntries(Object.entries(drafts)
+      .filter(([, draft]) => draft?.target && targets.has(draft.target))));
+  } catch {
+    return true; // Unable to inspect the original editor is not evidence it is gone.
+  }
+}
+
+function protectedRecovery(item) {
+  if (item.phase === 'running') return publicWorkspace('cleanup_pending', '投稿任务仍在执行，已保留当前页面。');
+  if (item.phase === 'waiting_user') return publicWorkspace('waiting_user', item.reason || '草稿仍待处理，已保留当前页面。');
+  return null;
+}
+
 export async function saveTaskWorkspace(filename, state) {
   if (state.kind !== 'task' || filename !== state.filename || state.key !== taskKey({workspace_file: filename, draft_key: state.draftKey})) {
     throw new Error('任务工作区归属不匹配。');
@@ -138,8 +249,7 @@ export async function saveTaskWorkspace(filename, state) {
     updated_at: Date.now(), ...(state.reason ? {reason: state.reason} : {}),
   };
   state.record.taskSpaces = {...state.record.taskSpaces, [state.key]: item};
-  await writeFile(filename + '.tmp', JSON.stringify(state.record), 'utf8');
-  await rename(filename + '.tmp', filename);
+  await persistWorkspace(filename, state.record);
 }
 
 function stateFrom(data, record, key, item) {
@@ -217,7 +327,26 @@ export async function hasTaskControl(state) {
   }
 }
 
-export async function finishTaskWorkspace(task, state, {mode = 'close', reason = ''} = {}) {
+async function checkRecoveryVersion(state, expected) {
+  if (!expected) return null;
+  try {
+    const record = await readWorkspace(state.filename);
+    const current = taskRecord(record, state.key);
+    if (!current || ['id', 'name', 'profileId', 'key', 'sourceId'].some(key => current[key] !== expected[key])) {
+      return publicWorkspace('cleanup_pending', '任务工作区已变化，已保留当前页面。');
+    }
+    const protectedState = protectedRecovery(current);
+    if (protectedState) return protectedState;
+    if (current.updated_at !== expected.updated_at || current.phase !== expected.phase) {
+      return publicWorkspace('cleanup_pending', '任务进度已更新，已保留当前页面。');
+    }
+    return null;
+  } catch {
+    return publicWorkspace('cleanup_pending', '任务进度暂时无法核对，已保留当前页面。');
+  }
+}
+
+export async function finishTaskWorkspace(task, state, {mode = 'close', reason = '', expectedRecovery = null} = {}) {
   if (!['close', 'handoff'].includes(mode) || state?.kind !== 'task' || task.spaceId !== state.id) {
     return publicWorkspace('cleanup_pending', '任务工作区归属不明，已保留现场。');
   }
@@ -228,12 +357,22 @@ export async function finishTaskWorkspace(task, state, {mode = 'close', reason =
     }
     const entries = await listTaskSpaces();
     if (!entries.some(entry => String(entry.id) === String(state.id))) {
+      const changed = await checkRecoveryVersion(state, expectedRecovery);
+      if (changed) return changed;
       state.phase = 'closed'; state.reason = null;
       await saveTaskWorkspace(state.filename, state);
       return publicWorkspace('closed');
     }
     const entry = matchingEntry(entries, item);
     if (!entry) return publicWorkspace('cleanup_pending', '任务工作区已变化，请在浏览器中检查。');
+    if (mode === 'close' && await hasLivePendingDrafts(task, state.drafts)) {
+      mode = 'handoff';
+      reason ||= '草稿尚未确认发布，已保留原页面，可继续投稿或核对结果。';
+    }
+    // The browser reads above may yield to a newer publish invocation. Check the
+    // recovery version immediately before the first state write or control call.
+    const changed = await checkRecoveryVersion(state, expectedRecovery);
+    if (changed) return changed;
     if (mode === 'handoff') {
       if (entry.ownership !== 'agent' && !humanControl(entry)) {
         state.phase = 'cleanup_pending'; state.reason = '工作区暂不由系统控制，已保留现场。';
@@ -307,13 +446,27 @@ export async function cleanupTaskWorkspace(data) {
   const entry = matchingEntry(entries, item);
   if (!entry) return publicWorkspace('cleanup_pending', '任务工作区归属已变化，已保留现场。');
   if (entry.ownership !== 'agent') return publicWorkspace(humanControl(entry) ? 'waiting_user' : 'cleanup_pending', '工作区暂不由系统控制，已保留现场。');
-  const state = stateFrom(data, record, key, item);
-  state.id = entry.id;
+  const protectedState = protectedRecovery(item);
+  if (protectedState) return protectedState;
   try {
-    // Never claim, take over, or create during recovery; only resume the recorded owned Space.
+    // Never claim, take over, or create during recovery. A delayed cleanup must
+    // not interrupt a newer resume/publish action or overwrite its checkpoints.
     const task = await taskSpace(entry.id);
-    await saveTaskWorkspace(data.workspace_file, state);
-    return await finishTaskWorkspace(task, state);
+    const latestRecord = await readWorkspace(data.workspace_file);
+    const latest = taskRecord(latestRecord, key);
+    if (!latest || latest.id !== item.id || latest.name !== item.name || latest.profileId !== item.profileId) {
+      return publicWorkspace('cleanup_pending', '任务工作区已变化，已保留当前页面。');
+    }
+    const protectedLatest = protectedRecovery(latest);
+    if (protectedLatest) return protectedLatest;
+    if (latest.updated_at !== item.updated_at || latest.phase !== item.phase) {
+      return publicWorkspace('cleanup_pending', '任务进度已更新，已保留当前页面。');
+    }
+    const state = stateFrom(data, latestRecord, key, latest);
+    state.id = entry.id;
+    if (latest.id !== entry.id) await saveTaskWorkspace(data.workspace_file, state);
+    const expectedRecovery = {...state.record.taskSpaces[key]};
+    return await finishTaskWorkspace(task, state, {expectedRecovery});
   } catch {
     return publicWorkspace('cleanup_pending', '临时工作区暂时无法关闭，可稍后清理。');
   }

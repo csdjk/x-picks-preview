@@ -157,7 +157,7 @@ function assertWaiting(h, result) {
   assert.ok(h.pages.every(p => !p.closed), 'manual work must remain available');
 }
 
-test('mixed platform actions carry only their own publication authorization and close after saving', async t => {
+test('mixed platform actions publish only approved targets and retain prepared editors', async t => {
   const h = await harness(t);
   h.data.actions = {x: 'prepare', xhs: 'publish'};
   h.data.revisions = {x: 2, xhs: 3};
@@ -174,10 +174,11 @@ test('mixed platform actions carry only their own publication authorization and 
   assert.deepEqual(drafts[h.key('x', 1)], original);
   assert.equal(drafts[h.key('x', 2)].ready, true);
   assert.equal(drafts[h.key('xhs', 3)].published, true);
-  assertClosed(h, result);
+  assertWaiting(h, result);
+  assert.equal(h.activations.length, 0);
 });
 
-test('prepare-only tasks preserve restorable drafts and close without submitting', async t => {
+test('prepare-only tasks retain original editors without submitting', async t => {
   const h = await harness(t);
   h.data.action = 'prepare'; h.data.confirm_publish = false;
   h.data.actions = {x: 'prepare', xhs: 'prepare'};
@@ -189,7 +190,8 @@ test('prepare-only tasks preserve restorable drafts and close without submitting
     assert.equal(drafts[h.key(platform)].ready, true);
     assert.equal(drafts[h.key(platform)].submission_started, undefined);
   }
-  assertClosed(h, result);
+  assertWaiting(h, result);
+  assert.equal(h.activations.length, 0);
 });
 
 test('a cancellation before starting does not create a Space or touch a platform', async t => {
@@ -204,7 +206,7 @@ test('a cancellation before starting does not create a Space or touch a platform
   assert.deepEqual((await h.stored()).sourceSpaces, h.sourceRecords);
 });
 
-test('cancellation during preparation prevents that submit and the next platform then closes', async t => {
+test('cancellation during preparation prevents submission and retains the prepared editor', async t => {
   const h = await harness(t, {prepare: async (platform, part, ctx, {data}) => {
     assert.equal(platform, 'x');
     ctx.draft.ready = true; await ctx.saveDraft();
@@ -219,10 +221,11 @@ test('cancellation during preparation prevents that submit and the next platform
   const drafts = await h.storedDrafts();
   assert.equal(drafts[h.key('x')].ready, true);
   assert.equal(drafts[h.key('x')].submission_started, undefined);
-  assertClosed(h, result);
+  assertWaiting(h, result);
+  assert.equal(h.activations.length, 0);
 });
 
-test('the agent-created initial blank p1 is reused for the first platform', async t => {
+test('the agent-created initial blank p1 is reused and retained for the first prepared platform', async t => {
   const h = await harness(t, {initialBlank: true});
   h.data.action = 'prepare'; h.data.confirm_publish = false;
   h.data.actions = {x: 'prepare', xhs: 'prepare'};
@@ -232,7 +235,8 @@ test('the agent-created initial blank p1 is reused for the first platform', asyn
   assert.equal(h.pages[0].label, 'p1');
   assert.equal(h.calls[0].target, h.pages[0].targetId);
   assert.deepEqual(h.pages.map(p => p.href), [entries.x, entries.xhs]);
-  assertClosed(h, result);
+  assertWaiting(h, result);
+  assert.equal(h.activations.length, 0);
 });
 
 test('a user-created blank tab is not selected as the initial platform composer', async t => {
@@ -245,8 +249,9 @@ test('a user-created blank tab is not selected as the initial platform composer'
   assert.equal(result.platforms.x.state, 'ready');
   assert.equal(userBlank.href, 'about:blank');
   assert.equal(userBlank.closed, false);
-  assert.deepEqual(h.completions.map(x => x.mode), ['close']);
-  assert.equal(h.pages[1].closed, true);
+  assertWaiting(h, result);
+  assert.equal(h.pages[1].closed, false);
+  assert.equal(h.activations.length, 0);
 });
 
 test('opening a closed unsubmitted draft restores it and hands it off without publishing', async t => {
@@ -543,7 +548,76 @@ function usePlatforms(h, platforms = Object.keys(entries), actions = {}) {
   return h;
 }
 
-test('six prepare-only platforms share one Space and close after all restorable drafts are saved', async t => {
+const foreignVideo = {state:'user_editing', recovery:'kuaishou_fresh_upload', message:'快手恢复了另一条视频。'};
+test('foreign Kuaishou video stays intact while a separate editor publishes this upload once', async t => {
+  const h = await harness(t, {prepare: async (_key, part, ctx) => {
+    if (!ctx.freshUpload) return foreignVideo;
+    assert.equal(ctx.draft.freshUpload, true);
+    assert.equal(ctx.draft.ready, false);
+    assert.equal(ctx.draft.kuaishou, undefined);
+    assert.equal(part.resume_legacy_cover, undefined);
+  }});
+  usePlatforms(h, ['kuaishou']);
+  const key = h.key('kuaishou');
+  const old = h.page({href:entries.kuaishou, body:'older upload'});
+  const prior = {target:old.targetId, token:'old', ready:false, kuaishou:{upload_started:true}};
+  h.state.drafts[key] = structuredClone(prior);
+  h.data.copy.kuaishou.resume_legacy_cover = true;
+  const out = await runPublish(h.data, h.hooks);
+  assert.equal(out.platforms.kuaishou.state, 'published');
+  assert.equal(out.workspace.state, 'waiting_user');
+  assert.equal(old.closed, false);
+  assert.equal(old.body, 'older upload');
+  assert.equal(h.newPageCalls, 1);
+  const saved = await h.storedDrafts();
+  assert.deepEqual(saved[key + '/preserved'], prior);
+  assert.equal(saved[key].published, true);
+  assert.notEqual(saved[key].target, old.targetId);
+  assert.deepEqual(h.calls.map(c => [c.method, c.target]), [
+    ['prepare',old.targetId], ['prepare',saved[key].target], ['publish',saved[key].target]]);
+  await runPublish(h.data,h.hooks);
+  assert.equal(h.calls.length, 3);
+});
+
+test('repeated foreign restores cannot spawn a loop, even on another retry', async t => {
+  const h = await harness(t, {prepare:async (_key, _part, ctx) => {
+    await ctx.page.goto(entries.kuaishou);
+    ctx.draft.kuaishou = {upload_started:true};
+    await ctx.saveDraft();
+    return foreignVideo;
+  }});
+  usePlatforms(h,['kuaishou']);
+  for (let i=0;i<2;i++) {
+    const out = await runPublish(h.data,h.hooks);
+    assert.equal(out.platforms.kuaishou.state,'user_editing');
+    assert.equal(h.newPageCalls,2);
+    assert.equal(h.calls.some(c => c.method==='publish'),false);
+  }
+});
+
+for (const scenario of ['cancelled','no control','workspace blocked','locked','ordinary user edit','prepare only']) {
+  test('separate Kuaishou upload respects ' + scenario, async t => {
+    const h = await harness(t, {initialBlank:true,
+      control:async (_, {count}) => scenario!=='no control' || count===1,
+      prepare:async (_key,_part,ctx) => {
+        await ctx.page.goto(entries.kuaishou);
+        ctx.draft.kuaishou = {upload_started:true};
+        if (scenario==='locked') ctx.draft.submission_started=true;
+        if (scenario==='cancelled') await writeFile(h.data.cancel_file, '{"cancel":true}');
+        if (scenario==='ordinary user edit') return {state:'user_editing'};
+        if (scenario==='workspace blocked') return {...foreignVideo, workspace_blocked:true};
+        if (!ctx.freshUpload) return foreignVideo;
+      }});
+    if (scenario==='prepare only') { h.data.action='prepare'; h.data.confirm_publish=false; }
+    usePlatforms(h,['kuaishou']);
+    const result = await runPublish(h.data,h.hooks);
+    assert.equal(h.calls.some(c=>c.method==='publish'),false);
+    assert.equal(h.newPageCalls,scenario==='prepare only'?1:0);
+    if (scenario==='prepare only') assert.equal(result.platforms.kuaishou.state,'ready');
+  });
+}
+
+test('six prepare-only platforms share one retained Space after their original drafts are saved', async t => {
   const h = await harness(t, {initialBlank: true});
   h.data.action = 'prepare'; h.data.confirm_publish = false;
   usePlatforms(h);
@@ -562,6 +636,107 @@ test('six prepare-only platforms share one Space and close after all restorable 
     assert.equal(drafts[h.key(platform)].published, undefined);
   }
   assert.deepEqual((await h.stored()).sourceSpaces, h.sourceRecords);
+  assertWaiting(h, result);
+  assert.equal(h.activations.length, 0);
+});
+
+test('prepared Bilibili Channels and Kuaishou editors survive a separate publish request and submit once', async t => {
+  for (const platform of ['bilibili', 'channels', 'kuaishou']) {
+    await t.test(platform, async t => {
+      let uploads = 0;
+      const h = await harness(t, {prepare: async (selected, part, ctx) => {
+        assert.equal(selected, platform);
+        if (ctx.draft.ready) {
+          assert.equal(ctx.page.body, 'Prepared media and reviewed copy');
+          assert.equal(ctx.draft[platform].upload_started, true);
+        } else {
+          uploads++;
+          ctx.page.body = 'Prepared media and reviewed copy';
+          ctx.draft[platform] = {upload_started: true, media_ready: true};
+        }
+      }});
+      h.data.action = 'prepare'; h.data.confirm_publish = false;
+      usePlatforms(h, [platform]);
+      const prepared = await runPublish(h.data, h.hooks);
+      assert.equal(prepared.platforms[platform].state, 'ready');
+      assertWaiting(h, prepared);
+      const saved = await h.storedDrafts(), target = saved[h.key(platform)].target;
+      assert.equal(saved[h.key(platform)].submission_started, undefined);
+      assert.equal(h.calls.some(call => call.method === 'publish'), false);
+      // The next command uses the saved record, as a fresh publisher process does.
+      h.state.drafts = structuredClone(saved);
+      h.data.action = 'publish'; h.data.confirm_publish = true;
+      usePlatforms(h, [platform]);
+      const published = await runPublish(h.data, h.hooks);
+      assert.equal(published.platforms[platform].state, 'published');
+      assert.equal(published.workspace.state, 'closed');
+      assert.deepEqual(h.calls.map(call => [call.method, call.confirm_publish]), [
+        ['prepare', false], ['prepare', true], ['publish', true],
+      ]);
+      assert.ok(h.calls.every(call => call.target === target));
+      assert.equal(h.newPageCalls, 1); assert.equal(h.pages.length, 1); assert.equal(uploads, 1);
+      assert.equal(h.pages[0].closed, true);
+      assert.deepEqual(h.completions.map(item => item.mode), ['handoff', 'close']);
+      assert.equal(h.activations.length, 0);
+      const repeated = await runPublish(h.data, h.hooks);
+      assert.equal(repeated.platforms[platform].state, 'published');
+      assert.equal(h.calls.filter(call => call.method === 'publish').length, 1);
+      assert.equal(h.newPageCalls, 1); assert.equal(uploads, 1);
+      assert.equal((await h.storedDrafts())[h.key(platform)].url, publicUrls[platform]);
+    });
+  }
+});
+
+test('temporary failures after upload retain their editor while every independent platform publishes', async t => {
+  for (const interrupted of ['kuaishou', 'bilibili', 'channels']) {
+    for (const mode of ['result', 'exception']) {
+      await t.test(interrupted + ' ' + mode, async t => {
+        const message = 'Temporary native form read failure';
+        const h = await harness(t, {prepare: async (platform, part, ctx) => {
+          if (platform !== interrupted) return;
+          await ctx.page.goto(entries[platform]);
+          ctx.page.body = 'Uploaded video and existing copy';
+          ctx.draft[platform] = {upload_started: true, last_text: ctx.page.body};
+          await ctx.saveDraft();
+          if (mode === 'exception') throw new Error(message);
+          return {state: 'error', message};
+        }});
+        usePlatforms(h);
+        const result = await runPublish(h.data, h.hooks), drafts = await h.storedDrafts();
+        assert.equal(result.platforms[interrupted].state, 'error');
+        assert.equal(result.platforms[interrupted].message, message);
+        assert.equal(drafts[h.key(interrupted)][interrupted].upload_started, true);
+        assert.equal(drafts[h.key(interrupted)].submission_started, undefined);
+        assert.equal(h.calls.some(call => call.platform === interrupted && call.method === 'publish'), false);
+        const failedPage = h.pages.find(page => page.targetId === drafts[h.key(interrupted)].target);
+        assert.equal(failedPage.href, entries[interrupted]);
+        assert.equal(failedPage.body, 'Uploaded video and existing copy');
+        for (const platform of h.data.platforms.filter(value => value !== interrupted)) {
+          assert.equal(result.platforms[platform].state, 'published');
+          assert.equal(drafts[h.key(platform)].url, publicUrls[platform]);
+          assert.equal(h.calls.filter(call => call.platform === platform && call.method === 'publish').length, 1);
+        }
+        assert.match(h.completions[0].reason, /Temporary native form read failure/);
+        assert.equal(h.activations.length, 0);
+        assertWaiting(h, result);
+      });
+    }
+  }
+});
+
+test('published work closes despite historical ready drafts whose targets no longer exist', async t => {
+  const h = await harness(t), historical = {};
+  usePlatforms(h);
+  for (const platform of ['bilibili', 'channels', 'kuaishou']) {
+    const key = h.key(platform, 0);
+    historical[key] = {target: 'closed-historical-' + platform, ready: true,
+      [platform]: {upload_started: true, last_text: 'Earlier revision'}};
+    h.state.drafts[key] = structuredClone(historical[key]);
+  }
+  const result = await runPublish(h.data, h.hooks), drafts = await h.storedDrafts();
+  assert.ok(Object.values(result.platforms).every(value => value.state === 'published'));
+  assert.equal(h.calls.filter(call => call.method === 'publish').length, 6);
+  for (const [key, value] of Object.entries(historical)) assert.deepEqual(drafts[key], value);
   assertClosed(h, result);
 });
 
@@ -583,7 +758,8 @@ test('six mixed intents publish only explicitly selected platforms and preserve 
     assert.equal(drafts[h.key(platform)].submission_started, targets.has(platform) ? true : undefined);
     if (targets.has(platform)) assert.equal(drafts[h.key(platform)].url, publicUrls[platform]);
   }
-  assertClosed(h, result);
+  assertWaiting(h, result);
+  assert.equal(h.activations.length, 0);
 });
 
 test('one ordinary new-platform preparation failure does not prevent the other five receipts', async t => {
@@ -717,9 +893,9 @@ test('new platforms never reuse a stale draft tab with a lookalike, credential-b
         assert.equal(stale.closed, false);
         assert.equal(h.pages.length, 2);
         assert.equal(h.pages[1].href, entries[platform]);
-        assert.equal(h.pages[1].closed, true);
-        assert.equal(result.workspace.state, 'closed');
-        assert.deepEqual(h.completions.map(item => item.mode), ['close']);
+        assert.equal(h.pages[1].closed, false);
+        assertWaiting(h, result);
+        assert.equal(h.activations.length, 0);
       });
     }
   }
@@ -790,6 +966,146 @@ function savedVideoDraft(platform, updates = {}) {
   };
 }
 
+function legacyKuaishouBodyDraft(patch = {}) {
+  return {target:'closed-legacy-kuaishou',token:'legacy-original-token',ready:false,
+    kuaishou:{request_hash:'a'.repeat(64),upload_started:true,media_ready:true,
+      operation_pending:'body',last_title:'',last_text:'',tags_done:0,
+      cover_signature:JSON.stringify(['nullimage/png;base64,AAAA']),
+      media_signature:'verified-video-kuaishou',settings_signature:'verified-settings-kuaishou',
+      ...patch}};
+}
+
+test('a strict same-revision Kuaishou body snapshot survives repeated target loss without nesting', async t => {
+  const seen=[];
+  const h=await harness(t,{prepare:async(platform,part,ctx)=>{
+    seen.push({candidate:structuredClone(ctx.resumeDraft),target:ctx.draft.target,token:ctx.draft.token});
+    await ctx.page.goto(entries[platform]);
+    return {state:'user_editing',message:'需要核对原生快手草稿。'};
+  }});
+  usePlatforms(h,['kuaishou']);
+  const original=legacyKuaishouBodyDraft(),key=h.key('kuaishou');
+  h.state.drafts[key]=structuredClone(original);
+  for(let attempt=0;attempt<3;attempt++) {
+    const result=await runPublish(h.data,h.hooks);
+    assert.equal(result.platforms.kuaishou.state,'user_editing');
+    assert.equal(result.workspace.state,'waiting_user');
+    const saved=(await h.storedDrafts())[key];
+    assert.deepEqual(saved.resumeDraft,original);
+    assert.equal(saved.resumeDraft.resumeDraft,undefined);
+    assert.equal(saved.submission_started,undefined);
+    assert.notEqual(saved.token,original.token);assert.notEqual(saved.target,original.target);
+    assert.equal(seen[attempt].target,saved.target);assert.equal(seen[attempt].token,saved.token);
+    assert.deepEqual(seen[attempt].candidate,{...original,resumeDraft:undefined});
+    // Simulate a browser restart between commands, not a runner closing a viable editor.
+    h.pages.at(-1).closed=true;
+    h.state.drafts=await h.storedDrafts();
+  }
+  assert.equal(new Set(seen.map(value=>value.target)).size,3);
+  assert.equal(h.calls.some(call=>call.method==='publish'),false);
+});
+
+test('legacy-cover review proof follows the original editor but is not reissued on a replacement target', async t => {
+  const observed=[],proof='c'.repeat(64);
+  const h=await harness(t,{prepare:async(platform,part,ctx)=>{
+    observed.push({target:ctx.draft.target,proof:ctx.draft.legacy_cover_review,grant:part.resume_legacy_cover});
+    if((await ctx.page.url())==='about:blank')await ctx.page.goto(entries[platform]);
+    ctx.draft.legacy_cover_review=proof;
+    await ctx.saveDraft();
+    return {state:'user_editing',message:'Review platform cover'};
+  }});
+  usePlatforms(h,['kuaishou']);
+  const original=legacyKuaishouBodyDraft(),key=h.key('kuaishou');
+  h.state.drafts[key]=structuredClone(original);
+  await runPublish(h.data,h.hooks);
+  h.data.copy.kuaishou.resume_legacy_cover=true;
+  h.state.drafts=await h.storedDrafts();
+  await runPublish(h.data,h.hooks);
+  h.pages.at(-1).closed=true;
+  h.state.drafts=await h.storedDrafts();
+  await runPublish(h.data,h.hooks);
+  assert.equal(observed.length,3);
+  assert.equal(observed[0].target,observed[1].target);
+  assert.notEqual(observed[1].target,observed[2].target);
+  assert.deepEqual(observed.map(value=>value.proof),[undefined,proof,undefined]);
+  assert.deepEqual(observed.map(value=>value.grant),[undefined,true,true]);
+  assert.deepEqual((await h.storedDrafts())[key].resumeDraft,original);
+  assert.equal(h.calls.some(value=>value.method==='publish'),false);
+});
+
+test('legacy body recovery cannot replace saved candidates or cross platform, revision and lock boundaries', async t => {
+  for(const scenario of [
+    {name:'existing resume',resume:true},
+    {name:'different revision',revision:2},
+    {name:'different task',otherKey:true},
+    {name:'Douyin',platform:'douyin'},
+    {name:'Bilibili',platform:'bilibili'},
+    {name:'Channels',platform:'channels'},
+    {name:'unfinished cover',patch:{operation_pending:'cover'}},
+    {name:'pending tag',patch:{operation_pending:'tag',tags_done:1}},
+    {name:'already wrote body',patch:{body_done:true}},
+    {name:'already submitted',locked:true},
+    {name:'already published',locked:true,published:true},
+  ])await t.test(scenario.name,async t=>{
+    const seen=[],platform=scenario.platform||'kuaishou';
+    const h=await harness(t,{prepare:async(selected,part,ctx)=>{
+      seen.push(structuredClone(ctx.resumeDraft));
+      return {state:'user_editing',message:'Review native page'};
+    }});
+    usePlatforms(h,[platform]);
+    const original=legacyKuaishouBodyDraft(scenario.patch);
+    if(scenario.resume)original.resumeDraft=savedVideoDraft('kuaishou');
+    if(scenario.locked)original.submission_started=true;
+    if(scenario.published)original.published=true;
+    const key=scenario.otherKey?h.data.draft_key+'-different/kuaishou/1':h.key(platform);
+    h.state.drafts[key]=structuredClone(original);
+    if(scenario.revision)h.data.revisions[platform]=scenario.revision;
+    const result=await runPublish(h.data,h.hooks);
+    if(scenario.locked) {
+      assert.equal(result.platforms[platform].state,scenario.published?'published':'uncertain');
+      assert.deepEqual(seen,[]);assert.equal(h.newPageCalls,0);
+      assert.deepEqual((await h.storedDrafts())[key],original);
+    } else {
+      assert.equal(result.platforms[platform].state,'user_editing');
+      assert.deepEqual(seen,[scenario.resume?{...original.resumeDraft,resumeDraft:undefined}:undefined]);
+      const drafts=await h.storedDrafts();
+      assert.deepEqual(drafts[h.key(platform)].resumeDraft,original.resumeDraft);
+      if(scenario.revision||scenario.otherKey)assert.deepEqual(drafts[key],original);
+    }
+    assert.equal(h.calls.some(call=>call.method==='publish'),false);
+  });
+});
+
+test('legacy-cover approval reaches only the explicitly authorized Kuaishou publish intent', async t => {
+  for(const scenario of [
+    {name:'explicit publish',action:'publish',grant:true,allowed:true},
+    {name:'mixed with preparation',action:'publish',intent:'prepare',grant:true},
+    {name:'prepare only',action:'prepare',grant:true},
+    {name:'open only',action:'open',grant:true},
+    {name:'missing approval',action:'publish'},
+    {name:'truthy string',action:'publish',grant:'true'},
+    {name:'explicit denial',action:'publish',grant:false},
+  ])await t.test(scenario.name,async t=>{
+    const seen=[];
+    const observe=stage=>async(platform,part)=>{
+      seen.push({platform,stage,grant:part.resume_legacy_cover,confirm:part.confirm_publish});
+    };
+    const h=await harness(t,{prepare:observe('prepare'),publish:observe('publish')});
+    h.data.action=scenario.action;h.data.confirm_publish=scenario.action==='publish';
+    usePlatforms(h,['kuaishou','bilibili','channels','douyin'],{kuaishou:scenario.intent||scenario.action});
+    for(const platform of h.data.platforms)if(scenario.grant!==undefined)h.data.copy[platform].resume_legacy_cover=scenario.grant;
+    const result=await runPublish(h.data,h.hooks);
+    assert.equal(seen.filter(value=>value.stage==='prepare').length,4);
+    for(const value of seen) {
+      const expected=value.platform==='kuaishou'&&scenario.allowed===true;
+      assert.equal(value.grant,expected?true:undefined);
+      assert.equal(value.confirm,h.data.actions[value.platform]==='publish');
+    }
+    assert.equal(seen.filter(value=>value.platform==='kuaishou'&&value.stage==='publish').length,
+      h.data.actions.kuaishou==='publish'?1:0);
+    assert.equal(result.platforms.kuaishou.state,h.data.actions.kuaishou==='publish'?'published':'ready');
+  });
+});
+
 test('same-revision ready short-video drafts are passed as a persisted resume candidate to a new page', async t => {
   for (const platform of ['douyin', 'kuaishou']) {
     await t.test(platform, async t => {
@@ -812,7 +1128,8 @@ test('same-revision ready short-video drafts are passed as a persisted resume ca
       const saved = (await h.storedDrafts())[h.key(platform)];
       assert.deepEqual(saved.resumeDraft, original);
       assert.equal(saved.submission_started, undefined);
-      assertClosed(h, result);
+      assertWaiting(h, result);
+      assert.equal(h.activations.length, 0);
     });
   }
 });
@@ -842,17 +1159,19 @@ test('resume candidates never cross a draft key, revision, unfinished draft or a
       assert.equal(drafts[h.key(scenario.platform)].resumeDraft, undefined);
       if (scenario.revision || scenario.otherKey) assert.deepEqual(drafts[originalKey], original);
       assert.equal(result.platforms[scenario.platform].state, 'ready');
-      assertClosed(h, result);
+      assertWaiting(h, result);
+      assert.equal(h.activations.length, 0);
     });
   }
 });
 
-test('repeated failed short-video restores keep a single original resume snapshot without nesting', async t => {
+test('repeated failed short-video restores keep one live editor and one original resume snapshot', async t => {
   for (const platform of ['douyin', 'kuaishou']) {
     await t.test(platform, async t => {
       const seen = [];
       const h = await harness(t, {prepare: async (selected, part, ctx) => {
         seen.push(structuredClone(ctx.resumeDraft));
+        if ((await ctx.page.url()) === 'about:blank') await ctx.page.goto(entries[selected]);
         return {state: 'error', message: 'Temporary service failure before restore'};
       }});
       h.data.action = 'prepare'; h.data.confirm_publish = false;
@@ -863,7 +1182,7 @@ test('repeated failed short-video restores keep a single original resume snapsho
       for (let attempt = 0; attempt < 3; attempt++) {
         const result = await runPublish(h.data, h.hooks);
         assert.equal(result.platforms[platform].state, 'error');
-        assert.equal(result.workspace.state, 'closed');
+        assert.equal(result.workspace.state, 'waiting_user');
         const draft = (await h.storedDrafts())[h.key(platform)];
         targets.push(draft.target);
         assert.equal(draft.ready, false);
@@ -871,13 +1190,15 @@ test('repeated failed short-video restores keep a single original resume snapsho
         assert.equal(draft.resumeDraft.resumeDraft, undefined);
         assert.equal(draft.submission_started, undefined);
       }
-      assert.equal(new Set(targets).size, 3);
+      assert.equal(new Set(targets).size, 1);
       assert.deepEqual(seen, Array.from({length: 3}, () => ({...original, resumeDraft: undefined})));
-      assert.equal(h.newPageCalls, 3);
+      assert.equal(h.newPageCalls, 1);
       assert.equal(h.workspaceCalls, 3);
-      assert.equal(h.handedOff, 0);
+      assert.equal(h.handedOff, 3);
+      assert.deepEqual(h.completions.map(item => item.mode), ['handoff', 'handoff', 'handoff']);
       assert.ok(h.calls.every(call => call.method === 'prepare' && call.confirm_publish === false));
-      assert.ok(h.pages.every(page => page.closed));
+      assert.ok(h.pages.every(page => !page.closed));
+      assert.equal(h.activations.length, 0);
     });
   }
 });
@@ -904,7 +1225,8 @@ test('a matching live short-video tab receives its saved resume snapshot without
       assert.equal(h.newPageCalls, 0);
       assert.deepEqual(h.navigations, []);
       assert.equal((await h.storedDrafts())[h.key(platform)].restore_attempt, 'kept');
-      assertClosed(h, result);
+      assertWaiting(h, result);
+      assert.equal(h.activations.length, 0);
     });
   }
 });
