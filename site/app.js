@@ -1,9 +1,12 @@
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
-import {mountPublisher} from "./publisher.js?v=3";
+import {mountPublisher} from "./publisher.js?v=4";
+import {publications, publicationFor, refreshPublications, subscribePublications,
+  rememberManualPublication, forgetManualPublication, historyEntry, historyConnection, safePublicationURL} from "./publication-history.js?v=1";
 
 const scopeLabels = {game: '游戏与开发', ai: 'AI', github: 'GitHub'};
 const mediaLabels = {image: '图片', video: '视频', gif: 'GIF', text: '纯文本'};
-const stateLabels = {skipped: '已跳过', posted: '已发'};
+const stateLabels = {skipped: '已跳过', posted: '已发送', partial: '部分发送'};
+const platformNames = {x: 'X', xhs: '小红书', douyin: '抖音', kuaishou: '快手', bilibili: 'B 站', channels: '视频号'};
 const timezone = 'Asia/Shanghai';
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', {timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit'});
 const clockFormatter = new Intl.DateTimeFormat('zh-CN', {timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
@@ -13,6 +16,10 @@ const get = (id) => document.getElementById(id);
 
 let entries = [];
 let scope = 'all';
+let collection = 'pending';
+let retainedEntry;
+let shownEntry;
+let refreshingHistory = false;
 let selectedId;
 let visible = [];
 let shownId;
@@ -37,6 +44,7 @@ let navigationRevision = 0;
 let automaticBack = false;
 const searchIndex = new Map();
 const cards = new Map();
+const cardEntries = new Map();
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const motionByNode = new Map();
 const onScreenCards = new Set();
@@ -86,7 +94,7 @@ function alignScope() {
   tabs.classList.add('has-indicator');
 }
 new ResizeObserver(alignScope).observe(get('scopes'));
-const statusTitles = {all: '全部状态', todo: '待看', saved: '收藏', skipped: '已跳过', posted: '已发'};
+const statusTitles = {all: '全部状态', todo: '待看', saved: '收藏', skipped: '已跳过', partial: '部分发送'};
 
 function readFlags() {
   const value = JSON.parse(localStorage.getItem(storageKey) || '{}');
@@ -187,6 +195,7 @@ function clearFilters() {
 
 function changeScope(nextScope) {
   navigationRevision++;
+  retainedEntry = undefined;
   scope = nextScope;
   render();
 }
@@ -209,12 +218,150 @@ function detailTopic(topic) {
   return parts.join(' / ').trim();
 }
 
+function statusFor(id) {
+  const record = publicationFor(id);
+  if (record?.completed) return 'posted';
+  if (record?.has_success) return 'partial';
+  const status = flagFor(id).status;
+  return status === 'posted' && record?.publish_targets?.length ? '' : status;
+}
+
+function completed(entry) { return statusFor(entry.id) === 'posted'; }
+
+function sentEntries() {
+  return publications().filter(record => record.has_success || record.manual).map(historyEntry);
+}
+
+function pendingEntries() {
+  const available = new Map(entries.map(entry => [entry.id, entry]));
+  for (const record of publications()) {
+    if (record.publish_targets?.length && !record.completed && !available.has(record.event)) {
+      const entry = historyEntry(record);
+      available.set(entry.id, entry);
+    }
+  }
+  return [...available.values()].filter(entry => !completed(entry));
+}
+
+function contextFor(entry) {
+  if (entries.includes(entry)) return {edition: batchEdition, date: batchDate};
+  const record = publicationFor(entry.id);
+  return {edition: record?.edition || batchEdition, date: record?.edition?.slice(0, 10) || batchDate, history: true};
+}
+
 function matchesState(entry, value) {
-  const flags = flagFor(entry.id);
   if (value === 'all') return true;
-  if (value === 'saved') return Boolean(flags.saved);
-  if (value === 'todo') return !flags.status;
-  return flags.status === value;
+  if (value === 'saved') return Boolean(flagFor(entry.id).saved);
+  const status = statusFor(entry.id);
+  if (value === 'todo') return !status;
+  return status === value;
+}
+
+function changeCollection(next) {
+  if (!['pending', 'sent'].includes(next) || next === collection) return;
+  navigationRevision++;
+  retainedEntry = undefined;
+  collection = next;
+  selectedId = undefined;
+  detailRequested = false;
+  get('state-filter').value = 'all';
+  render();
+  if (next === 'sent') refreshPublications();
+}
+
+function publicationTime(value) {
+  if (!Number.isFinite(value) || value <= 0) return '时间未记录';
+  const date = new Date(value * 1000);
+  return dateFormatter.format(date) + ' ' + clockFormatter.format(date);
+}
+
+function renderPublicationSummary(detail, entry) {
+  const panel = detail.querySelector('.publication-summary');
+  if (!panel) return;
+  const record = publicationFor(entry.id);
+  panel.hidden = !(record?.has_success || record?.manual);
+  if (panel.hidden) return;
+  const signature = collection + JSON.stringify(record);
+  if (panel.dataset.record === signature) return;
+  const expanded = new Set([...panel.querySelectorAll('details[open]')].map(node => node.dataset.platform));
+  panel.dataset.record = signature;
+  const title = document.createElement('h3');
+  title.textContent = record.has_success ? (record.completed ? '已发送' : '部分发送') : '手动标记已发送';
+  const fragment = document.createDocumentFragment();
+  fragment.append(title);
+  const names = new Set([...(record.publish_targets || []),
+    ...Object.keys(record.platforms || {}).filter(key => record.platforms[key].state === 'published')]);
+  const labels = {queued: '等待中', preparing: '准备素材', ready: '草稿就绪', publishing: '发布中',
+    published: '已发送', error: '失败', uncertain: '待核对', login: '需登录', cancelled: '已取消', user_editing: '等待处理'};
+  for (const name of names) {
+    if (!platformNames[name]) continue;
+    const result = record.platforms?.[name] || {};
+    const row = document.createElement('div');
+    row.className = 'publication-receipt';
+    row.dataset.state = result.state || 'queued';
+    const head = document.createElement('div');
+    head.className = 'receipt-head';
+    const label = document.createElement('strong');
+    label.textContent = platformNames[name];
+    const state = document.createElement('span');
+    state.className = 'receipt-state';
+    state.textContent = labels[result.state] || '待发送';
+    head.append(label, state);
+    if (result.state === 'published') {
+      const time = document.createElement('time');
+      time.textContent = publicationTime(result.published_at);
+      if (Number.isFinite(result.published_at) && result.published_at > 0) time.dateTime = new Date(result.published_at * 1000).toISOString();
+      head.append(time);
+      const url = safePublicationURL(result.url);
+      if (url) {
+        const link = document.createElement('a');
+        link.href = url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = '查看帖子 ↗';
+        head.append(link);
+      }
+    }
+    row.append(head);
+    const copy = result.copy;
+    if (result.state === 'published' && copy && (copy.body || copy.title)) {
+      const disclosure = document.createElement('details');
+      disclosure.className = 'receipt-copy';
+      disclosure.dataset.platform = name;
+      disclosure.open = expanded.has(name);
+      const summary = document.createElement('summary');
+      summary.textContent = '发送文案';
+      const text = document.createElement('p');
+      text.textContent = [copy.title, copy.body, Array.isArray(copy.tags) ? copy.tags.map(tag => '#' + String(tag).replace(/^#/, '')).join(' ') : ''].filter(Boolean).join('\n\n');
+      disclosure.append(summary, text);
+      row.append(disclosure);
+    }
+    fragment.append(row);
+  }
+  if (record.manual && !record.has_success) {
+    const time = document.createElement('p');
+    time.className = 'receipt-manual';
+    time.textContent = publicationTime(record.manual_at);
+    fragment.append(time);
+  }
+  if (record.context_available === false) {
+    const missing = document.createElement('p');
+    missing.className = 'receipt-manual';
+    missing.textContent = '原选题内容未保存，已保留发送回执。';
+    fragment.append(missing);
+  }
+  if (collection !== 'sent' && record.completed) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary';
+    button.textContent = '查看已发送';
+    button.addEventListener('click', () => {
+      changeCollection('sent');
+      if (visible.some(item => item.id === entry.id)) openEntry(entry.id);
+    });
+    fragment.append(button);
+  }
+  panel.replaceChildren(fragment);
 }
 
 function shortBody(entry) {
@@ -292,6 +439,7 @@ function card(entry) {
   const node = get('card-template').content.firstElementChild.cloneNode(true);
   setThumbnail(node, entry);
   node.dataset.entry = entry.id;
+  cardEntries.set(entry.id, entry);
   const opener = node.querySelector('.card-open');
   opener.setAttribute('aria-controls', 'preview');
   opener.setAttribute('aria-description', formatLabel(entry.media));
@@ -302,7 +450,12 @@ function card(entry) {
 
 function updateCard(node, id) {
   const labels = flagFor(id);
-  const text = [labels.saved ? '已收藏' : '', stateLabels[labels.status] || ''].filter(Boolean).join(' · ');
+  const record = publicationFor(id);
+  const status = statusFor(id);
+  const sent = record?.has_success
+    ? Object.keys(record.platforms || {}).filter(key => record.platforms[key].state === 'published').map(key => platformNames[key]).filter(Boolean).join('、')
+    : record?.manual ? '手动标记' : '';
+  const text = [labels.saved ? '已收藏' : '', status === 'partial' ? '部分发送' : collection === 'sent' ? sent : stateLabels[status] || ''].filter(Boolean).join(' · ');
   const state = node.querySelector('.card-state');
   if (state.textContent !== text) {
     state.textContent = text;
@@ -317,9 +470,15 @@ function renderList(previous) {
   const list = get('list');
   const unchanged = visible.length === previous.length && visible.every((item, i) => item === previous[i]);
   if (!visible.length) {
-    const msg = entries.length ? '没有符合当前筛选的选题。' : '这期暂时没有选题。';
+    const hasFilters = get('query').value.trim() || scope !== 'all' || get('media-filter').value !== 'all' || get('state-filter').value !== 'all';
+    const connection = historyConnection();
+    const msg = hasFilters ? '没有符合当前筛选的选题。'
+      : collection === 'sent' ? (connection.loading && !connection.loaded ? '正在读取发送记录…' : '还没有发送记录。')
+      : entries.length ? '待发送已清空。' : '这期暂时没有选题。';
     if (list.firstElementChild?.dataset.message !== msg) {
-      const panel = empty(msg, entries.length ? '清除筛选' : '', clearFilters);
+      const historyAvailable = collection === 'pending' && sentEntries().length;
+      const panel = empty(msg, hasFilters ? '清除筛选' : historyAvailable ? '查看已发送' : '',
+        hasFilters ? clearFilters : () => changeCollection('sent'));
       panel.dataset.message = msg;
       for (const node of list.children) {
         cardVisibility.unobserve(node);
@@ -348,6 +507,15 @@ function renderList(previous) {
     let cursor = list.firstElementChild;
     for (const entry of visible) {
       let node = cards.get(entry.id);
+      if (node && cardEntries.get(entry.id) !== entry) {
+        const next = node.nextElementSibling;
+        cardVisibility.unobserve(node);
+        onScreenCards.delete(node);
+        node.remove();
+        if (cursor === node) cursor = next;
+        cards.delete(entry.id);
+        node = undefined;
+      }
       if (!node) {
         node = card(entry);
         cards.set(entry.id, node);
@@ -374,7 +542,7 @@ function renderList(previous) {
 
 function writeRoute(push = false) {
   const url = new URL(location.href);
-  const values = {scope, media: get('media-filter').value, state: get('state-filter').value,
+  const values = {scope, view: collection === 'sent' ? 'sent' : '', media: get('media-filter').value, state: get('state-filter').value,
     q: get('query').value, pick: detailRequested ? selectedId : ''};
   for (const [key, value] of Object.entries(values)) {
     const isFilter = ['scope', 'media', 'state'].includes(key);
@@ -387,6 +555,8 @@ function writeRoute(push = false) {
 
 function readRoute() {
   const params = new URLSearchParams(location.search);
+  collection = params.get('view') === 'sent' || params.get('state') === 'posted' ? 'sent' : 'pending';
+  retainedEntry = undefined;
   scope = Object.hasOwn(scopeLabels, params.get('scope')) ? params.get('scope') : 'all';
   for (const [id, key] of [['media-filter', 'media'], ['state-filter', 'state']]) {
     const select = get(id);
@@ -472,10 +642,11 @@ function showPreview(direction = 0) {
     shownId = undefined;
     return;
   }
-  renderPreview(visible.find(entry => entry.id === selectedId), direction);
+  renderPreview(visible.find(entry => entry.id === selectedId) || (retainedEntry?.id === selectedId ? retainedEntry : undefined), direction);
 }
 
 function openEntry(id) {
+  retainedEntry = undefined;
   navigationRevision++;
   const oldId = selectedId;
   const fromList = mobile.matches && !detailRequested;
@@ -507,7 +678,7 @@ function openEntry(id) {
 
 function moveSelection(step) {
   const index = visible.findIndex(entry => entry.id === selectedId);
-  const next = visible[index + step];
+  const next = visible[index < 0 ? 0 : index + step];
   if (!next) return;
   openEntry(next.id);
   if (!mobile.matches) {
@@ -585,6 +756,7 @@ function postAttachment(entry) {
   const media = entry.media;
   if (!media) return null;
   const path = media.preview_video || media.path;
+  if (!path) return null;
   const filename = media.preview_video ? entry.id + '-原帖.mp4' : media.filename;
   const extension = path.split('.').pop().toLowerCase();
   const mimeTypes = {mp4: 'video/mp4', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif'};
@@ -622,7 +794,7 @@ function markDraftSource(key) {
 }
 window.addEventListener('pagehide', clearSourceMarker);
 
-function configureCompose(detail, entry, attachment) {
+function configureCompose(detail, entry, attachment, context) {
   const compose = detail.querySelector('.compose');
   const composeLabel = compose.querySelector('.compose-label');
   const web = detail.querySelector('.compose-web');
@@ -634,9 +806,14 @@ function configureCompose(detail, entry, attachment) {
     return;
   }
   web.href = webUrl;
+  if (context.history) {
+    composeLabel.textContent = '去 X 网页版';
+    hint.textContent = '历史素材可从下方下载。';
+    return;
+  }
   if (/^Win/i.test(navigator.userAgentData?.platform || navigator.platform)) {
-    const nativeUrl = 'xpicks-draft://compose/' + encodeURIComponent(batchDate) + '/' + encodeURIComponent(entry.id)
-      + '?edition=' + encodeURIComponent(batchEdition);
+    const nativeUrl = 'xpicks-draft://compose/' + encodeURIComponent(context.date) + '/' + encodeURIComponent(entry.id)
+      + '?edition=' + encodeURIComponent(context.edition);
     compose.title = '在独立 Space 的 X 编辑器中附上' + (attachment.video ? '原片' : '附件');
     let requestedAt = -Infinity;
     let resetOpening;
@@ -744,15 +921,18 @@ function renderPreview(entry, direction = 0) {
     return;
   }
   area.hidden = false;
-  if (shownId === entry.id) {
+  if (shownId === entry.id && shownEntry === entry) {
+    renderPublicationSummary(area, entry);
     updateActions(area, entry);
     return;
   }
   shareRequest?.abort();
   releaseVideo();
   shownId = entry.id;
+  shownEntry = entry;
   const detail = get('detail-template').content.firstElementChild.cloneNode(true);
   const query = (selector) => detail.querySelector(selector);
+  const context = contextFor(entry);
   query('.back').addEventListener('click', closeDetail);
   query('.previous').addEventListener('click', () => moveSelection(-1));
   query('.next').addEventListener('click', () => moveSelection(1));
@@ -771,7 +951,7 @@ function renderPreview(entry, direction = 0) {
     source.hidden = false;
   }
   for (const vote of detail.querySelectorAll('.vote')) {
-    vote.href = feedbackURL(entry, batchDate, Number(vote.dataset.value));
+    vote.href = feedbackURL(entry, context.date, Number(vote.dataset.value));
     vote.title = vote.getAttribute('aria-label');
   }
   projectPageLink(query('.project-page'), entry);
@@ -790,7 +970,7 @@ function renderPreview(entry, direction = 0) {
   query('.body-text').textContent = bodyText;
   const removal = query('.remove-pick');
   const refresh = query('.refresh-picks');
-  removal.href = removeURL(entry, batchDate);
+  removal.href = removeURL(entry, context.date);
   removal.addEventListener('click', () => {
     watchedRemoval = {id: entry.id, until: Date.now() + 180000};
     refresh.hidden = false;
@@ -808,9 +988,12 @@ function renderPreview(entry, direction = 0) {
   }
   showReason(detail, entry, references);
   const postFile = postAttachment(entry);
-  configureCompose(detail, entry, postFile);
-  mountPublisher(detail, entry, {date: batchDate, edition: batchEdition, markSource: markDraftSource, inform, copyBody});
-  if (entry.media) {
+  configureCompose(detail, entry, postFile, context);
+  mountPublisher(detail, entry, {...context, markSource: markDraftSource, inform, copyBody});
+  renderPublicationSummary(detail, entry);
+  query('.owner-tools').hidden = collection === 'sent' || !entries.includes(entry);
+  if (publicationFor(entry.id)?.context_available === false && !entries.includes(entry)) query('.publish-open').hidden = true;
+  if (entry.media && postFile) {
     const attachment = entry.media;
     const view = query('.media-view');
     const videoPath = attachment.preview_video || (attachment.type === 'video' ? attachment.path : '');
@@ -959,6 +1142,7 @@ function renderPreview(entry, direction = 0) {
   });
   for (const [selector, value, text] of [['.skip', 'skipped', '已跳过'], ['.post-state', 'posted', '已标记为已发']]) {
     query(selector).addEventListener('click', () => {
+      if (value === 'posted' && publicationFor(entry.id)?.has_success) return;
       const status = flagFor(entry.id).status === value ? '' : value;
       changeFlag(entry.id, 'status', status, status ? text : '已恢复为待看', selector);
     });
@@ -970,12 +1154,20 @@ function renderPreview(entry, direction = 0) {
 
 function changeFlag(id, key, value, message, selector) {
   const old = flagFor(id)[key] ?? (key === 'saved' ? false : '');
+  const original = entries.find(item => item.id === id) || visible.find(item => item.id === id) || (shownEntry?.id === id ? shownEntry : undefined);
+  const context = original ? contextFor(original) : {edition: batchEdition};
+  const oldManualAt = publicationFor(id)?.manual_at ?? null;
   const restoreScroll = window.scrollY;
   const revision = navigationRevision;
   const wasDetail = detailRequested;
   const stored = saveFlag(id, {[key]: value});
+  if (key === 'status') {
+    if (value === 'posted' && original?.id === id) {
+      rememberManualPublication(original, context.edition, Date.now() / 1000);
+    } else if (old === 'posted') forgetManualPublication(id);
+  }
   const entry = visible.find(item => item.id === id);
-  if (entry && matchesState(entry, get('state-filter').value)) {
+  if (entry && matchesState(entry, get('state-filter').value) && (collection === 'sent' || !completed(entry))) {
     updateCard(cards.get(id), id);
     updateActions(get('preview'), entry);
     updateStateCounts();
@@ -992,6 +1184,11 @@ function changeFlag(id, key, value, message, selector) {
       return;
     }
     const persisted = saveFlag(id, {[key]: old});
+    if (key === 'status') {
+      if (old === 'posted' && original) rememberManualPublication(original, context.edition, oldManualAt);
+      else forgetManualPublication(id);
+    }
+    retainedEntry = undefined;
     render();
     if (navigationRevision === revision && visible.some(item => item.id === id)) {
       if (displaced && wasDetail && mobile.matches && !detailRequested) {
@@ -1011,12 +1208,14 @@ function changeFlag(id, key, value, message, selector) {
 function updateActions(root, entry) {
   const index = visible.findIndex(item => item.id === entry.id);
   const position = root.querySelector('.position');
-  const value = (index + 1) + ' / ' + visible.length;
+  const value = index < 0 ? '已发送' : (index + 1) + ' / ' + visible.length;
   if (position.textContent !== value) position.textContent = value;
-  root.querySelector('.neighbors').hidden = visible.length < 2;
+  root.querySelector('.neighbors').hidden = index < 0 ? !visible.length : visible.length < 2;
   root.querySelector('.previous').disabled = index <= 0;
   root.querySelector('.next').disabled = index >= visible.length - 1;
-  const {saved, status} = flagFor(entry.id);
+  const {saved} = flagFor(entry.id);
+  const status = statusFor(entry.id);
+  const record = publicationFor(entry.id);
   const star = root.querySelector('.star');
   star.title = saved ? '取消收藏' : '收藏选题';
   const glyph = star.querySelector('.star-glyph');
@@ -1028,11 +1227,13 @@ function updateActions(root, entry) {
     if (star.isConnected) reveal(glyph, -2, 'press');
   }
   const skip = root.querySelector('.skip');
+  skip.hidden = collection === 'sent' || completed(entry);
   skip.textContent = status === 'skipped' ? '已跳过' : '跳过';
   skip.title = status === 'skipped' ? '撤销跳过' : '跳过这条选题';
   skip.setAttribute('aria-pressed', String(status === 'skipped'));
   const mark = root.querySelector('.post-state');
-  mark.textContent = status === 'posted' ? '已发' : '标记已发';
+  mark.hidden = Boolean(record?.has_success || record?.publish_targets?.length);
+  mark.textContent = status === 'posted' ? '撤销手动标记' : '手动标记已发';
   mark.title = status === 'posted' ? '撤销已发标记' : '标记选题为已发';
   mark.setAttribute('aria-pressed', String(status === 'posted'));
 }
@@ -1044,11 +1245,13 @@ function searchableText(entry) {
 }
 
 function updateStateCounts() {
-  const counts = {todo: 0, saved: 0, skipped: 0, posted: 0};
+  const counts = {todo: 0, saved: 0, skipped: 0, partial: 0};
   for (const entry of stateCandidates) {
     const flag = flagFor(entry.id);
     if (flag.saved) counts.saved++;
-    counts[stateLabels[flag.status] ? flag.status : 'todo']++;
+    const status = statusFor(entry.id);
+    if (Object.hasOwn(counts, status)) counts[status]++;
+    else if (!status) counts.todo++;
   }
   for (const option of get('state-filter').options) {
     const label = option.value === 'all' ? statusTitles.all : statusTitles[option.value] + ' · ' + counts[option.value];
@@ -1056,7 +1259,7 @@ function updateStateCounts() {
   }
 }
 
-function render() {
+function render({passive = false} = {}) {
   if (!batchLoaded) return;
   const terms = get('query').value.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean);
   const media = get('media-filter').value;
@@ -1065,12 +1268,20 @@ function render() {
   const previousId = selectedId;
   const mobileDetail = mobile.matches && detailRequested && get('workbench').classList.contains('show-detail');
   const focusInDetail = get('preview').contains(document.activeElement);
-  const candidates = entries.filter(entry =>
+  const sent = sentEntries();
+  const pending = pendingEntries();
+  const pool = collection === 'sent' ? sent : pending;
+  for (const entry of pool) if (!searchIndex.has(entry.id) || cardEntries.get(entry.id) !== entry) searchIndex.set(entry.id, searchableText(entry));
+  const candidates = pool.filter(entry =>
     (scope === 'all' || entry.scope === scope || entry.repository?.domain === scope || (scope === 'github' && entry.repository))
       && (media === 'all' || (entry.media?.type || 'text') === media || (media === 'video' && entry.media?.preview_video))
       && terms.every(term => searchIndex.get(entry.id).includes(term)));
   visible = candidates.filter(entry => matchesState(entry, state));
-  if (mobileDetail && !visible.length && history.state?.picksFromList) {
+  if (passive && collection === 'pending' && !visible.some(entry => entry.id === selectedId)) {
+    const current = shownEntry?.id === selectedId ? shownEntry : previous.find(entry => entry.id === selectedId);
+    if (current && completed(current)) retainedEntry = current;
+  }
+  if (!retainedEntry && mobileDetail && !visible.length && history.state?.picksFromList && !passive) {
     if (!automaticBack) { automaticBack = true; history.back(); }
     return;
   }
@@ -1079,7 +1290,7 @@ function render() {
   for (const button of get('scopes').querySelectorAll('button')) {
     button.setAttribute('aria-pressed', String(button.dataset.scope === scope));
   }
-  if (!visible.some(entry => entry.id === selectedId)) {
+  if (!visible.some(entry => entry.id === selectedId) && !(retainedEntry && retainedEntry.id === selectedId)) {
     const oldIndex = previous.findIndex(entry => entry.id === selectedId);
     const activeIds = new Set(visible.map(entry => entry.id));
     const nearby = oldIndex < 0 ? [] : [...previous.slice(oldIndex + 1), ...previous.slice(0, oldIndex).reverse()];
@@ -1088,7 +1299,18 @@ function render() {
   }
   const filtered = Boolean(terms.length || scope !== 'all' || media !== 'all' || state !== 'all');
   get('clear-filters').hidden = !filtered || !visible.length;
-  const count = (filtered ? visible.length + ' / ' + entries.length : entries.length) + ' 条';
+  get('workspace').dataset.collection = collection;
+  for (const button of get('collections').querySelectorAll('button')) button.setAttribute('aria-pressed', String(button.dataset.collection === collection));
+  get('sent-count').textContent = sent.length || '';
+  get('state-filter').hidden = collection === 'sent';
+  get('query').placeholder = collection === 'sent' ? '搜索发送记录' : '搜索选题';
+  const connection = historyConnection();
+  const historyStatus = get('history-status');
+  historyStatus.hidden = collection !== 'sent' || !connection.disconnected;
+  historyStatus.querySelector('span').textContent = connection.loaded ? '本机未连接，显示已保存记录' : '连接本机后可读取发送记录';
+  get('workspace').querySelector('.filters').hidden = !entries.length && !sent.length;
+  get('list').toggleAttribute('data-long', pool.length > 40);
+  const count = (filtered ? visible.length + ' / ' + pool.length : pool.length) + ' 条';
   if (get('count').textContent !== count) {
     get('count').textContent = count;
     if (previous.length) reveal(get('count'));
@@ -1100,8 +1322,8 @@ function render() {
   const rowsChanged = renderList(previous);
   writeRoute();
   showPreview();
-  if (previousId !== selectedId || rowsChanged) keepSelectedVisible();
-  if (previousId !== selectedId && (mobileDetail || focusInDetail)) {
+  if (!passive && (previousId !== selectedId || rowsChanged)) keepSelectedVisible();
+  if (!passive && previousId !== selectedId && (mobileDetail || focusInDetail)) {
     const target = selectedId ? get('preview').querySelector('h2') : get('list').querySelector('button');
     target?.focus({preventScroll: true});
     if (mobileDetail) window.scrollTo(0, 0);
@@ -1162,6 +1384,11 @@ async function load(refresh = false, automatic = false) {
     batchLoaded = true;
     batchDate = batch.date;
     batchEdition = batch.updated_at;
+    for (const entry of entries) {
+      if (flagFor(entry.id).status === 'posted' && !publicationFor(entry.id)?.manual && !publicationFor(entry.id)?.has_success) {
+        rememberManualPublication(entry, batchEdition, null);
+      }
+    }
     get('workspace').dataset.edition = batchEdition;
     document.dispatchEvent(new Event('picks:edition'));
     get('workspace').querySelector('.filters').hidden = !entries.length;
@@ -1216,15 +1443,26 @@ get('scopes').addEventListener('click', (event) => {
 });
 function queueSearch(event) {
   navigationRevision++;
+  retainedEntry = undefined;
   if (event.isComposing || searchFrame) return;
   searchFrame = requestAnimationFrame(() => { searchFrame = 0; render(); });
 }
 get('query').addEventListener('input', queueSearch);
 get('query').addEventListener('compositionend', queueSearch);
 for (const id of ['media-filter', 'state-filter']) {
-  get(id).addEventListener('change', () => { navigationRevision++; render(); });
+  get(id).addEventListener('change', () => { navigationRevision++; retainedEntry = undefined; render(); });
 }
 get('clear-filters').addEventListener('click', clearFilters);
+get('collections').addEventListener('click', event => {
+  const button = event.target.closest('button[data-collection]');
+  if (button) changeCollection(button.dataset.collection);
+});
+get('history-retry').addEventListener('click', () => refreshPublications());
+subscribePublications(() => {
+  if (refreshingHistory) return;
+  refreshingHistory = true;
+  try { render({passive: true}); } finally { refreshingHistory = false; }
+});
 function setScrollPolicy() {
   if ('scrollRestoration' in history) history.scrollRestoration = mobile.matches ? 'manual' : 'auto';
 }
@@ -1256,4 +1494,5 @@ window.addEventListener('storage', event => {
   try { syncFlags(); } catch { return; }
   render();
 });
+refreshPublications();
 load();

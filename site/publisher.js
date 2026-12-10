@@ -1,3 +1,5 @@
+import {publicationFor, ingestPublicationReport, subscribePublications} from './publication-history.js?v=1';
+
 const localHost = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
 const endpoint = new URL('/api/publish', localHost ? location.origin : 'http://127.0.0.1:18741');
 const storeKey = 'x-picks-publisher-v1';
@@ -35,9 +37,30 @@ function compatiblePlatforms(entry, job) {
   return platforms.filter(key => key === 'x' || key === 'xhs' || video || job?.platforms?.[key]);
 }
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
+function platformReport(model, key) {
+  const recorded = publicationFor(model.entry.id)?.platforms?.[key];
+  const current = model.job?.platforms?.[key];
+  if (recorded?.state === 'published') return recorded;
+  if (current?.state === 'published') return current;
+  if (recorded?.state === 'uncertain') return recorded;
+  const sameJob = recorded && (recorded.job_id === model.job?.id || recorded.edition === model.edition);
+  const recordedTime = Number(recorded?.updated_at) || 0;
+  const currentTime = Number(current?.updated_at || model.job?.updated_at) || 0;
+  if (recorded && (sameJob || platformBusy.has(recorded.state))
+      && (!current || recordedTime >= currentTime)) return recorded;
+  return current || (sameJob ? recorded : null);
+}
+function allReports(model) {
+  return Object.fromEntries(platforms.flatMap(key => {
+    const report = platformReport(model, key);
+    return report ? [[key, report]] : [];
+  }));
+}
 function active(model) {
+  const recorded = model.entry?.id ? publicationFor(model.entry.id)?.platforms : null;
   return running.has(model.job?.state) || model.job?.workspace?.state === 'running'
-    || Object.values(model.job?.platforms || {}).some(value => platformBusy.has(value.state));
+    || Object.values(model.job?.platforms || {}).some(value => platformBusy.has(value.state))
+    || Object.values(recorded || {}).some(value => platformBusy.has(value.state));
 }
 function workspaceNotice(model) {
   const workspace = model.job?.workspace;
@@ -49,7 +72,7 @@ function workspaceNotice(model) {
   return '';
 }
 function persist(model) {
-  stored[model.key] = {event: model.entry.id, title: model.entry.title, edition: model.edition,
+  stored[model.key] = {event: model.entry.id, title: model.entry.title, entry: model.entry, edition: model.edition,
     copy: model.copy, edited: model.edited, selected: model.selected, job: model.job, tab: model.tab};
   const keys = Object.keys(stored);
   for (const key of keys.slice(0, Math.max(0, keys.length - 80))) {
@@ -86,6 +109,15 @@ function safeURL(value) {
   } catch { return null; }
 }
 function draw(model) {
+  // Read-only editors for a published platform show its actual sent copy, including across editions.
+  const history = publicationFor(model.entry.id);
+  for (const key of platforms) {
+    const report = history?.platforms?.[key];
+    if (report?.state === 'published' && usablePart(report.copy, key)) {
+      model.copy ||= {};
+      model.copy[key] = clone(report.copy);
+    }
+  }
   for (const view of model.views) {
     if (!view.detail.isConnected) continue;
     view.render();
@@ -118,6 +150,8 @@ function applyReport(model, report, submitted = false) {
     if (job && (job.event !== model.entry.id || job.edition !== model.edition)) throw new Error('任务与当前选题不一致。');
     model.job = job;
   }
+  // Persist the publication receipt before any UI can mark this item complete.
+  ingestPublicationReport(report, {entry: model.entry, edition: model.edition, copy: model.copy});
   model.loaded = true;
   model.disconnected = false;
   model.recover = false;
@@ -180,10 +214,43 @@ async function fetchState(model) {
   }
 }
 function selectedWork(model) {
-  return model.selected.filter(key => model.available.includes(key) && !['published', 'uncertain'].includes(model.job?.platforms?.[key]?.state));
+  return model.selected.filter(key => model.available.includes(key) && !['published', 'uncertain'].includes(platformReport(model, key)?.state));
 }
-async function submit(model, view, action, platforms = selectedWork(model)) {
-  if (model.pending || !platforms.length || !model.copy) return;
+async function submit(model, view, action, platforms = selectedWork(model), resolved = false) {
+  if (model.pending || model.routing || !platforms.length || !model.copy) return;
+  if (view.history && !resolved && ['publish', 'prepare'].includes(action)) {
+    const record = publicationFor(model.entry.id);
+    const id = record?.resume_job_id || record?.job_id;
+    const edition = record?.resume_edition || record?.edition;
+    if (id && edition && (id !== model.job?.id || edition !== model.edition)) {
+      const target = makeModel(model.entry, edition);
+      if (target.pending || target.routing || active(target)) return;
+      const visibleCopy = clone(model.copy);
+      model.routing = true;
+      draw(model);
+      try {
+        target.notify = model.notify;
+        target.selected = [...model.selected];
+        target.job = {id, event: model.entry.id, edition, state: 'ready', platforms: {}};
+        await fetchState(target);
+        if (!target.loaded || target.disconnected) {
+          model.message = target.message || '暂时无法读取这份草稿。';
+          return;
+        }
+        // Publish exactly the text visible when the user pressed the button.
+        for (const key of platforms) if (usablePart(visibleCopy[key], key)) {
+          target.copy[key] = clone(visibleCopy[key]);
+        }
+        target.edited = true;
+        if (target === model) model.routing = false;
+        await submit(target, view, action, platforms, true);
+      } finally {
+        model.routing = false;
+        draw(model);
+      }
+      return;
+    }
+  }
   model.pending = true;
   model.revision++;
   clearTimeout(model.timer);
@@ -206,6 +273,34 @@ async function submit(model, view, action, platforms = selectedWork(model)) {
     schedule(model);
   }
 }
+async function platformAction(model, view, action, key) {
+  const report = platformReport(model, key);
+  if (!report || model.pending || model.routing || active(model)) return;
+  if (!report.job_id || !report.edition || report.job_id === model.job?.id) {
+    await submit(model, view, action, [key], true);
+    return;
+  }
+  // A result from an older edition must resume its own draft, never a similarly named current job.
+  const target = makeModel(model.entry, report.edition);
+  if (target.pending || target.routing || active(target)) return;
+  target.notify = model.notify;
+  target.job = {id: report.job_id, event: model.entry.id, edition: report.edition, state: 'ready', platforms: {}};
+  model.routing = true;
+  draw(model);
+  try {
+    await fetchState(target);
+    if (!target.loaded || target.disconnected) {
+      model.message = target.message || '暂时无法读取这份草稿。';
+      return;
+    }
+    if (target === model) model.routing = false;
+    await submit(target, view, action, [key], true);
+  } finally {
+    model.routing = false;
+    draw(model);
+  }
+}
+
 function changeCopy(model, platform, field, value) {
   if (!model.copy) return;
   model.copy[platform][field] = value;
@@ -317,7 +412,14 @@ function buildPlatformEditors(panel) {
   return fields;
 }
 export function mountPublisher(detail, entry, options) {
-  const model = makeModel(entry, options.edition);
+  const record = publicationFor(entry.id);
+  const edition = options.history && record?.resume_edition || options.edition;
+  const model = makeModel(entry, edition);
+  // The original job gives older editions a safe route back to their persisted snapshot.
+  const jobId = record?.resume_job_id || record?.job_id;
+  if (!model.job && options.history && jobId) {
+    model.job = {id: jobId, event: entry.id, edition, state: 'ready', platforms: {}};
+  }
   model.notify = options.inform;
   const query = selector => detail.querySelector(selector);
   const opener = query('.publish-open');
@@ -341,15 +443,18 @@ export function mountPublisher(detail, entry, options) {
   const media = entry.media;
   const kind = media?.preview_video || media?.type === 'video' ? '视频' : media ? '图片' : '纯文字';
   setText(query('.publish-media'), kind + (media ? ' · 自动附上当前素材' : ''));
-  const view = {detail, markSource: options.markSource, render() {
+  const view = {detail, history: Boolean(options.history), markSource: options.markSource, render() {
     const busy = active(model);
     const unavailable = !model.loaded || model.disconnected || model.recover;
     const selected = selectedWork(model);
-    const locked = model.pending || busy;
+    const locked = model.pending || model.routing || busy;
     const tab = firstTab(model);
-    const allDone = model.selected.every(key => model.job?.platforms?.[key]?.state === 'published');
-    const hasUncertain = model.selected.some(key => model.job?.platforms?.[key]?.state === 'uncertain');
-    setText(label, busy ? '处理进度' : model.job?.state === 'ready' ? '继续发布' : model.job ? '发布结果' : '发布');
+    const allDone = model.selected.every(key => platformReport(model, key)?.state === 'published');
+    const hasUncertain = model.selected.some(key => platformReport(model, key)?.state === 'uncertain');
+    const history = publicationFor(model.entry.id);
+    const archived = Boolean(options.history);
+    const missingContext = archived && (history?.context_available === false || history?.media_available === false);
+    setText(label, busy ? '处理进度' : model.job?.state === 'ready' ? '继续发布' : model.job || history?.has_success ? '发布结果' : '发布');
     opener.dataset.state = busy ? 'running' : model.job?.state || 'idle';
     for (const target of detail.querySelectorAll('.publish-target')) {
       const key = target.dataset.platform;
@@ -369,7 +474,7 @@ export function mountPublisher(detail, entry, options) {
       for (const [field, node] of Object.entries(values)) {
         const value = model.copy?.[key]?.[field];
         updateField(node, field === 'tags' ? (value || []).map(tag => '#' + tag.replace(/^#/, '')).join(' ') : value || '');
-        node.disabled = locked || !usablePart(model.copy?.[key], key) || ['published', 'uncertain'].includes(model.job?.platforms?.[key]?.state);
+        node.disabled = locked || !usablePart(model.copy?.[key], key) || ['published', 'uncertain'].includes(platformReport(model, key)?.state);
       }
     }
     for (const counter of detail.querySelectorAll('.publish-title-count')) {
@@ -379,7 +484,8 @@ export function mountPublisher(detail, entry, options) {
       counter.dataset.over = String(Boolean(max && length > max));
     }
     const invalid = invalidCopy(model);
-    setText(notice, model.message || (model.loading ? '正在读取文案与发布进度…' : invalid || workspaceNotice(model)));
+    setText(notice, model.message || (missingContext ? '这条记录的原始素材暂不可用，已发送记录仍可查看。'
+      : model.loading ? '正在读取文案与发布进度…' : invalid || workspaceNotice(model)));
     notice.hidden = !notice.textContent;
     notice.dataset.error = String(Boolean(model.disconnected || invalid && model.copy));
     check.hidden = !model.disconnected && !model.recover && model.job?.workspace?.state !== 'cleanup_pending';
@@ -387,18 +493,18 @@ export function mountPublisher(detail, entry, options) {
     local.hidden = !model.disconnected || localHost;
     legacy.hidden = !model.disconnected;
     copyButton.disabled = !usablePart(model.copy?.[tab], tab);
-    main.disabled = locked || unavailable || Boolean(invalid) || !selected.length;
+    main.disabled = locked || unavailable || missingContext || Boolean(invalid) || !selected.length;
     main.textContent = model.pending ? '正在提交…' : busy ? '正在处理…' : allDone ? '已发布'
       : selected.length > 2 ? '发布到 ' + selected.length + ' 个平台' : '发布到 ' + selected.map(key => names[key]).join(' 和 ');
     main.setAttribute('aria-label', main.textContent + (selected.length > 2 ? '：' + selected.map(key => names[key]).join('、') : ''));
     if (hasUncertain && !selected.length && !allDone) main.textContent = '请先核对平台结果';
-    prepare.disabled = locked || unavailable || Boolean(invalid) || !selected.length;
+    prepare.disabled = locked || unavailable || missingContext || Boolean(invalid) || !selected.length;
     prepare.hidden = allDone || hasUncertain && !selected.length;
     cancel.hidden = !busy || !Object.values(model.job?.platforms || {}).some(report => platformBusy.has(report.state));
     cancel.disabled = model.pending || !model.job?.id;
-    results.hidden = !model.job;
+    results.hidden = !Object.keys(allReports(model)).length;
     for (const [key, row] of Object.entries(rows)) {
-      const report = model.job?.platforms?.[key];
+      const report = platformReport(model, key);
       row.row.hidden = !report;
       if (!report) continue;
       row.row.dataset.state = report.state;
@@ -406,7 +512,7 @@ export function mountPublisher(detail, entry, options) {
       setText(row.message, report.message || '');
       row.message.hidden = !row.message.textContent;
       row.retry.hidden = !report.can_retry || ['published', 'uncertain'].includes(report.state);
-      row.retry.disabled = locked || unavailable;
+      row.retry.disabled = locked || unavailable || missingContext;
       setText(row.retry, report.intent === 'prepare' ? '重试备稿' : report.intent === 'publish' ? '重试发布' : '重试');
       row.open.hidden = !['ready', 'login', 'user_editing', 'uncertain'].includes(report.state);
       row.open.disabled = model.pending || busy;
@@ -495,9 +601,10 @@ export function mountPublisher(detail, entry, options) {
   cancel.addEventListener('click', () => submit(model, view, 'cancel',
     Object.keys(model.job?.platforms || {}).filter(key => model.job.platforms[key].state !== 'published')));
   check.addEventListener('click', () => fetchState(model));
+
   for (const [key, row] of Object.entries(rows)) {
-    row.open.addEventListener('click', () => submit(model, view, 'open', [key]));
-    row.retry.addEventListener('click', () => submit(model, view, 'retry', [key]));
+    row.open.addEventListener('click', () => platformAction(model, view, 'open', key));
+    row.retry.addEventListener('click', () => platformAction(model, view, 'retry', key));
   }
   copyButton.addEventListener('click', async () => {
     const key = firstTab(model);
@@ -514,6 +621,17 @@ export function mountPublisher(detail, entry, options) {
   view.render();
   if (active(model)) fetchState(model);
 }
+subscribePublications(({changed}) => {
+  if (!changed.length) return;
+  const affected = new Set(changed);
+  for (const model of models.values()) if (affected.has(model.entry.id)) {
+    draw(model);
+    schedule(model);
+  }
+});
+window.addEventListener('focus', () => {
+  for (const model of models.values()) if (active(model) || model.recover) fetchState(model);
+});
 document.addEventListener('visibilitychange', () => {
   for (const model of models.values()) {
     if (document.hidden) clearTimeout(model.timer);
@@ -522,6 +640,6 @@ document.addEventListener('visibilitychange', () => {
 });
 for (const value of Object.values(stored)) {
   if (!value || !active({job: value.job}) || typeof value.event !== 'string' || typeof value.edition !== 'string') continue;
-  const model = makeModel({id: value.event, title: value.title || ''}, value.edition);
+  const model = makeModel(value.entry || {id: value.event, title: value.title || ''}, value.edition);
   fetchState(model);
 }

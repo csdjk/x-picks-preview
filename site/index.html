@@ -6,9 +6,9 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=19">
+  <link rel="stylesheet" href="style.css?v=20">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=21"></script>
+  <script type="module" src="app.js?v=22"></script>
   <script type="module" src="regenerate.js?v=1"></script>
 </head>
 <body>
@@ -62,7 +62,7 @@
             <option value="all">全部素材</option><option value="image">图片</option><option value="video">视频</option><option value="gif">GIF</option><option value="text">纯文本</option>
           </select>
           <select id="state-filter" aria-label="处理状态">
-            <option value="all">全部状态</option><option value="todo">待看</option><option value="saved">收藏</option><option value="skipped">已跳过</option><option value="posted">已发</option>
+            <option value="all">全部状态</option><option value="todo">待看</option><option value="saved">收藏</option><option value="skipped">已跳过</option><option value="partial">部分发送</option>
           </select>
         </div>
       </section>
@@ -70,9 +70,14 @@
     <div class="workspace workbench" id="workbench">
       <aside class="queue results" aria-labelledby="result-label">
         <div class="queue-head list-head">
-          <h2 id="result-label"><span class="sr-only">选题列表</span><span id="count" aria-live="polite"></span></h2>
-          <button id="clear-filters" type="button" hidden>清除筛选</button>
+          <h2 id="result-label" class="sr-only">选题列表</h2>
+          <div id="collections" class="collection-switch" role="group" aria-label="选题列表">
+            <button type="button" data-collection="pending" aria-pressed="true">待发送</button>
+            <button type="button" data-collection="sent" aria-pressed="false">已发送<span id="sent-count"></span></button>
+          </div>
+          <div class="queue-tools"><span id="count" aria-live="polite"></span><button id="clear-filters" type="button" hidden>清除筛选</button></div>
         </div>
+        <p id="history-status" class="history-status" role="status" hidden><span></span><button type="button" id="history-retry">重试</button></p>
         <div id="list" aria-busy="true"></div>
       </aside>
       <section class="preview" id="preview" aria-label="选题预览"></section>
@@ -112,6 +117,7 @@
         <button class="copy secondary" type="button"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg><span class="copy-label">复制文案</span></button>
         <a class="detail-source" target="_blank" rel="noopener noreferrer" hidden></a>
       </div>
+      <section class="publication-summary" hidden aria-label="发送记录"></section>
       <section class="publish-panel" hidden aria-label="发布到平台">
         <div class="publish-heading"><h3>发布</h3><span class="publish-media"></span><button class="publish-close secondary" type="button" aria-label="收起发布面板" title="收起">×</button></div>
         <div class="publish-selection" role="group" aria-label="选择发布平台"></div>

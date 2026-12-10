@@ -45,7 +45,7 @@ class PreviewSite:
         stage = Path(tempfile.mkdtemp(prefix="edition-", dir=self.root))
         try:
             batch = validate_archive(archive, stage)
-            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js"):
+            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "publication-history.js"):
                 shutil.copyfile(PROJECT / "site" / asset, stage / asset)
             embed_media_sizes(stage, validate_manifest(batch))
             # Media names contain their SHA-256, so editions can safely share them.
@@ -64,6 +64,8 @@ class PreviewSite:
 
 class PreviewHandler(SimpleHTTPRequestHandler):
     def translate_path(self, path):
+        if getattr(self, "history_asset", None) is not None:
+            return str(self.history_asset)
         site = getattr(self.server, "preview_site", None)
         if site is None:
             return super().translate_path(path)
@@ -75,7 +77,8 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return str(local)
 
     def _api(self):
-        return urlsplit(self.path).path in {"/api/regenerate", "/api/publish"}
+        path = urlsplit(self.path).path
+        return path in {"/api/regenerate", "/api/publish", "/api/publish/history"} or path.startswith("/api/publish/media/")
 
     def _authorize(self, write=False):
         # Check Host as well as Origin before touching the local worker.
@@ -116,7 +119,14 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             super().do_GET()
             return
         if self._authorize():
-            if urlsplit(self.path).path == "/api/publish":
+            path = urlsplit(self.path).path
+            if path == "/api/publish/history":
+                self._publish_history_get()
+                return
+            if path.startswith("/api/publish/media/"):
+                self._publish_media_get()
+                return
+            if path == "/api/publish":
                 self._publish_get()
                 return
             try:
@@ -132,7 +142,11 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return
         if not self._authorize(write=True):
             return
-        if urlsplit(self.path).path == "/api/publish":
+        path = urlsplit(self.path).path
+        if path == "/api/publish/history" or path.startswith("/api/publish/media/"):
+            self._json(405, {"message": "发布记录只供查看。"})
+            return
+        if path == "/api/publish":
             self._publish_post()
             return
         if self.headers.get("X-X-Picks-Action") != "regenerate":
@@ -160,6 +174,51 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             self._json(503, {"message": "本机选题服务暂时无法启动，请重试。"})
             return
         self._json(202 if state["state"] in {"queued", "running"} else 200, state)
+
+    def do_HEAD(self):
+        if not self._api():
+            return super().do_HEAD()
+        if not self._authorize():
+            return
+        if urlsplit(self.path).path.startswith("/api/publish/media/"):
+            self._publish_media_get(head_only=True)
+            return
+        self.send_response(405)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _publish_history_get(self):
+        if urlsplit(self.path).query:
+            self._json(400, {"message": "发布记录查询格式无效。"})
+            return
+        try:
+            state = self.server.publisher.history()
+        except (OSError, RuntimeError, AttributeError):
+            self._json(503, {"message": "暂时无法读取发布记录。"})
+            return
+        self._json(200, state)
+
+    def _publish_media_get(self, head_only=False):
+        parsed = urlsplit(self.path)
+        name = parsed.path.removeprefix("/api/publish/media/")
+        if parsed.query or not re.fullmatch(r"[a-f0-9]{64}\.(?:mp4|png|jpe?g|gif)", name):
+            self._json(400, {"message": "历史素材标识无效。"})
+            return
+        try:
+            self.history_asset = self.server.publisher.history_media(name)
+            source = self.send_head()
+            if source:
+                try:
+                    if not head_only:
+                        self.copyfile(source, self.wfile)
+                finally:
+                    source.close()
+        except ValueError:
+            self._json(404, {"message": "这条历史素材不可用。"})
+        except (OSError, RuntimeError, AttributeError):
+            self._json(503, {"message": "暂时无法读取历史素材。"})
+        finally:
+            self.history_asset = None
 
     def _publish_get(self):
         try:
@@ -224,6 +283,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", self.api_origin)
             self.send_header("Vary", "Origin")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
         if getattr(self, "is_video", False):
             self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store" if self._api() else "no-cache")

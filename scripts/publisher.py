@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from zipfile import ZipFile
 from batch import EVENT, digest, require, timestamp
 from draft_bridge import ego_browser, find_entry, prepare_request
 from platform_copy import default_copy, validate_copy, PLATFORM_ORDER, PLATFORM_NAMES, PLATFORM_LIMITS, source_credit
+from publication_history import aggregate, publish_targets, retain_media, verified_asset, MEDIA_FIELDS, instant
 
 PROJECT = Path(__file__).resolve().parents[1]
 PLATFORMS = set(PLATFORM_ORDER)
@@ -27,7 +29,7 @@ BUSY = {"queued", "preparing", "publishing"}
 FINAL_LOCK = {"published", "uncertain"}
 STATES = BUSY | FINAL_LOCK | {"ready", "login", "user_editing", "error", "cancelled"}
 RETRYABLE = {"error", "login", "user_editing", "cancelled"}
-MAX_JOB_BYTES = 120000
+MAX_JOB_BYTES = 512000  # Durable entry/media snapshots; the HTTP request limit remains 120000.
 WORKSPACE_STATES = {"running", "closed", "waiting_user", "cleanup_pending"}
 
 RESULT_HOSTS = {
@@ -74,7 +76,10 @@ def available_platforms(entry, archives=None, edition=None):
 def atomic_json(file, value):
     file.parent.mkdir(parents=True, exist_ok=True)
     pending = file.with_suffix(".tmp")
-    pending.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    with pending.open("w", encoding="utf-8") as output:
+        json.dump(value, output, ensure_ascii=False, separators=(",", ":"))
+        output.flush()
+        os.fsync(output.fileno())
     os.replace(pending, file)
 
 def identity(edition, event):
@@ -104,8 +109,12 @@ def workspace_status(value):
         result["message"] = value["message"][:300]
     return result
 
-def public_job(job):
+def public_job(job, record=None):
     result = {key: copy.deepcopy(job[key]) for key in ("id", "event", "edition", "intent", "state", "platforms", "updated_at")}
+    result["publish_targets"] = record["publish_targets"] if record else publish_targets(job)
+    result["completed"] = bool(record and record["completed"])
+    if record is not None:
+        result["record"] = record
     workspace = workspace_status(job.get("workspace"))
     if workspace:
         result["workspace"] = workspace
@@ -164,8 +173,37 @@ def douyin_covers(source, cache):
 def media_for_job(archives, cache, job):
     key = (job["edition"][:10], job["event"], job["edition"])
     link = f"xpicks-draft://compose/{key[0]}/{key[1]}?edition={quote(key[2], safe='')}&source={job['source_nonce']}"
-    original = prepare_request(link, archives, cache)
-    archive, entry, assets = find_entry(archives, *key)
+    try:
+        original = prepare_request(link, archives, cache)
+        archive, entry, assets = find_entry(archives, *key)
+    except (ValueError, OSError):
+        # Historical jobs own a verified snapshot; no browser/client input can
+        # substitute a different entry or a filesystem path.
+        entry = copy.deepcopy(job.get("entry_snapshot"))
+        require(isinstance(entry, dict), "本机没有保存这条选题的原始内容。")
+        archive, assets = None, {}
+        saved = job.get("media_assets") or {}
+        media = entry.get("media") or {}
+        history = cache.parent / "history-media"
+        for field in MEDIA_FIELDS:
+            name = media.get(field)
+            if not isinstance(name, str):
+                continue
+            source = verified_asset(history, saved.get(name))
+            require(source is not None, "这条历史选题的素材不可用，请重新准备原始选题。")
+            target = cache / Path(name).name
+            require(re.fullmatch(r"[a-f0-9]{64}\.(?:mp4|png|jpe?g|gif)", target.name), "历史素材标识无效。")
+            require(source.stem == target.stem, "历史素材指纹不一致。")
+            if not target.is_file() or digest(target) != source.stem:
+                shutil.copyfile(source, target)
+            assets[name] = source.stem
+        name = media.get("preview_video") or media.get("path")
+        target = cache / Path(name).name if name else None
+        mime = {".mp4": "video/mp4", ".png": "image/png", ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg", ".gif": "image/gif"}
+        require(not media or target is not None, "这条历史选题没有可用素材。")
+        original = {"media_file": str(target) if target else None,
+                    "mime": mime.get(target.suffix.lower()) if target else None}
     cover = None
     media = entry["media"]
     if media:
@@ -173,6 +211,7 @@ def media_for_job(archives, cache, job):
         if name:
             target = cache / Path(name).name
             if not target.is_file() or digest(target) != assets[name]:
+                require(archive is not None, "历史封面不可用，请重新准备。")
                 with ZipFile(archive) as source:
                     data = source.read(name)
                 require(hashlib.sha256(data).hexdigest() == assets[name], "封面校验失败，请重新准备。")
@@ -321,6 +360,8 @@ class Publisher:
         self.root.mkdir(parents=True, exist_ok=True)
         self.cache = self.root / "media"
         self.cache.mkdir(exist_ok=True)
+        self.history_cache = self.root / "history-media"
+        self.history_cache.mkdir(exist_ok=True)
         self.runner, self.loader, self.materialize = runner, loader, materialize
         self.cleaner = cleaner or (cleanup_browser if runner is run_browser else None)
         self.lock, self.jobs, self.active = threading.RLock(), {}, None
@@ -332,21 +373,44 @@ class Publisher:
                 job = json.loads(file.read_text(encoding="utf-8"))
                 if re.fullmatch(r"[a-f0-9]{32}", job.get("id", "")) is None:
                     continue
+                identity(job["edition"], job["event"])
                 recovered = False
+                if any(part.get("state") == "published" for part in job.get("platforms", {}).values()):
+                    # Enrich legacy jobs with available source context, but never
+                    # manufacture a sent timestamp from their last write time.
+                    if not isinstance(job.get("entry_snapshot"), dict):
+                        try:
+                            job["entry_snapshot"] = copy.deepcopy(self.loader(self.archives, job["edition"], job["event"]))
+                            recovered = True
+                        except (ValueError, OSError):
+                            pass
+                    if "publish_targets" not in job:
+                        job["publish_targets"] = publish_targets(job)
+                        recovered = True
+                    try:
+                        names, retained = retain_media(self.cache, self.history_cache, job, {})
+                        if names != job.get("media_assets", {}) or retained != job.get("retained_media", {}):
+                            job["media_assets"], job["retained_media"] = names, retained
+                            recovered = True
+                    except (ValueError, OSError):
+                        pass
                 if job.get("workspace", {}).get("state") == "running":
                     job["workspace"] = {"state": "cleanup_pending", "message": "正在恢复任务收尾。"}
                     recovered = True
-                for item in job["platforms"].values():
+                for platform, item in job["platforms"].items():
+                    if item.get("url") and not result_url(platform, item["url"]):
+                        item.pop("url", None)
+                        recovered = True
                     if item["state"] in BUSY:
                         recovered = True
                         interrupted = item["state"] == "publishing"
                         item.update(state="uncertain" if interrupted else "error",
                                     message="服务重启，请先核对平台结果。" if interrupted else "准备中断，可以重试。",
-                                    can_retry=not interrupted)
+                                    can_retry=not interrupted, updated_at=time.time())
                 job["state"] = job_state(job)
                 self.jobs[job["id"]] = job
                 if recovered:
-                    self._save(job)
+                    atomic_json(self.root / ("job-" + job["id"] + ".json"), job)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         self._kick_cleanup()
@@ -424,18 +488,80 @@ class Publisher:
         matches = [j for j in self.jobs.values() if j["edition"] == edition and j["event"] == event]
         return max(matches, key=lambda j:j["updated_at"]) if matches else None
 
+    def _record(self, event):
+        values = aggregate(self.jobs.values(), self.history_cache, event)
+        return values[0] if values else None
+
+    def _public(self, job):
+        return public_job(job, self._record(job["event"]))
+
+    def history(self):
+        with self.lock:
+            return {"version": 1, "items": aggregate(self.jobs.values(), self.history_cache)}
+
+    def history_media(self, name):
+        path = verified_asset(self.history_cache, name)
+        require(path is not None, "这条历史素材不可用。")
+        return path
+
+    def _entry(self, edition, event, job=None):
+        try:
+            return self.loader(self.archives, edition, event)
+        except (ValueError, OSError):
+            saved = (job or {}).get("entry_snapshot")
+            if not isinstance(saved, dict) or saved.get("id") != event:
+                raise
+            return copy.deepcopy(saved)
+
+    def _available(self, entry, edition, job=None):
+        try:
+            return available_platforms(entry, self.archives, edition)
+        except (ValueError, OSError):
+            # Animated GIF checks normally use the ZIP; historical snapshots
+            # instead inspect the retained, digest-verified original.
+            media = entry.get("media") or {}
+            if media.get("type") == "gif" and job:
+                source = verified_asset(self.history_cache, (job.get("media_assets") or {}).get(media.get("path")))
+                if source:
+                    from PIL import Image
+                    with Image.open(source) as picture:
+                        if getattr(picture, "n_frames", 1) > 1:
+                            return list(PLATFORM_ORDER)
+            return available_platforms(entry)
+
+    def _inherit_locks(self, job):
+        # A later edition is the same selection, not permission to send it again.
+        record = self._record(job["event"])
+        if not record:
+            return
+        for platform, saved in record["platforms"].items():
+            previous = job["platforms"].get(platform, {})
+            if saved["state"] not in FINAL_LOCK or previous.get("state") == "published":
+                continue
+            if previous.get("state") == "uncertain" and saved["state"] != "published":
+                continue
+            item = {key: copy.deepcopy(saved[key]) for key in
+                    ("state", "message", "url", "published_at", "updated_at", "revision", "intent") if key in saved}
+            item.update(can_retry=False, receipt_edition=saved["edition"], receipt_job_id=saved["job_id"])
+            job["platforms"][platform] = item
+            if saved.get("copy") is not None:
+                job["copy"][platform] = copy.deepcopy(saved["copy"])
+
     def status(self, edition, event, job_id=None):
         identity(edition, event)
-        entry = self.loader(self.archives, edition, event)
         with self.lock:
             job = self._find(edition, event, job_id)
+            entry = self._entry(edition, event, job)
+            if job:
+                self._inherit_locks(job)
             selected_copy = {**default_copy(entry, PLATFORM_ORDER), **(copy.deepcopy(job["copy"]) if job else {})}
             media = entry.get("media")
             return {"entry": {"id": event, "edition": edition, "media": {
                         "type": "video" if media and (media.get("preview_video") or media["type"] == "video") else ("image" if media else "text"),
                         "filename": media.get("filename", "") if media else ""}},
-                    "copy": selected_copy, "job": public_job(job) if job else None,
-                    "available_platforms": available_platforms(entry, self.archives, edition),
+                    "copy": selected_copy, "job": self._public(job) if job else None,
+                    "record": self._record(event),
+                    "available_platforms": self._available(entry, edition, job),
                     "platform_limits": copy.deepcopy(PLATFORM_LIMITS)}
 
     def submit(self, payload):
@@ -447,25 +573,27 @@ class Publisher:
         require(isinstance(platforms, list) and 1 <= len(platforms) <= len(PLATFORMS) and all(isinstance(p, str) and p in PLATFORMS for p in platforms) and len(set(platforms)) == len(platforms), "请选择发布平台。")
         nonce = payload.get("source_nonce", "")
         require(isinstance(nonce, str) and re.fullmatch(r"[a-f0-9]{32}", nonce), "请从当前选题页重新操作。")
-        entry = self.loader(self.archives, edition, event)
         with self.lock:
             job = self._find(edition, event, payload.get("job_id"))
+            entry = self._entry(edition, event, job)
+            if job:
+                self._inherit_locks(job)
             if action in {"retry", "open", "cancel"}:
                 require(job, "请先准备这个选题。")
             if action == "cancel":
                 atomic_json(self.root / ("cancel-" + job["id"] + ".json"), {"cancel": True})
                 for p, item in job["platforms"].items():
                     if item["state"] == "queued":
-                        item.update(state="cancelled", message="已取消。", can_retry=True)
+                        item.update(state="cancelled", message="已取消。", can_retry=True, updated_at=time.time())
                 job["state"] = job_state(job)
                 self._save(job)
-                return public_job(job)
+                return self._public(job)
             if self.active:
                 if job and self.active == job["id"]:
-                    return public_job(job)
+                    return self._public(job)
                 raise ValueError("另一个选题正在处理，完成后即可发布这一条。")
             if action in {"prepare", "publish", "retry"}:
-                available = available_platforms(entry, self.archives, edition)
+                available = self._available(entry, edition, job)
                 for platform in platforms:
                     prior = (job or {}).get("platforms", {}).get(platform, {})
                     if prior.get("state") not in FINAL_LOCK:
@@ -479,8 +607,16 @@ class Publisher:
             if job is None:
                 require(action in {"prepare", "publish"}, "发布任务不存在。")
                 job = {"id": uuid.uuid4().hex, "event": event, "edition": edition, "intent": action,
-                       "state": "queued", "platforms": {}, "copy": {}, "source_nonce": nonce, "updated_at": time.time()}
+                       "state": "queued", "platforms": {}, "copy": {}, "source_nonce": nonce, "updated_at": time.time(),
+                       "created_at": time.time(), "publish_targets": [], "entry_snapshot": copy.deepcopy(entry)}
+                self._inherit_locks(job)
                 self.jobs[job["id"]] = job
+            if not isinstance(job.get("entry_snapshot"), dict):
+                job["entry_snapshot"] = copy.deepcopy(entry)
+            plan = set(publish_targets(job))
+            if action == "publish":
+                plan.update(platforms)
+            job["publish_targets"] = [p for p in PLATFORM_ORDER if p in plan]
             targets = []
             for platform in platforms:
                 previous = job["platforms"].get(platform)
@@ -499,10 +635,12 @@ class Publisher:
                 job["copy"][platform] = content[platform]
                 intent = previous.get("intent", "prepare") if action == "retry" and previous else action
                 job["platforms"][platform] = {"state": "queued", "message": "正在准备…", "can_retry": False,
-                                              "revision": revision, "intent": intent}
+                                              "revision": revision, "intent": intent, "updated_at": time.time()}
                 targets.append(platform)
             if not targets:
-                return public_job(job)
+                job["state"] = job_state(job)
+                self._save(job)
+                return self._public(job)
             if action != "open":
                 job["intent"] = "publish" if any(job["platforms"][p].get("intent") == "publish" for p in targets) else "prepare"
             job["source_nonce"], job["requested"] = nonce, targets
@@ -513,7 +651,7 @@ class Publisher:
             snapshot = copy.deepcopy(job)
             thread = threading.Thread(target=self._execute, args=(snapshot, action), daemon=True)
             thread.start()
-            return public_job(job)
+            return self._public(job)
 
     def _execute(self, snapshot, action):
         ident = snapshot["id"]
@@ -532,11 +670,18 @@ class Publisher:
             with self.lock:
                 job = self.jobs[ident]
                 previous = job["platforms"][platform]
+                already_published = previous["state"] == "published"
                 if previous["state"] in FINAL_LOCK and state != previous["state"]:
                     return
-                previous.update(state=state, message=str(event.get("message", ""))[:300], can_retry=state in RETRYABLE)
+                if state == "published" and previous["state"] != "published":
+                    if action == "open" or previous.get("intent") != "publish":
+                        return
+                    previous["published_at"] = time.time()
+                    previous["receipt_edition"], previous["receipt_job_id"] = job["edition"], job["id"]
+                previous.update(state=state, message=str(event.get("message", ""))[:300], can_retry=state in RETRYABLE,
+                                updated_at=time.time())
                 url = event.get("url")
-                if result_url(platform, url):
+                if result_url(platform, url) and (not already_published or not previous.get("url")):
                     previous["url"] = url
                 job["state"] = job_state(job)
                 self._save(job)
@@ -550,6 +695,13 @@ class Publisher:
             needs_media = action != "open" or any(snapshot["platforms"][p]["state"] not in FINAL_LOCK for p in snapshot["requested"])
             media = self.materialize(self.archives, self.cache, snapshot) if needs_media else {
                 p: {"text": snapshot["copy"][p]["body"], **({"title": snapshot["copy"][p]["title"], "tags": snapshot["copy"][p]["tags"]} if p != "x" else {})} for p in snapshot["requested"]}
+            if needs_media:
+                names, retained = retain_media(self.cache, self.history_cache, snapshot, media,
+                                               strict=self.materialize is media_for_job)
+                with self.lock:
+                    job = self.jobs[ident]
+                    job["media_assets"], job["retained_media"] = names, retained
+                    self._save(job)
             request = {"action": "open" if action == "open" else snapshot["intent"],
                        "source_nonce": snapshot["source_nonce"],
                        "source_key": "publish:" + snapshot["edition"] + "/" + snapshot["event"], "workspace_file": str(self.root / "workspace.json"),
@@ -576,7 +728,7 @@ class Publisher:
                     uncertain = item["state"] == "publishing"
                     item.update(state="uncertain" if uncertain else "error",
                                 message="发布结果待核对，请打开平台查看。" if uncertain else str(error)[:300],
-                                can_retry=not uncertain)
+                                can_retry=not uncertain, updated_at=time.time())
             if self.cleaner:
                 progress({"workspace": self._clean(snapshot)})
         finally:
@@ -589,7 +741,7 @@ class Publisher:
                         item = job["platforms"][p]
                         if item["state"] in BUSY:
                             uncertain = item["state"] == "publishing"
-                            item.update(state="uncertain" if uncertain else "error", message="没有收到完整的平台结果，请核对后重试。", can_retry=not uncertain)
+                            item.update(state="uncertain" if uncertain else "error", message="没有收到完整的平台结果，请核对后重试。", can_retry=not uncertain, updated_at=time.time())
                 job["state"] = job_state(job)
                 try:
                     self._save(job)

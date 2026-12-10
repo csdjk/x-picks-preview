@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {readFile} from 'node:fs/promises';
+
+let serial = 0;
+async function harness(t) {
+  const original = Object.fromEntries(['window', 'document', 'location', 'matchMedia', 'localStorage', 'fetch']
+    .map(key => [key, globalThis[key]]));
+  const storage = new Map();
+  globalThis.localStorage = {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value)};
+  delete globalThis.window;
+  delete globalThis.document;
+  const historyURL = new URL('../site/publication-history.js?publisher=' + ++serial, import.meta.url).href;
+  const history = await import(historyURL);
+  globalThis.window = {addEventListener() {}};
+  globalThis.document = {hidden: true, addEventListener() {}};
+  globalThis.location = {hostname: '127.0.0.1', origin: 'http://127.0.0.1:18741'};
+  globalThis.matchMedia = () => ({matches: true});
+  t.after(() => {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  });
+  const source = (await readFile(new URL('../site/publisher.js', import.meta.url), 'utf8'))
+    .replace(/from '\.\/publication-history\.js\?v=1'/, 'from ' + JSON.stringify(historyURL))
+    + '\nexport {makeModel, selectedWork, platformReport, active, applyReport, draw, submit, platformAction};\n';
+  const publisher = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  return {history, publisher};
+}
+const entry = {id: 'test-pick', title: '仿真效果', media: {type: 'video', path: 'video.mp4'}};
+const copy = {x: {body: 'X draft'}, xhs: {title: '小红书草稿', body: '正文', tags: ['游戏']}};
+const published = {state: 'published', published_at: 100, updated_at: 100,
+  url: 'https://x.com/example/status/123', copy: {body: '实际已发的文案'}, edition: 'old', job_id: 'old-job'};
+
+test('selection excludes a published platform from an older edition', async t => {
+  const {history, publisher: p} = await harness(t);
+  history.ingestPublication({event: entry.id, edition: 'old', platforms: {x: published}, publish_targets: ['x'], updated_at: 100});
+  const model = p.makeModel(entry, 'new');
+  model.selected = ['x', 'xhs'];
+  assert.deepEqual(p.selectedWork(model), ['xhs']);
+  assert.equal(p.platformReport(model, 'x').url, published.url);
+});
+
+test('published editor data comes from the immutable sent receipt', async t => {
+  const {history, publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'new');
+  model.copy = structuredClone(copy);
+  history.ingestPublication({event: entry.id, platforms: {x: published}, publish_targets: ['x'], updated_at: 100});
+  p.draw(model);
+  assert.equal(model.copy.x.body, '实际已发的文案');
+});
+
+test('a different tab starting a retry replaces the stale error and locks further work', async t => {
+  const {history, publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'same');
+  model.job = {id: 'job', event: entry.id, edition: 'same', state: 'ready', updated_at: 90,
+    platforms: {xhs: {state: 'error', updated_at: 90}}};
+  history.ingestPublication({event: entry.id, edition: 'same', platforms: {xhs: {state: 'publishing', job_id: 'job',
+    edition: 'same', updated_at: 110}}, publish_targets: ['xhs'], updated_at: 110});
+  assert.equal(p.platformReport(model, 'xhs').state, 'publishing');
+  assert.equal(p.active(model), true);
+});
+
+test('ready reports never archive; published reports update the shared source of truth', async t => {
+  const {history, publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'same');
+  p.applyReport(model, {copy, job: {id: 'job', event: entry.id, edition: 'same', intent: 'prepare', state: 'ready',
+    platforms: {x: {state: 'ready', intent: 'prepare'}}}});
+  assert.equal(history.publicationFor(entry.id), null);
+  p.applyReport(model, {copy, job: {id: 'job', event: entry.id, edition: 'same', intent: 'publish', state: 'ready',
+    platforms: {x: {...published, edition: 'same', job_id: 'job', intent: 'publish'}}},
+    record: {event: entry.id, edition: 'same', platforms: {x: published}, publish_targets: ['x'], updated_at: 100}});
+  assert.equal(history.publicationFor(entry.id).completed, true);
+});
+
+test('normal publish sends only the platform that has not already succeeded', async t => {
+  const {history, publisher: p} = await harness(t);
+  history.ingestPublication({event: entry.id, edition: 'old', platforms: {x: published}, publish_targets: ['x'], updated_at: 100});
+  const model = p.makeModel(entry, 'new');
+  model.copy = structuredClone(copy);
+  model.loaded = true;
+  model.selected = ['x', 'xhs'];
+  const requests = [];
+  globalThis.fetch = async (_url, options) => {
+    const payload = JSON.parse(options.body);
+    requests.push(payload);
+    return {ok: true, json: async () => ({copy, job: {id: 'new-job', event: entry.id, edition: 'new', state: 'ready',
+      platforms: {xhs: {state: 'ready', intent: 'prepare'}}},
+      record: {event: entry.id, edition: 'new', platforms: {x: published, xhs: {state: 'ready'}},
+        publish_targets: ['x', 'xhs'], updated_at: 110}})};
+  };
+  await p.submit(model, {markSource: () => 'source'}, 'publish');
+  assert.deepEqual(requests[0].platforms, ['xhs']);
+  assert.equal(requests[0].action, 'publish');
+  assert.equal(history.publicationFor(entry.id).completed, false);
+});
+
+test('history continuation routes to the updated resume job with the user-visible copy', async t => {
+  const {history, publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'original');
+  model.job = {id: 'original-job', event: entry.id, edition: 'original', state: 'ready', platforms: {x: published}};
+  model.copy = structuredClone(copy);
+  model.selected = ['xhs'];
+  model.loaded = true;
+  history.ingestPublication({event: entry.id, edition: 'original', job_id: 'original-job',
+    resume_job_id: 'later-job', resume_edition: 'later',
+    platforms: {x: published, xhs: {state: 'error', intent: 'publish', job_id: 'later-job', edition: 'later', updated_at: 110}},
+    publish_targets: ['x', 'xhs'], updated_at: 110});
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    if (options.method === 'POST') calls.push(JSON.parse(options.body));
+    else calls.push({query: new URL(url).searchParams});
+    return {ok: true, json: async () => ({copy: {x: copy.x, xhs: {title: '服务端旧稿', body: '旧内容', tags: ['测试']}},
+      job: {id: 'later-job', event: entry.id, edition: 'later', state: 'ready',
+        platforms: {xhs: {state: 'error', intent: 'publish'}}}})};
+  };
+  await p.submit(model, {history: true, markSource: () => 'source'}, 'publish');
+  assert.equal(calls[0].query.get('job_id'), 'later-job');
+  assert.equal(calls[0].query.get('edition'), 'later');
+  assert.equal(calls[1].job_id, 'later-job');
+  assert.equal(calls[1].edition, 'later');
+  assert.equal(calls[1].copy.xhs.body, copy.xhs.body);
+});
+
+test('a platform retry can resume a different job in the same edition without self-locking', async t => {
+  const {history, publisher: p} = await harness(t);
+  const model = p.makeModel(entry, 'same');
+  model.job = {id: 'current-job', event: entry.id, edition: 'same', state: 'ready', updated_at: 90,
+    platforms: {xhs: {state: 'error', updated_at: 90}}};
+  model.copy = structuredClone(copy);
+  model.selected = ['xhs'];
+  model.loaded = true;
+  history.ingestPublication({event: entry.id, edition: 'same',
+    platforms: {xhs: {state: 'error', intent: 'publish', job_id: 'failed-job', edition: 'same', updated_at: 110}},
+    publish_targets: ['xhs'], updated_at: 110});
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push(options.method === 'POST' ? JSON.parse(options.body) : {query: new URL(url).searchParams});
+    return {ok: true, json: async () => ({copy, job: {id: 'failed-job', event: entry.id, edition: 'same', state: 'ready',
+      platforms: {xhs: {state: 'error', intent: 'publish'}}}})};
+  };
+  await p.platformAction(model, {history: true, markSource: () => 'source'}, 'retry', 'xhs');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].query.get('job_id'), 'failed-job');
+  assert.equal(calls[1].action, 'retry');
+  assert.equal(calls[1].job_id, 'failed-job');
+  assert.equal(model.pending, false);
+  assert.equal(model.routing, false);
+});
