@@ -221,7 +221,10 @@ class ExecutionTests(unittest.TestCase):
                 (directory / "output.json").write_text(json.dumps(value), encoding="utf-8")
             with patch.object(narrative, "_run_codex", side_effect=invalid):
                 result = narrative.enrich_report(report(), temporary)
-            self.assertEqual(result["ai_analysis"]["status"], "unavailable")
+            self.assertEqual(result["ai_analysis"]["status"], "ready")
+            self.assertTrue(result["ai_analysis"]["partial"])
+            self.assertEqual(result["ai_analysis"]["observations"], [])
+            self.assertEqual(result["ai_analysis"]["excluded_items"]["observations"], 1)
             self.assertNotIn("虚构", str(result["ai_analysis"]))
 
     def test_no_eligible_content_means_no_model_or_private_writes(self):
@@ -247,6 +250,79 @@ class ExecutionTests(unittest.TestCase):
                     narrative._run_codex(["fixture"], "untrusted material", Path(temporary), 0.01)
             stop.assert_called_once_with(process)
             self.assertEqual(process.communicate.call_count, 2)
+
+
+
+class PartialValidationTests(unittest.TestCase):
+    def test_invalid_link_drops_only_its_copy_and_preserves_verified_observations(self):
+        other = "2123456789123456790"
+        context = narrative.build_input(report(posts=[post(), post(other)]))
+        value = analysis()
+        value["copy_suggestions"].append({"post_id": other, "copy": "新链接 https://new.invalid/guessed",
+                                          "rationale": "不可采用"})
+        before = copy.deepcopy(value)
+        clean = narrative.validate_analysis_parts(value, context)
+        self.assertEqual(clean["observations"], value["observations"])
+        self.assertEqual(clean["hypotheses"], value["hypotheses"])
+        self.assertEqual(clean["copy_suggestions"], value["copy_suggestions"][:1])
+        self.assertEqual(clean["excluded_items"], {"observations": 0, "hypotheses": 0, "copy_suggestions": 1})
+        self.assertTrue(clean["partial"])
+        self.assertIn("1条文案建议", clean["warning"])
+        self.assertNotIn("new.invalid", str(clean))
+        self.assertEqual(value, before)
+
+    def test_locked_prompt_copy_stays_rejected_without_losing_valid_content_observations(self):
+        context = narrative.build_input(report(posts=[post(prompt_locked=True)]))
+        clean = narrative.validate_analysis_parts(analysis(), context)
+        self.assertEqual(clean["copy_suggestions"], [])
+        self.assertEqual(len(clean["observations"]), 1)
+        self.assertEqual(len(clean["hypotheses"]), 1)
+        self.assertEqual(clean["excluded_items"]["copy_suggestions"], 1)
+
+    def test_unknown_references_and_duplicate_copy_rows_are_independently_rejected(self):
+        context = narrative.build_input(report())
+        value = analysis()
+        value["observations"].append({"text": "不可信来源", "post_ids": ["999"]})
+        value["copy_suggestions"] *= 2
+        clean = narrative.validate_analysis_parts(value, context)
+        self.assertEqual(len(clean["observations"]), 1)
+        self.assertEqual(len(clean["copy_suggestions"]), 1)
+        self.assertEqual(clean["excluded_items"]["observations"], 1)
+        self.assertEqual(clean["excluded_items"]["copy_suggestions"], 1)
+        self.assertNotIn("不可信来源", str(clean))
+
+    def test_invalid_envelope_and_all_invalid_items_are_not_salvaged(self):
+        context = narrative.build_input(report())
+        cases = [analysis(strategy_changes=[]), analysis(version=True), analysis(summary="x" * 601),
+                 analysis(observations=[{"text": "过量", "post_ids": [IDENT]}] * 6),
+                 analysis(observations=[{"text": "无依据", "post_ids": ["999"]}], hypotheses=[], copy_suggestions=[])]
+        for value in cases:
+            with self.subTest(keys=list(value)):
+                with self.assertRaises(ValueError):
+                    narrative.validate_analysis_parts(value, context)
+
+    def test_fully_valid_analysis_is_unchanged_and_urls_are_explicit(self):
+        context = narrative.build_input(report())
+        self.assertEqual(narrative.validate_analysis_parts(analysis(), context), analysis())
+        self.assertEqual(context["posts"][0]["copy_source_urls"], ["https://github.com/example/project"])
+
+    @patch.object(narrative, "_find_codex", return_value="fixture-codex.exe")
+    def test_enrichment_keeps_deterministic_report_and_marks_omitted_suggestions(self, _):
+        raw = report()
+        before = copy.deepcopy(raw)
+        with tempfile.TemporaryDirectory(prefix="x-picks-ai-partial-test-") as temporary:
+            def fake(command, prompt, directory, timeout):
+                value = analysis()
+                value["copy_suggestions"][0]["copy"] += "\nhttps://unverified.invalid/"
+                (directory / "output.json").write_text(json.dumps(value), encoding="utf-8")
+            with patch.object(narrative, "_run_codex", side_effect=fake):
+                result = narrative.enrich_report(raw, temporary)
+        self.assertEqual(result["ai_analysis"]["status"], "ready")
+        self.assertTrue(result["ai_analysis"]["partial"])
+        self.assertEqual(len(result["ai_analysis"]["observations"]), 1)
+        self.assertEqual(result["ai_analysis"]["copy_suggestions"], [])
+        self.assertEqual({key: value for key, value in result.items() if key != "ai_analysis"}, before)
+        self.assertEqual(raw, before)
 
 
 if __name__ == "__main__":

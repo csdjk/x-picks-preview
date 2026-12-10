@@ -139,6 +139,7 @@ function aiAnalysisSection(report) {
   }
   block.querySelector('h3').append(element('span','analytics-tag','待验证'));
   block.append(element('p','',string(analysis.summary)));
+  if(string(analysis.warning))block.append(element('p','analytics-definition analytics-ai-warning',analysis.warning));
   const posts=new Map(array(report.posts).filter(post=>post&&typeof post.id==='string'&&post.topic_verified===true
     &&['post','quote'].includes(post.kind)&&!post.analysis_exclusion&&safeAnalyticsSource(post.url)).map(post=>[post.id,post]));
   const references=ids=>array(ids).length&&array(ids).every(id=>posts.has(id))?ids.map(id=>posts.get(id).url):[];

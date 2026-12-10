@@ -87,6 +87,26 @@ class AnalyticsReportTests(unittest.TestCase):
         self.assertNotIn("<script>", body)
         self.assertIn("原帖 1", body)
 
+    def test_partial_ai_keeps_valid_analysis_and_only_discloses_rejection_counts(self):
+        report = self.report()
+        ident = report["posts"][0]["id"]
+        report["ai_analysis"] = {
+            "status": "ready", "partial": True, "summary": "已保留核验通过的观察。",
+            "warning": "部分文案建议含未经核实的链接，已隔离。",
+            "observations": [{"text": "这条合法观察仍可查看。", "post_ids": [ident]}],
+            "hypotheses": [], "copy_suggestions": [],
+            "excluded_items": {"observations": 0, "hypotheses": 1, "copy_suggestions": 2,
+                               "rejected_text": "secret discarded content",
+                               "rejected_url": "https://unverified.example/private"},
+        }
+        body = markdown_report(report)
+        self.assertIn("部分文案建议含未经核实的链接，已隔离。", body)
+        self.assertIn("核验未通过并已隔离：待验证判断 1 条、文案建议 2 条。", body)
+        self.assertIn("这条合法观察仍可查看。", body)
+        self.assertIn(report["posts"][0]["url"], body)
+        self.assertNotIn("secret discarded content", body)
+        self.assertNotIn("unverified.example", body)
+
     def test_failed_analysis_can_still_be_archived(self):
         report = self.report("failed")
         report.update(status="blocked", summary="登录状态待处理。", posts=[], metrics=[], rankings=[], highlights=[],

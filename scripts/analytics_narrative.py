@@ -65,7 +65,9 @@ SYSTEM_PROMPT = """你在解释一个用户自己的 X 发布效果报告。只�
 5. copy_suggestions 最多 3 条，只针对 copy_allowed=true 的帖子。给出可对照验证的简短重写建议，
    保留已知事实，像给朋友推荐分享；自然惊喜，适量感叹号，通常共 60—120 个汉字。\n   分成 3—5 个短段，每段一行，通常 12—28 个汉字，段间空行；链接独立成行。
    不要营销腔、虚构效果、假装亲测。保留原文已有必要来源，GitHub 项目优先已有 GitHub 地址。
-   不能发明任何新链接，不能重写图片生成提示词。若原帖涉及提示词而已锁定，则不提供文案重写。
+   URL 只能逐字使用该帖 copy_source_urls 中已有的值；列表为空就不要添加 URL。
+   不补全裸域名，不自行展开 t.co 短链接，不猜补协议、Steam 或 GitHub 地址。
+   不能重写图片生成提示词。若原帖涉及提示词而已锁定，则不提供文案重写。
 6. summary 简短说明本轮能知道什么和还不能知道什么；所有输出都用中文，ID 保持原值。
    建议是待验证建议，不宣称已经执行、已发布或保证增长。
 
@@ -131,6 +133,7 @@ def build_input(report):
             "metric_precision": {key: precision[key] for key in METRIC_KEYS
                                  if precision.get(key) in {"exact", "rounded", "unknown"}},
             "copy_allowed": not locked and len(body) <= MAX_POST_TEXT,
+            "copy_source_urls": sorted(set(re.findall(r"https?://[^\s<>]+", body[:MAX_POST_TEXT])))[:12],
         })
     candidates.sort(key=lambda post: (post["published_at"] or post["published_date"], int(post["id"])))
     total = len(candidates)
@@ -238,6 +241,45 @@ def validate_analysis(value, context):
     return result
 
 
+def validate_analysis_parts(value, context):
+    """Validate each independent item without discarding other verified evidence.
+
+    The envelope stays strict. Each retained row passes the same validator as a
+    complete response; unknown references, locked prompts, new links and duplicate
+    copy suggestions remain forbidden. Rejected rows are never rendered.
+    """
+    sections = {"observations": 5, "hypotheses": 4, "copy_suggestions": 3}
+    if not isinstance(value, dict):
+        raise ValueError("AI 解读字段不符合约定")
+    for key, limit in sections.items():
+        if not isinstance(value.get(key), list) or len(value[key]) > limit:
+            raise ValueError("AI 解读条数或格式不符合约定")
+    envelope = {**value, **{key: [] for key in sections}}
+    clean = validate_analysis(envelope, context)
+    excluded = {key: 0 for key in sections}
+    copied = set()
+    for key in sections:
+        for row in value[key]:
+            try:
+                checked = validate_analysis({**envelope, key: [row]}, context)[key][0]
+                if key == "copy_suggestions":
+                    if checked["post_id"] in copied:
+                        raise ValueError("同一帖子的文案建议重复")
+                    copied.add(checked["post_id"])
+            except ValueError:
+                excluded[key] += 1
+                continue
+            clean[key].append(checked)
+    if any(excluded.values()):
+        if not any(clean[key] for key in sections):
+            raise ValueError("AI 解读所有条目均未通过核验")
+        labels = {"observations": "条观察", "hypotheses": "条假设", "copy_suggestions": "条文案建议"}
+        removed = "、".join(str(count) + labels[key] for key, count in excluded.items() if count)
+        clean.update(partial=True, excluded_items=excluded,
+                     warning="已移除 " + removed + "（未通过核验），其余已核验内容保留。")
+    return clean
+
+
 def _find_codex():
     from regenerate import find_codex
     return find_codex()
@@ -328,7 +370,7 @@ def enrich_report(report, work, timeout=180):
         if not output_path.is_file() or output_path.is_symlink() or output_path.stat().st_size > MAX_OUTPUT_BYTES:
             raise ValueError("AI 解读结果缺失或过大")
         output = json.loads(output_path.read_text(encoding="utf-8"))
-        result = validate_analysis(output, context)
+        result = validate_analysis_parts(output, context)
         enriched["ai_analysis"] = {
             "status": "ready", **result,
             "generated_at": datetime.now(timezone.utc).isoformat(),

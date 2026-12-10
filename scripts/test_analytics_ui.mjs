@@ -333,3 +333,16 @@ test('rankings distinguish conservative day-based ages from precise timestamps',
   assert.match(meta,/发布约 15–66 小时（日期精度）/);
   assert.doesNotMatch(meta,/发布 15\.67 小时/);
 });
+
+test('a partially verified AI report shows what was omitted while keeping useful observations',t=>{
+  environment(t);
+  const id='2123456789123456789',url='https://x.com/fixture_author/status/'+id;
+  const node=renderAnalyticsReport(report('report-1',{posts:[{id,url,topic_verified:true,kind:'post'}],
+    ai_analysis:{status:'ready',partial:true,summary:'保留有依据的观察。',
+      warning:'已移除 2条文案建议（未通过核验），其余已核验内容保留。',
+      observations:[{text:'这条观察已通过引用核验。',post_ids:[id]}],hypotheses:[],copy_suggestions:[]}}));
+  assert.match(node.querySelector('.analytics-ai-warning').textContent,/2条文案建议/);
+  assert.match(node.querySelector('.analytics-ai').textContent,/这条观察已通过引用核验/);
+  assert.equal(node.querySelector('.analytics-copy'),null);
+  assert.ok(node.querySelector('.analytics-metric'));
+});

@@ -104,6 +104,15 @@ def markdown_report(report):
     if isinstance(ai, dict):
         lines.extend(["", "## AI 解读", ""])
         if ai.get("status") == "ready":
+            if ai.get("warning"):
+                lines.extend([escaped(ai["warning"]), ""])
+            excluded = ai.get("excluded_items", {})
+            if isinstance(excluded, dict):
+                counts = [f"{label} {excluded[key]} 条" for key, label in (
+                    ("observations", "内容观察"), ("hypotheses", "待验证判断"), ("copy_suggestions", "文案建议"))
+                    if type(excluded.get(key)) is int and excluded[key] > 0]
+                if counts:
+                    lines.extend(["核验未通过并已隔离：" + "、".join(counts) + "。", ""])
             originals = {post["id"]: post["url"] for post in report.get("posts", [])}
             if ai.get("summary"):
                 lines.extend([escaped(ai["summary"]), ""])
