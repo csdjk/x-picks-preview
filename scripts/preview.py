@@ -47,7 +47,7 @@ class PreviewSite:
         stage = Path(tempfile.mkdtemp(prefix="edition-", dir=self.root))
         try:
             batch = validate_archive(archive, stage)
-            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "publication-history.js", "selection-history.js", "generation-prompt.js", "analytics.js", "analytics.css"):
+            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "publication-history.js", "selection-history.js", "generation-prompt.js", "analytics.js", "analytics.css", "comments.js", "comments.css", "x-text.js"):
                 shutil.copyfile(PROJECT / "site" / asset, stage / asset)
             embed_media_sizes(stage, validate_manifest(batch))
             # Media names contain their SHA-256, so editions can safely share them.
@@ -84,7 +84,8 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         return (path in {"/api/regenerate", "/api/publish", "/api/publish/history",
                         "/api/selection/history", "/api/selection/batch",
-                        "/api/analytics", "/api/analytics/status", "/api/analytics/reports", "/api/analytics/report"}
+                        "/api/analytics", "/api/analytics/status", "/api/analytics/reports", "/api/analytics/report",
+                        "/api/comments", "/api/comments/status", "/api/comments/items"}
                 or path.startswith(("/api/publish/media/", "/api/selection/media/")))
 
     def _authorize(self, write=False):
@@ -127,6 +128,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return
         if self._authorize():
             path = urlsplit(self.path).path
+            if path.startswith("/api/comments"):
+                from comments_api import get
+                get(self)
+                return
             if path.startswith("/api/analytics"):
                 from analytics_api import get
                 get(self)
@@ -163,6 +168,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if not self._authorize(write=True):
             return
         path = urlsplit(self.path).path
+        if path.startswith("/api/comments"):
+            from comments_api import post
+            post(self)
+            return
         if path.startswith("/api/analytics"):
             from analytics_api import post
             post(self)
@@ -489,9 +498,13 @@ def main():
                 from analytics_service import Analytics
                 server.analytics = Analytics()
                 server.analytics.start_scheduler()
+                from comments_service import Comments
+                server.comments = Comments()
+                server.comments.start_scheduler()
                 try:
                     server.serve_forever()
                 finally:
+                    server.comments.close()
                     server.analytics.close()
     except KeyboardInterrupt:
         pass

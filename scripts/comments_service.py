@@ -1,0 +1,668 @@
+"""Private, user-approved comment queue. Collection can run on a timer; sending cannot."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import random
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from analytics_service import BEIJING, atomic_json, instant, now, pid_alive
+
+PROJECT = Path(__file__).resolve().parents[1]
+DEFAULT_ROOT = PROJECT.parent / "Temp" / "x-picks-comments"
+ID = re.compile(r"[a-z][a-z0-9-]{7,90}")
+ACTIVE = {"queued", "preparing", "submitting", "reconciling"}
+EDITABLE = {"ready", "failed"}
+TABLES = {"kv", "items", "jobs", "collections"}
+
+
+def stamp_id(prefix):
+    return prefix + "-" + uuid.uuid4().hex
+
+
+def next_slot(at):
+    local = at.astimezone(BEIJING)
+    for day in range(2):
+        for hour in (6, 12, 18):
+            candidate = (local + timedelta(days=day)).replace(hour=hour, minute=0, second=0, microsecond=0)
+            if candidate > local:
+                return candidate.isoformat()
+
+
+def digest(approval):
+    value = {key: val for key, val in approval.items() if key != "digest"}
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def account(value, platform):
+    if not isinstance(value, dict) or value.get("platform", platform) != platform:
+        raise ValueError("评论账号尚未核实")
+    result = {"platform": platform}
+    for key in ("account_id", "profile_id", "handle", "display_name", "verified_at"):
+        val = value.get(key, "")
+        if not isinstance(val, str) or len(val) > 180 or any(ord(c) < 32 for c in val):
+            raise ValueError("评论账号资料无效")
+        result[key] = val
+    if not result["account_id"] or not result["profile_id"] or not result["verified_at"]:
+        raise ValueError("评论账号尚未核实")
+    instant(result["verified_at"])
+    return result
+
+
+def same_account(first, second):
+    return bool(first and second and all(first.get(k) == second.get(k)
+                for k in ("platform", "account_id", "profile_id")))
+
+
+def source_identity(platform, url):
+    if not isinstance(url, str) or len(url) > 2048:
+        raise ValueError("原帖地址无效")
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port:
+        raise ValueError("原帖地址无效")
+    if platform == "x" and parsed.hostname in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}:
+        match = re.fullmatch(r"/([A-Za-z0-9_]{1,15})/status/(\d{5,25})/?", parsed.path)
+        if match:
+            return match[2]
+    if platform == "xhs" and parsed.hostname in {"www.xiaohongshu.com", "xiaohongshu.com"}:
+        match = re.fullmatch(r"/(?:explore|discovery/item)/([a-fA-F0-9]{24})/?", parsed.path)
+        if match:
+            return match[1].lower()
+    raise ValueError("请使用可核实的 X 或小红书原帖地址")
+
+
+def draft_text(value, platform):
+    if not isinstance(value, str):
+        raise ValueError("评论不能为空")
+    text = value.strip()
+    limit = 280 if platform == "x" else 500
+    if platform == "x":
+        from comment_length import x_length
+        measured = x_length(text)
+        if not measured["valid"] or measured["weightedLength"] > limit:
+            raise ValueError("评论超出 X 的 280 加权字符上限")
+    if not text or (platform != "x" and len(text) > limit) or any(ord(c) < 32 and c not in "\n\t" for c in text):
+        raise ValueError(f"评论应为 1 至 {limit} 个字符")
+    return text
+
+
+def console_python():
+    executable = Path(sys.executable)
+    if executable.name.lower() == "pythonw.exe" and executable.with_name("python.exe").is_file():
+        return str(executable.with_name("python.exe"))
+    return str(executable)
+
+
+def launch_worker(root, kind, ident):
+    directory = Path(root) / "workers" / ident
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "worker.log").open("a", encoding="utf-8") as log:
+        process = subprocess.Popen(
+            [console_python(), "-B", "-X", "utf8", str(PROJECT / "scripts/comment_worker.py"),
+             "--root", str(root), "--kind", kind, "--job", ident],
+            cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return process.pid
+
+
+class Comments:
+    def __init__(self, root=DEFAULT_ROOT, *, clock=now, launcher=launch_worker,
+                 liveness=pid_alive, randint=random.SystemRandom().randint):
+        self.root = Path(root).resolve()
+        if self.root == PROJECT or PROJECT in self.root.parents:
+            raise ValueError("评论草稿与记录必须保存在公开项目以外")
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.db = self.root / "comments.sqlite3"
+        self.clock, self.launcher, self.liveness, self.randint = clock, launcher, liveness, randint
+        self.stop = threading.Event()
+        self.thread = None
+        with self.transaction() as db:
+            for table in TABLES:
+                db.execute(f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            if self.get(db, "settings") is None:
+                self.put(db, "settings", {"enabled": True, "collection_times": ["06:00", "12:00", "18:00"],
+                         "timezone": "Asia/Shanghai", "min_interval_seconds": 30, "max_interval_seconds": 60,
+                         "next_run_at": next_slot(clock())})
+                self.put(db, "queue", {"paused": False, "next_send_at": None, "message": ""})
+                self.put(db, "accounts", {})
+
+    @contextmanager
+    def transaction(self):
+        db = sqlite3.connect(self.db, timeout=15)
+        try:
+            db.execute("PRAGMA busy_timeout=15000")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def get(db, ident, table="kv"):
+        if table not in TABLES:
+            raise ValueError("无效的数据表")
+        if ident is None:
+            return None
+        if not isinstance(ident, str) or len(ident) > 150:
+            raise ValueError("评论标识无效")
+        row = db.execute(f"SELECT value FROM {table} WHERE id=?", (ident,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def put(db, ident, value, table="kv"):
+        if table not in TABLES:
+            raise ValueError("无效的数据表")
+        db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?)",
+                   (ident, json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))))
+
+    @staticmethod
+    def rows(db, table):
+        if table not in TABLES:
+            raise ValueError("无效的数据表")
+        return [json.loads(row[0]) for row in db.execute(f"SELECT value FROM {table}")]
+
+    @staticmethod
+    def public_job(job):
+        if not job:
+            return None
+        value = {key: copy.deepcopy(job[key]) for key in
+                 ("id", "candidate_id", "state", "message", "approved_at", "updated_at", "sent_at",
+                  "receipt", "reconcile_requested") if key in job}
+        value["can_cancel"] = job["state"] in {"queued", "preparing"}
+        if value.get("state") in {"preparing", "submitting"}:
+            value["state"] = "sending"
+        return value
+
+    def public_item(self, db, item):
+        value = {key: copy.deepcopy(item[key]) for key in
+                 ("id", "platform", "source_id", "source_url", "author", "author_handle", "text", "context",
+                  "metrics", "media", "title", "draft", "revision", "state", "account", "reason",
+                  "quality", "created_at", "updated_at", "observed_at", "published_at", "freshness_evidence") if key in item}
+        if item.get("job_id"):
+            value["job"] = self.public_job(self.get(db, item["job_id"], "jobs"))
+        if value.get("state") in {"preparing", "submitting"}:
+            value["state"] = "sending"
+        return value
+
+    def status(self):
+        with self.transaction() as db:
+            items = self.rows(db, "items")
+            jobs = sorted(self.rows(db, "jobs"), key=lambda row: row["approved_at"])
+            q = self.get(db, "queue")
+            running = next((j for j in jobs if j["state"] in {"preparing", "submitting", "reconciling"}), None)
+            q["state"] = "sending" if running else "paused" if q["paused"] else "waiting" if any(
+                j["state"] == "queued" for j in jobs) else "idle"
+            q["items"] = [self.public_job(j) for j in jobs if j["state"] in ACTIVE | {"uncertain"}]
+            collection = self.get(db, self.get(db, "latest_collection"), "collections")
+            collection = {k: v for k, v in (collection or {"state": "idle"}).items()
+                          if k in {"id", "state", "phase", "message", "updated_at", "count", "warnings", "coverage"}}
+            return {"version": 1, "settings": self.get(db, "settings"), "accounts": self.get(db, "accounts"),
+                    "collection": collection, "queue": q,
+                    "counts": {"pending": sum(i["state"] in EDITABLE for i in items),
+                               "queued": sum(j["state"] in ACTIVE | {"uncertain"} for j in jobs),
+                               "sent": sum(i["state"] == "sent" for i in items)}}
+
+    def items(self, view="pending", platform=None):
+        if view not in {"pending", "queue", "sent"} or platform not in {None, "x", "xhs"}:
+            raise ValueError("评论筛选无效")
+        states = {"pending": EDITABLE, "queue": ACTIVE | {"uncertain"}, "sent": {"sent"}}[view]
+        with self.transaction() as db:
+            rows = [self.public_item(db, item) for item in self.rows(db, "items")
+                    if item["state"] in states and (not platform or item["platform"] == platform)]
+        rows.sort(key=lambda row: row.get("updated_at", ""), reverse=view != "queue")
+        return {"version": 1, "items": rows}
+
+    def existing_sources(self):
+        with self.transaction() as db:
+            return [item["source_url"] for item in self.rows(db, "items")]
+
+    def item(self, ident):
+        with self.transaction() as db:
+            item = self.get(db, ident, "items")
+            if not item:
+                raise ValueError("这条评论已不存在")
+            return self.public_item(db, item)
+
+    def configure(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("定时设置无效")
+        with self.transaction() as db:
+            settings = self.get(db, "settings")
+            if enabled and not settings["enabled"]:
+                settings["next_run_at"] = next_slot(self.clock())
+            settings["enabled"] = enabled
+            self.put(db, "settings", settings)
+        return {"ok": True, "settings": settings}
+
+    def collect(self, source="manual"):
+        if source not in {"manual", "scheduled"}:
+            raise ValueError("采集方式无效")
+        with self.transaction() as db:
+            current = self.get(db, self.get(db, "latest_collection"), "collections")
+            settings = self.get(db, "settings")
+            if current and current["state"] in {"queued", "running"}:
+                return {"ok": True, "collection": current}
+            if source == "scheduled" and (not settings["enabled"] or instant(settings["next_run_at"]) > self.clock()
+                    or current and current["state"] == "blocked"):
+                return None
+            # Reuse a blocked task's Space after a manual retry; never evade a handoff by creating another.
+            reuse = current and current["state"] in {"failed", "blocked"} and not current.get("workspace_closed")
+            ident = current["id"] if reuse else stamp_id("collect")
+            stamp = self.clock().isoformat()
+            task = {"id": ident, "state": "queued", "phase": "collect", "message": "正在读取合适的帖子…",
+                    "updated_at": stamp, "started_at": stamp, "worker_pid": None, "source": source,
+                    "attempt": current.get("attempt", 0) + 1 if reuse else 1,
+                    "resume_user_confirmed": source == "manual"}
+            self.put(db, ident, task, "collections")
+            self.put(db, "latest_collection", ident)
+            settings["next_run_at"] = next_slot(self.clock())
+            self.put(db, "settings", settings)
+        try:
+            pid = self.launcher(self.root, "collect", ident)
+            with self.transaction() as db:
+                current = self.get(db, ident, "collections")
+                if current["started_at"] == stamp and current["state"] in {"queued", "running"}:
+                    current["worker_pid"] = pid
+                    self.put(db, ident, current, "collections")
+        except Exception:
+            self.collection_failed(ident, "采集未能启动，点击刷新可重试。")
+        return {"ok": True, "collection": self.collection(ident)}
+
+    def collection(self, ident):
+        with self.transaction() as db:
+            return self.get(db, ident, "collections")
+
+    def claim_collection(self, ident):
+        with self.transaction() as db:
+            task = self.get(db, ident, "collections")
+            if not task or task["state"] != "queued":
+                return None
+            task.update(state="running", worker_pid=os.getpid(), updated_at=self.clock().isoformat())
+            self.put(db, ident, task, "collections")
+            return task
+
+    def collection_phase(self, ident, phase, message):
+        with self.transaction() as db:
+            task = self.get(db, ident, "collections")
+            if task and task["state"] == "running":
+                task.update(phase=phase, message=message, updated_at=self.clock().isoformat())
+                self.put(db, ident, task, "collections")
+
+    def collection_failed(self, ident, message, blocked=False):
+        with self.transaction() as db:
+            task = self.get(db, ident, "collections")
+            if task and task["state"] in {"queued", "running"}:
+                task.update(state="blocked" if blocked else "failed", message=message[:300],
+                            updated_at=self.clock().isoformat())
+                self.put(db, ident, task, "collections")
+
+    def import_drafts(self, result, *, collection_id=None):
+        warnings, accepted = list(result.get("warnings") or []), 0
+        with self.transaction() as db:
+            bindings = self.get(db, "accounts")
+            for platform, observed in (result.get("accounts") or {}).items():
+                if platform not in {"x", "xhs"}:
+                    continue
+                verified = account(observed, platform)
+                if bindings.get(platform) and not same_account(bindings[platform], verified):
+                    raise RuntimeError("采集账号已改变，请核对原绑定账号")
+                bindings[platform] = verified
+            for raw in result.get("items", []):
+                try:
+                    platform = raw["platform"]
+                    if platform not in {"x", "xhs"}:
+                        raise ValueError()
+                    source = source_identity(platform, raw["source_url"])
+                    if source != raw["source_id"]:
+                        raise ValueError()
+                    ident = platform + ":" + source
+                    if self.get(db, ident, "items"):
+                        continue
+                    owner = account(raw["account"], platform)
+                    if bindings.get(platform) and not same_account(bindings[platform], owner):
+                        raise ValueError()
+                    bindings[platform] = owner
+                    draft = draft_text(raw["draft"], platform)
+                    item = {key: copy.deepcopy(raw[key]) for key in
+                            ("platform", "source_id", "source_url", "author", "author_handle", "text",
+                             "context", "metrics", "media", "title", "reason", "quality", "observed_at", "published_at", "freshness_evidence") if key in raw}
+                    item.update(id=ident, account=owner, draft=draft, revision=1, state="ready",
+                                created_at=self.clock().isoformat(), updated_at=self.clock().isoformat())
+                    if len(json.dumps(item, ensure_ascii=False)) > 120000:
+                        raise ValueError()
+                    self.put(db, ident, item, "items")
+                    accepted += 1
+                except (KeyError, ValueError, TypeError):
+                    warnings.append("一条来源或账号资料不完整的草稿已跳过")
+            self.put(db, "accounts", bindings)
+            if collection_id:
+                task = self.get(db, collection_id, "collections")
+                if not task or task["state"] != "running":
+                    raise RuntimeError("采集任务已结束")
+                task.update(state="ready", phase="draft", message=f"新增 {accepted} 条评论草稿" if accepted else "暂时没有新的合适帖子",
+                            count=accepted, warnings=warnings[:20], coverage=result.get("coverage", []),
+                            updated_at=self.clock().isoformat())
+                self.put(db, collection_id, task, "collections")
+        return {"ok": True, "count": accepted}
+
+    def _editable(self, db, ident, revision):
+        if not isinstance(ident, str) or len(ident) > 100 or type(revision) is not int:
+            raise ValueError("评论版本无效")
+        item = self.get(db, ident, "items")
+        if not item:
+            raise ValueError("这条评论已不存在")
+        if item["revision"] != revision or item["state"] not in EDITABLE:
+            raise RuntimeError("这条评论已变化，请刷新后查看")
+        return item
+
+    def save(self, ident, revision, draft):
+        with self.transaction() as db:
+            item = self._editable(db, ident, revision)
+            item.update(draft=draft_text(draft, item["platform"]), revision=revision + 1,
+                        state="ready", updated_at=self.clock().isoformat())
+            self.put(db, ident, item, "items")
+            return {"ok": True, "item": self.public_item(db, item)}
+
+    def skip(self, ident, revision):
+        with self.transaction() as db:
+            item = self._editable(db, ident, revision)
+            item.update(state="skipped", revision=revision+1, updated_at=self.clock().isoformat())
+            self.put(db, ident, item, "items")
+            return {"ok": True, "item": self.public_item(db, item)}
+
+    def restore(self, ident, revision):
+        if type(revision) is not int:
+            raise ValueError("评论版本无效")
+        with self.transaction() as db:
+            item = self.get(db, ident, "items")
+            if not item or item["state"] != "skipped" or item["revision"] != revision:
+                raise RuntimeError("这条评论已变化，无法撤销")
+            item.update(state="ready", revision=revision+1, updated_at=self.clock().isoformat())
+            self.put(db, ident, item, "items")
+            return {"ok": True, "item": self.public_item(db, item)}
+
+    def enqueue(self, ident, revision, draft, account_id):
+        with self.transaction() as db:
+            item = self._editable(db, ident, revision)
+            bindings = self.get(db, "accounts")
+            if not same_account(item["account"], bindings.get(item["platform"])) or account_id != item["account"]["account_id"]:
+                raise RuntimeError("发布账号已变化，请核对账号后重试")
+            text = draft_text(draft, item["platform"])
+            job_id = stamp_id("comment")
+            stamp = self.clock().isoformat()
+            approval = {"id": job_id, "candidate_id": ident, "revision": revision,
+                        "platform": item["platform"], "source_id": item["source_id"],
+                        "source_url": item["source_url"], "text": text,
+                        "account": copy.deepcopy(item["account"]), "approved_at": stamp}
+            approval["digest"] = digest(approval)
+            job = {"id": job_id, "candidate_id": ident, "approval": approval, "state": "queued",
+                   "approved_at": stamp, "updated_at": stamp, "message": "已加入队列", "token": uuid.uuid4().hex,
+                   "resume_user_confirmed": True,
+                   "submission_marker": str(self.root / "jobs" / job_id / "submission.json")}
+            item.update(draft=text, revision=revision+1, state="queued", job_id=job_id, updated_at=stamp)
+            self.put(db, job_id, job, "jobs")
+            self.put(db, ident, item, "items")
+            result = {"ok": True, "item": self.public_item(db, item), "job": self.public_job(job)}
+        self.kick()
+        return result
+
+    def cancel(self, job_id):
+        with self.transaction() as db:
+            job = self.get(db, job_id, "jobs")
+            if not job or job["state"] not in {"queued", "preparing"}:
+                raise RuntimeError("这条评论已进入提交或核验阶段，无法撤回队列")
+            job.update(state="cancelled", message="已取消", updated_at=self.clock().isoformat())
+            item = self.get(db, job["candidate_id"], "items")
+            item.update(state="ready", revision=item["revision"]+1, updated_at=self.clock().isoformat())
+            self.put(db, job_id, job, "jobs")
+            self.put(db, item["id"], item, "items")
+            return {"ok": True, "item": self.public_item(db, item), "job": self.public_job(job)}
+
+    def pause(self, paused):
+        with self.transaction() as db:
+            q = self.get(db, "queue")
+            q.update(paused=paused, message="队列已暂停" if paused else "")
+            self.put(db, "queue", q)
+        if not paused:
+            self.kick()
+        return {"ok": True, "queue": self.status()["queue"]}
+
+    def reconcile(self, job_id):
+        with self.transaction() as db:
+            job = self.get(db, job_id, "jobs")
+            if not job or job["state"] != "uncertain":
+                raise RuntimeError("这条评论无需再次核验")
+            job.update(reconcile_requested=True, resume_user_confirmed=True, updated_at=self.clock().isoformat())
+            self.put(db, job_id, job, "jobs")
+        self.kick()
+        return {"ok": True}
+
+    def kick(self):
+        with self.transaction() as db:
+            runner = self.get(db, "runner")
+            if runner and runner["state"] in {"launching", "running"}:
+                return runner
+            jobs = self.rows(db, "jobs")
+            q = self.get(db, "queue")
+            if not any(j.get("reconcile_requested") for j in jobs) and (
+                    q["paused"] or not any(j["state"] == "queued" for j in jobs)):
+                return None
+            # A preserved uncertain/login Space is reused; do not create an alternate profile.
+            workspace = self.get(db, "workspace")
+            if not workspace or workspace.get("closed"):
+                owner = stamp_id("queue")
+                workspace = {"owner": owner, "file": str(self.root / "queues" / owner / "browser-state.json"), "closed": False}
+                self.put(db, "workspace", workspace)
+            ident = stamp_id("runner")
+            runner = {"id": ident, "state": "launching", "worker_pid": None,
+                      "updated_at": self.clock().isoformat(), "workspace": workspace}
+            self.put(db, "runner", runner)
+        try:
+            pid = self.launcher(self.root, "queue", ident)
+            with self.transaction() as db:
+                current = self.get(db, "runner")
+                if current and current["id"] == ident and current["state"] in {"launching", "running"}:
+                    current["worker_pid"] = pid
+                    self.put(db, "runner", current)
+        except Exception:
+            with self.transaction() as db:
+                current = self.get(db, "runner")
+                if current and current["id"] == ident:
+                    current.update(state="failed", message="队列未能启动")
+                    self.put(db, "runner", current)
+                q = self.get(db, "queue")
+                q.update(paused=True, message="队列未能启动，点击继续重试")
+                self.put(db, "queue", q)
+        return runner
+
+    def claim_runner(self, ident):
+        with self.transaction() as db:
+            runner = self.get(db, "runner")
+            if not runner or runner["id"] != ident or runner["state"] != "launching":
+                return None
+            runner.update(state="running", worker_pid=os.getpid(), updated_at=self.clock().isoformat())
+            self.put(db, "runner", runner)
+            return runner
+
+    def next_job(self, runner_id):
+        with self.transaction() as db:
+            runner = self.get(db, "runner")
+            if not runner or runner["id"] != runner_id or runner["state"] != "running":
+                return {"stop": True}
+            runner["updated_at"] = self.clock().isoformat()
+            self.put(db, "runner", runner)
+            jobs = sorted(self.rows(db, "jobs"), key=lambda row: row["approved_at"])
+            if any(j["state"] in {"preparing", "submitting", "reconciling"} for j in jobs):
+                return {"stop": True}
+            for job in jobs:
+                if job["state"] == "uncertain" and job.get("reconcile_requested"):
+                    job.update(state="reconciling", runner_id=runner_id, reconcile_requested=False, updated_at=self.clock().isoformat())
+                    self.put(db, job["id"], job, "jobs")
+                    return {"job": job, "action": "reconcile"}
+            q = self.get(db, "queue")
+            pending = next((j for j in jobs if j["state"] == "queued"), None)
+            if q["paused"] or pending is None:
+                return {"stop": True}
+            delay = (instant(q["next_send_at"]) - self.clock()).total_seconds() if q.get("next_send_at") else 0
+            if delay > 0:
+                return {"wait": min(delay, 1)}
+            pending.update(state="preparing", runner_id=runner_id, updated_at=self.clock().isoformat(), message="正在打开原帖…")
+            item = self.get(db, pending["candidate_id"], "items")
+            item.update(state="preparing", updated_at=self.clock().isoformat())
+            self.put(db, pending["id"], pending, "jobs")
+            self.put(db, item["id"], item, "items")
+            return {"job": pending, "action": "submit"}
+
+    def permit(self, job_id, token, approval_digest):
+        with self.transaction() as db:
+            job = self.get(db, job_id, "jobs")
+            q = self.get(db, "queue")
+            if not job or not isinstance(token, str) or token != job.get("token") or approval_digest != job["approval"]["digest"]:
+                return {"allowed": False, "reason": "授权无效", "state": "denied"}
+            if job["state"] != "preparing" or q["paused"]:
+                return {"allowed": False, "reason": "评论已取消或队列已暂停", "state": job["state"]}
+            if Path(job["submission_marker"]).exists():
+                return {"allowed": False, "reason": "已存在提交记录，请先核验", "state": "uncertain"}
+            expected = self.get(db, "accounts").get(job["approval"]["platform"])
+            if not same_account(expected, job["approval"]["account"]) or digest(job["approval"]) != approval_digest:
+                return {"allowed": False, "reason": "账号或评论内容已变化", "state": "denied"}
+            stamp = self.clock().isoformat()
+            job.update(state="submitting", submit_authorized_at=stamp, updated_at=stamp, message="正在提交并核验…")
+            item = self.get(db, job["candidate_id"], "items")
+            item.update(state="submitting", updated_at=stamp)
+            self.put(db, job_id, job, "jobs")
+            self.put(db, item["id"], item, "items")
+            return {"allowed": True, "approval_digest": approval_digest}
+
+    def finish_job(self, job_id, result):
+        with self.transaction() as db:
+            return self._finish_job(db, job_id, result)
+
+    def _finish_job(self, db, job_id, result):
+        job = self.get(db, job_id, "jobs")
+        if not job or job["state"] not in {"preparing", "submitting", "reconciling"}:
+            return
+        item = self.get(db, job["candidate_id"], "items")
+        state, prior = result.get("state"), job["state"]
+        stamp = self.clock().isoformat()
+        receipt = result.get("receipt")
+        valid_receipt = False
+        if state == "sent" and prior in {"submitting", "reconciling"} and isinstance(receipt, dict):
+            try:
+                valid_receipt = (receipt.get("platform") == job["approval"]["platform"]
+                    and source_identity(receipt["platform"], receipt["source_url"]) == job["approval"]["source_id"]
+                    and receipt.get("text") == job["approval"]["text"]
+                    and same_account(receipt.get("account"), job["approval"]["account"])
+                    and bool(receipt.get("evidence")) and bool(receipt.get("observed_at"))
+                    and instant(receipt["observed_at"]) >= instant(job["approved_at"]) - timedelta(minutes=1))
+            except (ValueError, KeyError, TypeError):
+                pass
+        submitted = prior in {"submitting", "reconciling"} or Path(job["submission_marker"]).exists()
+        q = self.get(db, "queue")
+        if valid_receipt:
+            # Explicit public fields only; keep screenshots/files and browser tokens private.
+            job["receipt"] = {k: receipt[k] for k in
+                              ("platform", "source_url", "comment_url", "text", "account", "observed_at", "evidence")
+                              if k in receipt}
+            job.update(state="sent", sent_at=stamp, message="已评论")
+            item["state"] = "sent"
+        elif submitted or state in {"sent", "uncertain"}:
+            job.update(state="uncertain", message="暂时无法确认是否发出，请核验后继续")
+            item["state"] = "uncertain"
+            q.update(paused=True, message="有一条评论待核验，队列已暂停")
+        elif q["paused"] and state == "cancelled":
+            job.update(state="queued", message="已暂停，等待继续")
+            item["state"] = "queued"
+        else:
+            job.update(state="failed", message=str(result.get("message") or "评论未发出，可编辑后重试")[:200])
+            item.update(state="failed", revision=item["revision"]+1)
+            q.update(paused=True, message="评论未发出，队列已暂停")
+        if submitted and prior != "reconciling":
+            interval = self.randint(30, 60)
+            q["next_send_at"] = (self.clock() + timedelta(seconds=interval)).isoformat()
+            job["interval_seconds"] = interval
+        job["updated_at"] = stamp
+        item["updated_at"] = stamp
+        self.put(db, job_id, job, "jobs")
+        self.put(db, item["id"], item, "items")
+        self.put(db, "queue", q)
+
+
+    def finish_runner(self, ident, *, workspace_closed=False):
+        with self.transaction() as db:
+            runner = self.get(db, "runner")
+            if runner and runner["id"] == ident:
+                runner.update(state="done", updated_at=self.clock().isoformat())
+                self.put(db, "runner", runner)
+                if workspace_closed:
+                    workspace = self.get(db, "workspace")
+                    if workspace and workspace["owner"] == runner["workspace"]["owner"]:
+                        workspace["closed"] = True
+                        self.put(db, "workspace", workspace)
+
+    def recover(self):
+        with self.transaction() as db:
+            collection = self.get(db, self.get(db, "latest_collection"), "collections")
+            runner = self.get(db, "runner")
+        if collection and collection["state"] in {"queued", "running"}:
+            if (self.clock() - instant(collection["updated_at"])).total_seconds() > 120 and not self.liveness(collection.get("worker_pid")):
+                with self.transaction() as db:
+                    current = self.get(db, collection["id"], "collections")
+                    if current and all(current.get(k) == collection.get(k) for k in
+                                       ("state", "started_at", "attempt", "worker_pid", "updated_at")):
+                        current.update(state="failed", message="上次采集中断，已保留草稿和工作区，点击刷新可继续",
+                                       updated_at=self.clock().isoformat())
+                        self.put(db, current["id"], current, "collections")
+        if not runner or runner["state"] not in {"launching", "running"}:
+            return
+        if (self.clock() - instant(runner["updated_at"])).total_seconds() <= 30 or self.liveness(runner.get("worker_pid")):
+            return
+        with self.transaction() as db:
+            current = self.get(db, "runner")
+            if not current or any(current.get(k) != runner.get(k) for k in ("id", "state", "worker_pid", "updated_at")):
+                return
+            jobs = [j for j in self.rows(db, "jobs")
+                    if j.get("runner_id") == runner["id"] and j["state"] in {"preparing", "submitting", "reconciling"}]
+            for job in jobs:
+                self._finish_job(db, job["id"], {"state": "uncertain" if job["state"] != "preparing" else "failed",
+                                               "message": "上次发送中断，已保留记录"})
+            current.update(state="done", updated_at=self.clock().isoformat())
+            self.put(db, "runner", current)
+
+    def tick(self):
+        self.recover()
+        self.collect("scheduled")
+        self.kick()
+
+    def start_scheduler(self):
+        if self.thread and self.thread.is_alive():
+            return
+        def loop():
+            while not self.stop.is_set():
+                try:
+                    self.tick()
+                except Exception:
+                    pass
+                self.stop.wait(3)
+        self.thread = threading.Thread(target=loop, name="x-picks-comments", daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(timeout=2)

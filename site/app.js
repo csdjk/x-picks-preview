@@ -1,7 +1,8 @@
-import {mountAnalytics} from "./analytics.js?v=2";
+import {mountComments} from "./comments.js?v=1";
+import {mountAnalytics} from "./analytics.js?v=3";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
 import {mountPublisher} from "./publisher.js?v=4";
-import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=1";
+import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=2";
 import {mountGenerationPrompt} from "./generation-prompt.js?v=1";
 import {publications, publicationFor, refreshPublications, subscribePublications,
   rememberManualPublication, forgetManualPublication, historyEntry, historyConnection, safePublicationURL} from "./publication-history.js?v=1";
@@ -1573,5 +1574,6 @@ window.addEventListener('storage', event => {
   render();
 });
 mountAnalytics({button: get("analytics-open"), inform});
+mountComments({button: get("comments-open"), inform});
 refreshPublications();
 load();

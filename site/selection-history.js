@@ -201,10 +201,15 @@ export function mountBatchHistory({button, panel, list, status, latest, close, s
     event.preventDefault();
     if (await select('')) setOpen(false,!panel.hidden);
   });
-  document.addEventListener('pointerdown', event => {
+  const outside = event => {
     if (!panel.hidden && !panel.contains(event.target) && !button.contains(event.target)) setOpen(false);
-  });
+  };
+  document.addEventListener('pointerdown', outside);
+  document.addEventListener('click', outside);
   document.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || document.fullscreenElement) return;
+    const dialog = event.target?.closest?.('[role="dialog"]');
+    if (dialog && dialog !== panel) return;
     if (event.key === 'Escape' && !panel.hidden) { event.preventDefault(); setOpen(false,true); }
   });
   return {

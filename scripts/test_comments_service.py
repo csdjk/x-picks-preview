@@ -1,0 +1,340 @@
+import concurrent.futures
+import copy
+import http.client
+import json
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from http.server import ThreadingHTTPServer
+
+from comments_service import Comments, BEIJING, PROJECT, digest, next_slot, source_identity
+from comment_worker import queue, collect
+from preview import PreviewHandler
+
+
+class CommentServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / "private"
+        self.at = datetime(2026, 12, 10, 13, 0, tzinfo=BEIJING)
+        self.launches = []
+        def launch(root, kind, ident):
+            self.launches.append((kind, ident))
+            return 888888
+        self.service = Comments(self.root, clock=lambda:self.at, launcher=launch,
+                                liveness=lambda pid:False, randint=lambda a,b:45)
+        self.owner = {"platform":"x","account_id":"owner","profile_id":"Default","handle":"owner",
+                      "display_name":"作者","verified_at":self.at.isoformat()}
+
+    def tearDown(self):
+        self.service.close()
+        self.temp.cleanup()
+
+    def candidate(self, ident="1234567"):
+        return {"platform":"x","source_id":ident,"source_url":"https://x.com/artist/status/"+ident,
+                "author":"Artist","author_handle":"artist","text":"树叶的水彩边缘会随光线变化。",
+                "context":[],"media":[],"metrics":{"views":30000},"account":self.owner,
+                "draft":"水彩边缘会随光线变化，这个细节真好看！","reason":"讨论原帖的具体效果"}
+
+    def add(self, ident="1234567"):
+        row = self.candidate(ident)
+        self.service.import_drafts({"items":[row],"accounts":{"x":self.owner}})
+        return self.service.item("x:"+ident)
+
+    def enqueue(self, item=None):
+        item = item or self.add()
+        return self.service.enqueue(item["id"],item["revision"],item["draft"],item["account"]["account_id"])
+
+    def preparing(self):
+        value = self.enqueue()
+        with self.service.transaction() as db:
+            runner = self.service.get(db,"runner")
+        self.service.claim_runner(runner["id"])
+        job = self.service.next_job(runner["id"])["job"]
+        return job, runner
+
+    def permit(self, job):
+        return self.service.permit(job["id"],job["token"],job["approval"]["digest"])
+
+    def receipt(self, job):
+        approval = job["approval"]
+        return {"state":"sent","receipt":{"platform":approval["platform"],"source_url":approval["source_url"],
+                "text":approval["text"],"account":approval["account"],"observed_at":self.at.isoformat(),
+                "comment_url":"https://x.com/owner/status/9999999",
+                "evidence":{"author":"owner","parent_id":approval["source_id"],"text":approval["text"]}}}
+
+    def test_private_store_rejects_repository(self):
+        with self.assertRaises(ValueError):
+            Comments(PROJECT/"private-comments")
+
+    def test_collection_does_not_approve_or_send(self):
+        self.add()
+        self.assertEqual(self.launches,[])
+        self.assertEqual(self.service.status()["counts"],{"pending":1,"queued":0,"sent":0})
+        with self.service.transaction() as db:
+            self.assertEqual(self.service.rows(db,"jobs"),[])
+
+    def test_import_deduplicates_even_skipped_and_sent_sources(self):
+        row = self.add()
+        self.service.skip(row["id"],row["revision"])
+        self.assertEqual(self.service.import_drafts({"items":[self.candidate()]})["count"],0)
+        self.assertEqual(self.service.status()["counts"]["pending"],0)
+
+    def test_account_change_cannot_rebind_existing_store(self):
+        self.add()
+        bad=copy.deepcopy(self.owner);bad["account_id"]="different"
+        with self.assertRaises(RuntimeError):
+            self.service.import_drafts({"items":[],"accounts":{"x":bad}})
+        self.assertEqual(self.service.status()["accounts"]["x"]["account_id"],"owner")
+
+    def test_invalid_target_or_unverified_account_is_not_imported(self):
+        bad=self.candidate();bad["source_url"]="https://evil.example/post/1234567"
+        self.assertEqual(self.service.import_drafts({"items":[bad]})["count"],0)
+        bad=self.candidate();bad["account"]={**self.owner,"profile_id":""}
+        self.assertEqual(self.service.import_drafts({"items":[bad]})["count"],0)
+        for url in ("http://x.com/a/status/1234567","https://x.com.evil/a/status/1234567","https://x.com@evil/a/status/1234567"):
+            with self.assertRaises(ValueError): source_identity("x",url)
+
+    def test_atomic_approval_records_exact_visible_text(self):
+        item=self.add()
+        edited="这个水彩边缘太舒服了，运动时会怎么处理？"
+        result=self.service.enqueue(item["id"],1,edited,"owner")
+        with self.service.transaction() as db:
+            job=self.service.get(db,result["job"]["id"],"jobs")
+        self.assertEqual(job["approval"]["text"],edited)
+        self.assertEqual(job["approval"]["revision"],1)
+        self.assertEqual(job["approval"]["digest"],digest(job["approval"]))
+        self.assertNotIn("token",json.dumps(self.service.status()))
+        self.assertNotIn("submission_marker",json.dumps(self.service.items("queue")))
+
+    def test_double_click_and_stale_editor_cannot_approve_twice(self):
+        item=self.add();self.enqueue(item)
+        with self.assertRaises(RuntimeError):self.enqueue(item)
+        with self.assertRaises(RuntimeError):self.service.save(item["id"],1,"修改")
+        self.assertEqual(self.service.status()["counts"]["queued"],1)
+
+    def test_wrong_account_and_oversize_draft_rejected(self):
+        item=self.add()
+        with self.assertRaises(RuntimeError):
+            self.service.enqueue(item["id"],1,item["draft"],"another")
+        for text in ("","a"*281):
+            with self.assertRaises(ValueError):self.service.enqueue(item["id"],1,text,"owner")
+
+    def test_skipping_can_be_undone_without_approval(self):
+        item=self.add()
+        skipped=self.service.skip(item["id"],1)["item"]
+        restored=self.service.restore(item["id"],skipped["revision"])["item"]
+        self.assertEqual(restored["state"],"ready")
+        self.assertEqual(self.launches,[])
+
+    def test_cancel_preparing_revokes_permit(self):
+        job,_=self.preparing()
+        self.service.cancel(job["id"])
+        self.assertFalse(self.permit(job)["allowed"])
+        self.service.finish_job(job["id"],self.receipt(job))
+        self.assertEqual(self.service.item(job["candidate_id"])["state"],"ready")
+        self.assertEqual(self.service.status()["counts"]["sent"],0)
+
+    def test_permit_is_one_use_and_cancel_after_commit_is_rejected(self):
+        job,_=self.preparing()
+        self.assertTrue(self.permit(job)["allowed"])
+        self.assertFalse(self.permit(job)["allowed"])
+        with self.assertRaises(RuntimeError):self.service.cancel(job["id"])
+
+    def test_pause_revokes_preparing_but_keeps_queued_approval(self):
+        job,runner=self.preparing()
+        self.service.pause(True)
+        self.assertFalse(self.permit(job)["allowed"])
+        self.service.finish_job(job["id"],{"state":"cancelled"})
+        self.assertEqual(self.service.item(job["candidate_id"])["state"],"queued")
+        self.assertTrue(self.service.next_job(runner["id"])["stop"])
+
+    def test_native_control_cli_matches_immutable_digest(self):
+        import subprocess, sys
+        job,_ = self.preparing()
+        process = subprocess.run([sys.executable, "-B", "-X", "utf8",
+            str(PROJECT/"scripts/comment_control.py"), "--root", str(self.root),
+            "--job", job["id"], "--token", job["token"], "--digest", job["approval"]["digest"]],
+            capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(process.returncode, 0)
+        result = json.loads(process.stdout)
+        self.assertTrue(result["allowed"])
+        self.assertEqual(result["approval_digest"], job["approval"]["digest"])
+        self.assertFalse(self.permit(job)["allowed"])
+
+    def test_parallel_cancel_and_commit_have_only_one_winner(self):
+        job,_=self.preparing()
+        def cancel():
+            try:return self.service.cancel(job["id"])["ok"]
+            except RuntimeError:return False
+        with concurrent.futures.ThreadPoolExecutor(2) as executor:
+            permit=executor.submit(self.permit,job);cancelled=executor.submit(cancel)
+            self.assertEqual(int(permit.result()["allowed"])+int(cancelled.result()),1)
+
+    def test_timeout_after_commit_is_uncertain_and_never_auto_retried(self):
+        job,runner=self.preparing();self.permit(job)
+        self.service.finish_job(job["id"],{"state":"failed","message":"超时"})
+        self.assertEqual(self.service.item(job["candidate_id"])["state"],"uncertain")
+        self.assertTrue(self.service.status()["queue"]["paused"])
+        self.service.pause(False)
+        self.assertTrue(self.service.next_job(runner["id"])["stop"])
+        with self.assertRaises(RuntimeError):
+            self.service.enqueue(job["candidate_id"],2,job["approval"]["text"],"owner")
+
+    def test_false_or_mismatched_receipt_does_not_mark_sent(self):
+        job,_=self.preparing();self.permit(job)
+        result=self.receipt(job);result["receipt"]["account"]={**self.owner,"account_id":"wrong"}
+        self.service.finish_job(job["id"],result)
+        self.assertEqual(self.service.item(job["candidate_id"])["state"],"uncertain")
+        self.assertEqual(self.service.items("sent")["items"],[])
+
+    def test_sent_without_permit_is_not_success(self):
+        job,_=self.preparing()
+        self.service.finish_job(job["id"],self.receipt(job))
+        self.assertEqual(self.service.item(job["candidate_id"])["state"],"uncertain")
+
+    def test_success_moves_to_history_and_sets_persisted_delay(self):
+        job,_=self.preparing();self.permit(job)
+        self.service.finish_job(job["id"],self.receipt(job))
+        self.assertEqual(self.service.items("pending")["items"],[])
+        self.assertEqual(self.service.items("sent")["items"][0]["job"]["receipt"]["text"],job["approval"]["text"])
+        self.assertEqual(self.service.status()["queue"]["next_send_at"],(self.at+timedelta(seconds=45)).isoformat())
+        reopened=Comments(self.root,clock=lambda:self.at,launcher=lambda *a:123)
+        self.assertEqual(reopened.status()["counts"]["sent"],1)
+
+    def test_reconcile_is_readonly_and_can_resolve_uncertainty(self):
+        job,runner=self.preparing();self.permit(job)
+        self.service.finish_job(job["id"],{"state":"uncertain"})
+        self.service.reconcile(job["id"])
+        step=self.service.next_job(runner["id"])
+        self.assertEqual(step["action"],"reconcile")
+        self.assertFalse(self.permit(job)["allowed"])
+        self.service.finish_job(job["id"],self.receipt(job))
+        self.assertEqual(self.service.item(job["candidate_id"])["state"],"sent")
+
+    def test_dead_worker_recovery_is_conservative(self):
+        job,runner=self.preparing();self.permit(job)
+        self.at+=timedelta(minutes=2)
+        self.service.recover()
+        self.assertEqual(self.service.item(job["candidate_id"])["state"],"uncertain")
+        self.assertTrue(self.service.status()["queue"]["paused"])
+
+    def test_stale_recovery_cannot_fail_new_runner(self):
+        job, old_runner = self.preparing()
+        self.at += timedelta(minutes=2)
+        new = {}
+        def replaced_during_probe(pid):
+            self.service.finish_job(job["id"], {"state":"failed"})
+            self.service.finish_runner(old_runner["id"])
+            self.service.pause(False)
+            item = self.service.item(job["candidate_id"])
+            new["job"] = self.enqueue(item)["job"]["id"]
+            with self.service.transaction() as db:
+                runner = self.service.get(db, "runner")
+            self.service.claim_runner(runner["id"])
+            self.service.next_job(runner["id"])
+            return False
+        self.service.liveness = replaced_during_probe
+        self.service.recover()
+        with self.service.transaction() as db:
+            newer = self.service.get(db, new["job"], "jobs")
+        self.assertEqual(newer["state"], "preparing")
+
+    def test_precommit_recovery_retains_editable_draft(self):
+        job,_=self.preparing();self.at+=timedelta(minutes=2)
+        self.service.recover()
+        self.assertEqual(self.service.item(job["candidate_id"])["state"],"failed")
+        item=self.service.item(job["candidate_id"])
+        self.assertEqual(item["draft"],job["approval"]["text"])
+
+    def test_schedule_uses_beijing_three_slots_and_no_catchup_burst(self):
+        self.assertEqual(next_slot(datetime(2026,12,10,5,59,tzinfo=BEIJING)),"2026-12-10T06:00:00+08:00")
+        self.assertEqual(next_slot(datetime(2026,12,10,18,tzinfo=BEIJING)),"2026-12-11T06:00:00+08:00")
+        self.service.configure(False);self.at+=timedelta(days=1)
+        self.assertIsNone(self.service.collect("scheduled"))
+        self.service.configure(True)
+        self.assertIsNone(self.service.collect("scheduled"))
+        self.at=self.at.replace(hour=18,minute=1)
+        self.service.collect("scheduled");self.service.collect("scheduled")
+        self.assertEqual([kind for kind,_ in self.launches],["collect"])
+
+    def test_queue_worker_reuses_space_and_spaces_actual_sends(self):
+        for n in range(3):
+            self.enqueue(self.add(str(1234567+n)))
+        with self.service.transaction() as db:
+            runner=self.service.get(db,"runner")
+        calls=[];sends=[]
+        def browser(request,method,**kwargs):
+            calls.append((method,request["workspace_file"]))
+            if method=="finishCommentSpace":return {"closed":True}
+            control=request["authorize_submission"]
+            self.assertTrue(self.service.permit(control["job_id"],control["token"],request["approval"]["digest"])["allowed"])
+            with self.service.transaction() as db:
+                job=self.service.get(db,control["job_id"],"jobs")
+            sends.append(self.at)
+            return self.receipt(job)
+        def wait(seconds):self.at+=timedelta(seconds=seconds)
+        queue(self.service,runner["id"],browser=browser,wait=wait)
+        self.assertEqual(len(sends),3)
+        self.assertEqual({int((b-a).total_seconds()) for a,b in zip(sends,sends[1:])},{45})
+        self.assertEqual(len({path for _,path in calls}),1)
+        self.assertEqual(sum(m=="finishCommentSpace" for m,_ in calls),1)
+        self.assertEqual(self.service.status()["counts"]["sent"],3)
+
+    def test_collection_worker_drafts_without_sending(self):
+        task=self.service.collect()["collection"];calls=[]
+        def browser(request,method,**kwargs):
+            calls.append(method)
+            return {"accounts":{"x":self.owner},"posts":[self.candidate()]} if method=="collectComments" else {"closed":True}
+        def drafter(raw,**kwargs):return {"status":"ready","items":[self.candidate()]}
+        collect(self.service,task["id"],browser=browser,drafter=drafter,preferences_loader=lambda **kw:{"preferences":{},"warnings":[]})
+        self.assertEqual(calls,["collectComments","finishCommentSpace"])
+        self.assertEqual(self.service.status()["counts"]["pending"],1)
+        self.assertEqual(self.service.status()["counts"]["queued"],0)
+
+
+class CommentApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.service=Comments(Path(self.temp.name),launcher=lambda *a:9999)
+        self.server=ThreadingHTTPServer(("127.0.0.1",0),PreviewHandler)
+        self.server.comments=self.service
+        self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
+        self.port=self.server.server_port
+
+    def tearDown(self):
+        self.server.shutdown();self.server.server_close();self.thread.join()
+        self.service.close();self.temp.cleanup()
+
+    def request(self,method,path,payload=None,headers=None):
+        connection=http.client.HTTPConnection("127.0.0.1",self.port)
+        body=json.dumps(payload,ensure_ascii=False).encode() if payload is not None else None
+        connection.request(method,path,body,headers or {})
+        response=connection.getresponse()
+        result=response.status,dict(response.getheaders()),response.read()
+        connection.close()
+        return result
+
+    def headers(self):
+        return {"Origin":f"http://127.0.0.1:{self.port}","Content-Type":"application/json","X-X-Picks-Action":"comments"}
+
+    def test_private_origin_header_and_no_cache(self):
+        status,headers,_=self.request("GET","/api/comments/status")
+        self.assertEqual(status,200);self.assertEqual(headers["Cache-Control"],"no-store")
+        self.assertEqual(self.request("GET","/api/comments/status",headers={"Origin":"https://evil.example"})[0],403)
+        self.assertEqual(self.request("POST","/api/comments",{"action":"collect"})[0],403)
+        self.assertEqual(self.request("POST","/api/comments",{"action":"collect"},self.headers())[0],202)
+
+    def test_strict_request_shapes_and_no_internal_permit_route(self):
+        for path in ("/api/comments/items?view=queue&view=sent","/api/comments/items?view=secret","/api/comments/status?x=1"):
+            self.assertEqual(self.request("GET",path)[0],400)
+        self.assertEqual(self.request("POST","/api/comments",{"action":"submit","text":"bypass"},self.headers())[0],400)
+        self.assertEqual(self.request("POST","/api/comments",{"action":"settings","enabled":False,"auto_send":True},self.headers())[0],400)
+        self.assertEqual(self.request("POST","/api/comments/items",{},self.headers())[0],405)
+        self.assertEqual(self.request("HEAD","/api/comments/status")[0],405)
+
+
+if __name__=="__main__":
+    unittest.main()

@@ -457,11 +457,11 @@ export function mountAnalytics({button,inform=()=>{},href=()=>location.href,fetc
   }
   const toggle=()=>setOpen(!open,true);
   const outside=event=>{if(open&&!panel.contains(event.target)&&!button.contains(event.target))setOpen(false)};
-  const escape=event=>{if(open&&event.key==='Escape'){event.preventDefault();setOpen(false,true)}};
+  const escape=event=>{if(event.defaultPrevented||event.isComposing||event.keyCode===229||document.fullscreenElement)return;const dialog=event.target?.closest?.('[role="dialog"]');if(dialog&&dialog!==panel)return;if(open&&event.key==='Escape'){event.preventDefault();setOpen(false,true)}};
   const visibility=()=>{if(!document.hidden&&(open||busy()))refresh();else clearTimeout(timer)};
   button.setAttribute('aria-controls','analytics-panel');button.setAttribute('aria-expanded','false');button.classList.add('analytics-open');
-  button.addEventListener('click',toggle);document.addEventListener('pointerdown',outside);document.addEventListener('keydown',escape);document.addEventListener('visibilitychange',visibility);
+  button.addEventListener('click',toggle);document.addEventListener('pointerdown',outside);document.addEventListener('click',outside);document.addEventListener('keydown',escape);document.addEventListener('visibilitychange',visibility);
   if(new URL(href()).hash==='#analytics')setOpen(true);
   return {open:()=>setOpen(true),close:()=>setOpen(false,true),refresh,selectReport,
-    destroy(){destroyed=true;clearTimeout(timer);requestRevision++;reportAbort?.abort();for(const controller of aborters)controller.abort();button.removeEventListener('click',toggle);document.removeEventListener('pointerdown',outside);document.removeEventListener('keydown',escape);document.removeEventListener('visibilitychange',visibility);panel?.remove();button.setAttribute('aria-expanded','false')}};
+    destroy(){destroyed=true;clearTimeout(timer);requestRevision++;reportAbort?.abort();for(const controller of aborters)controller.abort();button.removeEventListener('click',toggle);document.removeEventListener('pointerdown',outside);document.removeEventListener('click',outside);document.removeEventListener('keydown',escape);document.removeEventListener('visibilitychange',visibility);panel?.remove();button.setAttribute('aria-expanded','false')}};
 }
