@@ -381,25 +381,15 @@ button svg, a svg, summary svg, .section-title svg, .body-head svg { display: bl
 .queue-tools { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .history-status { display: flex; align-items: center; gap: 8px; padding: 0 3px 12px; color: var(--quiet); font-size: 11px; line-height: 1.5; }
 .history-status button { padding: 3px; flex: none; background: transparent; border: 0; color: var(--accent); font-size: inherit; }
-.publication-summary { margin: 0 0 16px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: #151518; }
-.publication-summary > h3 { color: var(--accent); font-size: 12px; font-weight: 600; margin: 0 0 9px; }
-.publication-receipt + .publication-receipt { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 8px; }
-.receipt-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; font-size: 12px; line-height: 1.8; }
-.receipt-head strong { font-size: inherit; font-weight: 600; }
-.receipt-state { color: var(--quiet); }
-.publication-receipt[data-state=published] .receipt-state { color: #add3b1; }
-.publication-receipt[data-state=error] .receipt-state, .publication-receipt[data-state=uncertain] .receipt-state { color: var(--danger); }
-.receipt-head time { margin-left: auto; color: var(--quiet); font-size: 11px; font-variant-numeric: tabular-nums; }
-.receipt-head a { color: var(--accent); white-space: nowrap; font-size: 11px; }
-.receipt-copy { margin-top: 3px; border: 0 !important; }
-.detail .receipt-copy summary { padding: 5px 0; color: var(--quiet); font-size: 11px; }
-.receipt-copy p { white-space: pre-wrap; line-height: 1.85; font-size: 12px; color: var(--muted); padding: 7px 0; }
-.receipt-manual { color: var(--quiet); font-size: 12px; line-height: 1.7; }
-.publication-summary > button { margin-top: 10px; }
+/* The publisher is the sole platform-status/receipt surface. */
+.publish-panel { margin: 14px 0 0; scroll-margin-block-start: 12px; }
+.publish-result-heading .receipt-time { margin-left: auto; color: var(--quiet); font-size: 11px; font-variant-numeric: tabular-nums; }
+.publish-history-note { margin: 7px 0; color: var(--quiet); font-size: 12px; line-height: 1.6; }
+.receipt-copy { margin-top: 5px; border: 0 !important; }
+.detail .receipt-copy summary { padding: 4px 0; color: var(--quiet); font-size: 11px; cursor: pointer; }
+.receipt-copy p { white-space: pre-wrap; line-height: 1.75; font-size: 12px; color: var(--muted); padding: 5px 0; }
 @media (max-width: 480px) {
-  .receipt-head { gap: 3px 8px; }
-  .receipt-head time { flex-basis: 100%; order: 3; }
-  .receipt-head a { margin-left: auto; }
+  .publish-result-heading .receipt-time { font-size: 10px; }
 }
 @media (pointer: coarse) {
   .collection-switch button { min-height: 36px; padding-inline: 12px; }

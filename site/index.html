@@ -6,11 +6,11 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=27">
+  <link rel="stylesheet" href="style.css?v=28">
   <link rel="stylesheet" href="analytics.css?v=3">
   <link rel="stylesheet" href="comments.css?v=3">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=36"></script>
+  <script type="module" src="app.js?v=37"></script>
   <script type="module" src="regenerate.js?v=2"></script>
 </head>
 <body>
@@ -156,29 +156,6 @@
         <button class="copy secondary" type="button"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg><span class="copy-label">复制文案</span></button>
         <a class="detail-source" target="_blank" rel="noopener noreferrer" hidden></a>
       </div>
-      <section class="publication-summary" hidden aria-label="发送记录"></section>
-      <section class="publish-panel" hidden aria-label="发布到平台">
-        <div class="publish-heading"><h3>发布</h3><span class="publish-media"></span><button class="publish-close secondary" type="button" aria-label="收起发布面板" title="收起">×</button></div>
-        <div class="publish-selection" role="group" aria-label="选择发布平台"></div>
-        <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案"></div><div class="publish-edit-tools"><label class="publish-sync" title="同步编辑其他未发布平台的对应字段"><input type="checkbox" checked aria-label="同步编辑"><span>同步编辑</span></label><button class="publish-copy secondary" type="button">复制</button></div></div>
-        <div class="publish-editors"></div>
-        <p class="publish-notice" role="status" aria-live="polite" hidden></p>
-        <div class="publish-results" aria-label="各平台发布状态" aria-live="polite" hidden></div>
-        <div class="publish-footer">
-          <button class="publish-submit primary" type="button">发布到 X 和小红书</button>
-          <button class="publish-prepare secondary" type="button">仅备稿</button>
-          <button class="publish-cancel secondary" type="button" hidden>取消剩余任务</button>
-          <button class="publish-check secondary" type="button" hidden>检查进度</button>
-          <a class="publish-local" hidden>打开本机版 ↗</a>
-        </div>
-        <div class="publish-legacy" hidden>
-          <a class="compose secondary" target="_blank" rel="noopener noreferrer"><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
-        <button class="share-file secondary" type="button" hidden><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></button>
-        <button class="cancel-share secondary" type="button" hidden>取消准备</button>
-        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
-          <p class="handoff" role="status"></p>
-        </div>
-      </section>
       <div class="review-content">
         <div class="media-block">
           <div class="media-view" hidden></div>
@@ -225,6 +202,29 @@
           </aside>
         </div>
       </div>
+      <section class="publish-panel" hidden aria-label="发布到平台">
+        <div class="publish-heading"><h3>发布管理</h3><span class="publish-media"></span><button class="publish-close secondary" type="button" aria-label="收起发布面板" title="收起">×</button></div>
+        <p class="publish-history-note" hidden></p>
+        <div class="publish-selection" role="group" aria-label="选择发布平台"></div>
+        <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案"></div><div class="publish-edit-tools"><label class="publish-sync" title="同步编辑其他未发布平台的对应字段"><input type="checkbox" checked aria-label="同步编辑"><span>同步编辑</span></label><button class="publish-copy secondary" type="button">复制</button></div></div>
+        <div class="publish-editors"></div>
+        <p class="publish-notice" role="status" aria-live="polite" hidden></p>
+        <div class="publish-results" aria-label="各平台发布状态" aria-live="polite" hidden></div>
+        <div class="publish-footer">
+          <button class="publish-submit primary" type="button">发布到 X 和小红书</button>
+          <button class="publish-prepare secondary" type="button">仅备稿</button>
+          <button class="publish-cancel secondary" type="button" hidden>取消剩余任务</button>
+          <button class="publish-check secondary" type="button" hidden>检查进度</button>
+          <a class="publish-local" hidden>打开本机版 ↗</a>
+        </div>
+        <div class="publish-legacy" hidden>
+          <a class="compose secondary" target="_blank" rel="noopener noreferrer"><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+        <button class="share-file secondary" type="button" hidden><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></button>
+        <button class="cancel-share secondary" type="button" hidden>取消准备</button>
+        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+          <p class="handoff" role="status"></p>
+        </div>
+      </section>
     </article>
   </template>
 </body>

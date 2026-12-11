@@ -350,3 +350,17 @@ test('link cleanup keeps verified prompts, author names, GitHub and lookalike ho
   assert.equal(p.withoutSourceLinks('介绍\n\n'+literal+'\n\nhttps://x.com/a/status/2',{generation_prompt:{text:literal}}),'介绍\n\n'+literal);
   assert.equal(p.withoutSourceLinks('新稿\n原帖：https://t.co/example'),'新稿');
 });
+
+
+test('compact publication label counts distinct targeted and recorded platforms',async t=>{
+  const {publisher:p}=await harness(t);
+  const record={publish_targets:['x','xhs','douyin','kuaishou','bilibili','channels'],platforms:{xhs:{state:'published'}}};
+  const reports={x:{state:'uncertain'},xhs:{state:'published'},douyin:{state:'error'},kuaishou:{state:'uncertain'},bilibili:{state:'user_editing'},channels:{state:'user_editing'}};
+  assert.equal(p.publicationSummaryLabel(record,reports),'部分发送 · 1/6');
+  assert.equal(p.publicationSummaryLabel(record,{...reports,douyin:{state:'published'}}),'部分发送 · 2/6');
+  assert.equal(p.publicationSummaryLabel(record,reports,true),'处理中 · 1/6');
+  assert.equal(p.publicationSummaryLabel({publish_targets:['x']},{x:{state:'uncertain'}}),'待核对 · 0/1');
+  assert.equal(p.publicationSummaryLabel({publish_targets:['x']},{x:{state:'published'}}),'已发送 · 1/1');
+  assert.equal(p.publicationSummaryLabel({manual:true}), '手动标记已发');
+  assert.equal(p.publicationSummaryLabel(null),'发布');
+});

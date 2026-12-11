@@ -1,4 +1,4 @@
-import {publicationFor, ingestPublicationReport, subscribePublications} from './publication-history.js?v=2';
+import {publicationFor, ingestPublicationReport, subscribePublications, safePublicationURL} from './publication-history.js?v=2';
 
 const localHost = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
 const endpoint = new URL('/api/publish', localHost ? location.origin : 'http://127.0.0.1:18741');
@@ -7,6 +7,23 @@ const names = {x: 'X', xhs: '小红书', douyin: '抖音', kuaishou: '快手', b
 const platforms = Object.keys(names);
 const running = new Set(['queued', 'running']);
 const platformBusy = new Set(['queued', 'preparing', 'publishing']);
+const receiptDate = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
+function receiptTime(value) {
+  return Number.isFinite(value) && value > 0 ? receiptDate.format(new Date(value * 1000)) : '时间未记录';
+}
+export function publicationSummaryLabel(record, reports={}, busy=false, job=null) {
+  const keys = new Set([...(record?.publish_targets || []), ...Object.keys(reports)]);
+  const targets = [...keys].filter(key => platforms.includes(key));
+  const sent = targets.filter(key => reports[key]?.state === 'published' || record?.platforms?.[key]?.state === 'published').length;
+  const suffix = targets.length ? ' · ' + sent + '/' + targets.length : '';
+  if (busy) return '处理中' + suffix;
+  if (sent) return (sent === targets.length ? '已发送' : '部分发送') + suffix;
+  if (record?.manual) return '手动标记已发';
+  if (Object.values(reports).some(value => value.state === 'uncertain')) return '待核对' + suffix;
+  if (Object.values(reports).some(value => ['error','login','user_editing','blocked'].includes(value.state))) return '待处理' + suffix;
+  if (job?.state === 'ready' || Object.values(reports).some(value => value.state === 'ready')) return '继续发布';
+  return job || targets.length ? '发布结果' + suffix : '发布';
+}
 const stateNames = {queued: '等待中', preparing: '准备素材', ready: '草稿就绪', publishing: '发布中',
   published: '已发布', login: '需要登录', user_editing: '草稿待处理', blocked: '等待继续', error: '未完成',
   uncertain: '需要核对', cancelled: '已取消'};
@@ -201,15 +218,6 @@ function makeModel(entry, edition) {
   return model;
 }
 function setText(node, value) { if (node.textContent !== value) node.textContent = value; }
-function safeURL(value) {
-  try {
-    const url = new URL(value);
-    const hosts = ['x.com','www.x.com','twitter.com','www.xiaohongshu.com','creator.xiaohongshu.com',
-      'www.douyin.com','creator.douyin.com','v.douyin.com','www.kuaishou.com','cp.kuaishou.com',
-      'www.bilibili.com','member.bilibili.com','b23.tv','channels.weixin.qq.com','weixin.qq.com','mp.weixin.qq.com'];
-    return url.protocol === 'https:' && !url.username && !url.password && !url.port && hosts.includes(url.hostname) ? url.href : null;
-  } catch { return null; }
-}
 function draw(model) {
   if (!model.customSelection) model.selected = retryDefaults(model) ?? model.selected;
   // Read-only editors for a published platform show its actual sent copy, including across editions.
@@ -482,7 +490,10 @@ function platformRow(platform) {
   name.textContent = names[platform];
   const status = document.createElement('span');
   status.className = 'publish-result-state';
-  heading.append(name, status);
+  const time = document.createElement('time');
+  time.className = 'receipt-time';
+  time.hidden = true;
+  heading.append(name, status, time);
   const message = document.createElement('p');
   const controls = document.createElement('div');
   controls.className = 'publish-result-controls';
@@ -499,8 +510,15 @@ function platformRow(platform) {
   link.rel = 'noopener noreferrer';
   link.textContent = '查看帖子 ↗';
   controls.append(open, retry, link);
-  row.append(heading, message, controls);
-  return {row, status, message, open, retry, link};
+  const receipt = document.createElement('details');
+  receipt.className = 'receipt-copy';
+  receipt.hidden = true;
+  const summary = document.createElement('summary');
+  summary.textContent = '发送文案';
+  const sentCopy = document.createElement('p');
+  receipt.append(summary, sentCopy);
+  row.append(heading, message, controls, receipt);
+  return {row, status, message, open, retry, link, time, receipt, sentCopy};
 }
 function buildPlatformEditors(panel) {
   const selection = panel.querySelector('.publish-selection');
@@ -563,6 +581,7 @@ export function mountPublisher(detail, entry, options) {
   const panel = query('.publish-panel');
   const notice = query('.publish-notice');
   const results = query('.publish-results');
+  const historyNote = query('.publish-history-note');
   const main = query('.publish-submit');
   const prepare = query('.publish-prepare');
   const cancel = query('.publish-cancel');
@@ -593,7 +612,24 @@ export function mountPublisher(detail, entry, options) {
     const hasUncertain = (model.selected.length ? model.selected : platforms).some(key => platformReport(model, key)?.state === 'uncertain');
     const archived = Boolean(options.history);
     const missingContext = archived && (history?.context_available === false || history?.media_available === false);
-    setText(label, busy ? '处理进度' : model.job?.state === 'ready' ? '继续发布' : model.job || history?.has_success ? '发布结果' : '发布');
+    const reports = allReports(model);
+    // A receipt-only archive has no safe way to reconstruct publishable copy.
+    // Keep its recorded statuses and sent text accessible without new actions.
+    const receiptOnly = archived && history?.context_available === false;
+    const actionableReports = {...reports};
+    for (const [key, report] of Object.entries(history?.platforms || {})) {
+      if (platforms.includes(key) && !reports[key]) reports[key] = report;
+    }
+    setText(label, publicationSummaryLabel(history, reports, busy, model.job));
+    const historyMessage = [
+      history?.manual && !history.has_success ? '手动标记已发送 · ' + receiptTime(history.manual_at) : '',
+      receiptOnly ? '原选题内容未保存，已保留发送回执。' : '',
+    ].filter(Boolean).join(' · ');
+    setText(historyNote, historyMessage);
+    historyNote.hidden = !historyMessage;
+    for (const selector of ['.publish-selection','.publish-edit-head','.publish-editors','.publish-footer']) {
+      query(selector).hidden = receiptOnly;
+    }
     opener.dataset.state = busy ? 'running' : model.job?.state || 'idle';
     for (const target of detail.querySelectorAll('.publish-target')) {
       const key = target.dataset.platform;
@@ -630,36 +666,50 @@ export function mountPublisher(detail, entry, options) {
     check.hidden = !model.disconnected && !model.recover && model.job?.workspace?.state !== 'cleanup_pending';
     check.disabled = model.pending || model.loading;
     local.hidden = !model.disconnected || localHost;
-    legacy.hidden = !model.disconnected;
+    legacy.hidden = receiptOnly || !model.disconnected;
     copyButton.disabled = !usablePart(model.copy?.[tab], tab);
-    main.disabled = locked || unavailable || missingContext || Boolean(invalid) || !selected.length;
+    main.disabled = receiptOnly || locked || unavailable || missingContext || Boolean(invalid) || !selected.length;
     main.textContent = model.pending ? '正在提交…' : busy ? '正在处理…' : allDone ? '已发布'
       : !selected.length ? (hasUncertain ? '请先核对平台结果' : '请选择发布平台')
       : selected.length > 2 ? '发布到 ' + selected.length + ' 个平台' : '发布到 ' + selected.map(key => names[key]).join(' 和 ');
     main.setAttribute('aria-label', main.textContent + (selected.length > 2 ? '：' + selected.map(key => names[key]).join('、') : ''));
-    prepare.disabled = locked || unavailable || missingContext || Boolean(invalid) || !selected.length;
+    prepare.disabled = receiptOnly || locked || unavailable || missingContext || Boolean(invalid) || !selected.length;
     prepare.hidden = !selected.length;
     cancel.hidden = !busy || !Object.values(model.job?.platforms || {}).some(report => platformBusy.has(report.state));
     cancel.disabled = model.pending || !model.job?.id;
-    results.hidden = !Object.keys(allReports(model)).length;
+    results.hidden = !Object.keys(reports).length;
     for (const [key, row] of Object.entries(rows)) {
-      const report = platformReport(model, key);
+      const report = reports[key];
       row.row.hidden = !report;
       if (!report) continue;
       row.row.dataset.state = report.state;
       setText(row.status, stateNames[report.state] || '待核对');
       setText(row.message, report.message || '');
       row.message.hidden = !row.message.textContent;
-      row.retry.hidden = !report.can_retry || ['published', 'uncertain'].includes(report.state);
+      row.retry.hidden = receiptOnly || !actionableReports[key] || !report.can_retry || ['published', 'uncertain'].includes(report.state);
       row.retry.disabled = locked || unavailable || missingContext;
       const retryVerb = report.state === 'blocked' ? '继续' : '重试';
       setText(row.retry, report.intent === 'prepare' ? retryVerb + '备稿' : report.intent === 'publish' ? retryVerb + '发布' : retryVerb);
-      row.open.hidden = !['ready', 'login', 'user_editing', 'uncertain'].includes(report.state);
+      row.open.hidden = receiptOnly || !actionableReports[key] || !['ready', 'login', 'user_editing', 'uncertain'].includes(report.state);
       row.open.disabled = model.pending || busy;
       setText(row.open, report.state === 'login' ? '去登录' : report.state === 'uncertain' ? '去核对' : '在平台查看');
-      const url = safeURL(report.url);
+      const url = safePublicationURL(report.url);
       row.link.hidden = report.state !== 'published' || !url;
       if (url) row.link.href = url;
+      const published = report.state === 'published';
+      row.time.hidden = !published;
+      if (published) {
+        setText(row.time, receiptTime(report.published_at));
+        if (Number.isFinite(report.published_at) && report.published_at > 0)
+          row.time.dateTime = new Date(report.published_at * 1000).toISOString();
+        else row.time.removeAttribute('datetime');
+      }
+      const sent = published && report.copy;
+      const content = sent && [sent.title, sent.body,
+        Array.isArray(sent.tags) ? sent.tags.map(tag => '#' + String(tag).replace(/^#/, '')).join(' ') : '']
+        .filter(Boolean).join('\n\n');
+      row.receipt.hidden = !content;
+      if (content) setText(row.sentCopy, content);
     }
   }};
   model.views.add(view);
@@ -681,12 +731,20 @@ export function mountPublisher(detail, entry, options) {
     panelEffect?.cancel();
     panel.hidden = !open;
     opener.setAttribute('aria-expanded', String(open));
-    if (!open) { opener.focus({preventScroll: true}); return; }
+    if (!open) { opener.focus({preventScroll: true}); opener.scrollIntoView({block:'nearest',inline:'nearest',behavior:reducedMotion.matches?'instant':'smooth'}); return; }
     if (!reducedMotion.matches) {
       const style = getComputedStyle(document.documentElement);
       panelEffect = panel.animate([{opacity: .7, transform: 'translateY(-4px)'}, {opacity: 1, transform: 'none'}],
         {duration: parseFloat(style.getPropertyValue('--motion-fast')) || 145,
          easing: style.getPropertyValue('--ease-out').trim() || 'ease-out'});
+    }
+    // The detail pane is the only scrolling surface. Wait until the new
+    // panel participates in layout before positioning it.
+    panel.scrollIntoView({block:'start',inline:'nearest',behavior:reducedMotion.matches?'instant':'smooth'});
+    const history = publicationFor(model.entry.id);
+    if (options.history && history?.context_available === false) {
+      view.render();
+      return;
     }
     beginSelection(model);
     view.render();

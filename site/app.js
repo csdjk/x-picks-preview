@@ -1,12 +1,12 @@
 import {mountComments} from "./comments.js?v=5";
 import {mountAnalytics} from "./analytics.js?v=4";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
-import {mountPublisher, withoutSourceLinks} from "./publisher.js?v=7";
+import {mountPublisher, withoutSourceLinks} from "./publisher.js?v=8";
 import {mountXImport, mountAttachments} from "./x-import.js?v=2";
 import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=2";
 import {mountGenerationPrompt} from "./generation-prompt.js?v=1";
 import {publications, publicationFor, refreshPublications, subscribePublications,
-  rememberManualPublication, forgetManualPublication, historyEntry, historyConnection, safePublicationURL} from "./publication-history.js?v=2";
+  rememberManualPublication, forgetManualPublication, historyEntry, historyConnection} from "./publication-history.js?v=2";
 
 const scopeLabels = {game: '游戏与开发', ai: 'AI', github: 'GitHub'};
 const mediaLabels = {image: '图片', video: '视频', gif: 'GIF', text: '纯文本'};
@@ -283,101 +283,6 @@ function changeCollection(next) {
   get('state-filter').value = 'all';
   render();
   if (next === 'sent') refreshPublications();
-}
-
-function publicationTime(value) {
-  if (!Number.isFinite(value) || value <= 0) return '时间未记录';
-  const date = new Date(value * 1000);
-  return dateFormatter.format(date) + ' ' + clockFormatter.format(date);
-}
-
-function renderPublicationSummary(detail, entry) {
-  const panel = detail.querySelector('.publication-summary');
-  if (!panel) return;
-  const record = publicationFor(entry.id);
-  panel.hidden = !(record?.has_success || record?.manual);
-  if (panel.hidden) return;
-  const signature = collection + JSON.stringify(record);
-  if (panel.dataset.record === signature) return;
-  const expanded = new Set([...panel.querySelectorAll('details[open]')].map(node => node.dataset.platform));
-  panel.dataset.record = signature;
-  const title = document.createElement('h3');
-  title.textContent = record.has_success ? (record.completed ? '已发送' : '部分发送') : '手动标记已发送';
-  const fragment = document.createDocumentFragment();
-  fragment.append(title);
-  const names = new Set([...(record.publish_targets || []),
-    ...Object.keys(record.platforms || {}).filter(key => record.platforms[key].state === 'published')]);
-  const labels = {queued: '等待中', preparing: '准备素材', ready: '草稿就绪', publishing: '发布中',
-    published: '已发送', error: '失败', uncertain: '待核对', login: '需登录', cancelled: '已取消', user_editing: '等待处理'};
-  for (const name of names) {
-    if (!platformNames[name]) continue;
-    const result = record.platforms?.[name] || {};
-    const row = document.createElement('div');
-    row.className = 'publication-receipt';
-    row.dataset.state = result.state || 'queued';
-    const head = document.createElement('div');
-    head.className = 'receipt-head';
-    const label = document.createElement('strong');
-    label.textContent = platformNames[name];
-    const state = document.createElement('span');
-    state.className = 'receipt-state';
-    state.textContent = labels[result.state] || '待发送';
-    head.append(label, state);
-    if (result.state === 'published') {
-      const time = document.createElement('time');
-      time.textContent = publicationTime(result.published_at);
-      if (Number.isFinite(result.published_at) && result.published_at > 0) time.dateTime = new Date(result.published_at * 1000).toISOString();
-      head.append(time);
-      const url = safePublicationURL(result.url);
-      if (url) {
-        const link = document.createElement('a');
-        link.href = url;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.textContent = '查看帖子 ↗';
-        head.append(link);
-      }
-    }
-    row.append(head);
-    const copy = result.copy;
-    if (result.state === 'published' && copy && (copy.body || copy.title)) {
-      const disclosure = document.createElement('details');
-      disclosure.className = 'receipt-copy';
-      disclosure.dataset.platform = name;
-      disclosure.open = expanded.has(name);
-      const summary = document.createElement('summary');
-      summary.textContent = '发送文案';
-      const text = document.createElement('p');
-      text.textContent = [copy.title, copy.body, Array.isArray(copy.tags) ? copy.tags.map(tag => '#' + String(tag).replace(/^#/, '')).join(' ') : ''].filter(Boolean).join('\n\n');
-      disclosure.append(summary, text);
-      row.append(disclosure);
-    }
-    fragment.append(row);
-  }
-  if (record.manual && !record.has_success) {
-    const time = document.createElement('p');
-    time.className = 'receipt-manual';
-    time.textContent = publicationTime(record.manual_at);
-    fragment.append(time);
-  }
-  if (record.context_available === false) {
-    const missing = document.createElement('p');
-    missing.className = 'receipt-manual';
-    missing.textContent = '原选题内容未保存，已保留发送回执。';
-    fragment.append(missing);
-  }
-  if (collection !== 'sent' && record.completed) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'secondary';
-    button.textContent = '查看已发送';
-    button.addEventListener('click', () => {
-      changeCollection('sent');
-      if (visible.some(item => item.id === entry.id)) openEntry(entry.id);
-    });
-    fragment.append(button);
-  }
-  panel.replaceChildren(fragment);
 }
 
 function postingBody(entry) {
@@ -958,7 +863,6 @@ function renderPreview(entry, direction = 0) {
   }
   area.hidden = false;
   if (shownId === entry.id && shownEntry === entry) {
-    renderPublicationSummary(area, entry);
     updateActions(area, entry);
     return;
   }
@@ -1032,13 +936,12 @@ function renderPreview(entry, direction = 0) {
   const postFile = postAttachment(entry);
   configureCompose(detail, entry, postFile, context);
   mountPublisher(detail, entry, {...context, markSource: markDraftSource, inform, copyBody});
-  renderPublicationSummary(detail, entry);
   query('.owner-tools').hidden = collection === 'sent' || !entries.includes(entry);
   if (context.imported) {
     query('.votes').hidden = true;
     query('.publish-local').href = 'http://127.0.0.1:18741/?import=' + xImports.jobFor(entry).id;
     mountAttachments(detail, entry);
-  } else if (publicationFor(entry.id)?.context_available === false && !entries.includes(entry)) query('.publish-open').hidden = true;
+  }
   if (entry.media && postFile) {
     const attachment = entry.media;
     const view = query('.media-view');
