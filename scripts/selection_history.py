@@ -17,8 +17,12 @@ from functools import lru_cache
 from pathlib import Path
 from zipfile import ZipFile
 
-from batch import BEIJING, MAX_SITE_BYTES, digest, require, timestamp, validate_archive, validate_manifest
+from batch import BEIJING, digest, require, timestamp, validate_archive, validate_manifest
 
+# The archive limit covers media and its manifest only. Reserve a bounded
+# amount for the site shell and compact history index without raising that
+# limit or dropping content from a verified edition.
+MAX_PUBLIC_SITE_BYTES = 950_000_000
 RETENTION_DAYS = 5
 HISTORY_LABEL = "x-picks-history-v1"
 MEDIA_TAG = "x-picks-history-media-v1"
@@ -289,7 +293,7 @@ def write_public_index(site, rows, *, current_edition, now=None):
     (site / "data/history.json").write_text(
         json.dumps(result, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     size = sum(path.stat().st_size for path in site.rglob("*") if path.is_file())
-    require(size <= MAX_SITE_BYTES, "当前素材与五天历史清单合计超出站点容量，请缩减本批素材后重试")
+    require(size <= MAX_PUBLIC_SITE_BYTES, "当前素材与五天历史清单合计超出站点容量，请缩减本批素材后重试")
     return result
 
 

@@ -140,10 +140,37 @@ class SelectionHistoryTests(unittest.TestCase):
         self.assertEqual(result["entries"][0]["media_base"], MEDIA_BASE)
         self.assertFalse((site / "media").exists())
         self.assertEqual(json.loads((site / result["entries"][0]["manifest_url"]).read_text(encoding="utf-8")), batch)
-        with patch("selection_history.MAX_SITE_BYTES", 1):
+        with patch("selection_history.MAX_PUBLIC_SITE_BYTES", 1):
             with self.assertRaises(ValueError):
                 write_public_index(site, [(batch, digest(archive), "scheduled")],
                                    current_edition=batch["updated_at"], now=NOW)
+
+    def test_site_budget_reserves_bounded_overhead_without_increasing_archive_limit(self):
+        from batch import MAX_SITE_BYTES
+        from selection_history import MAX_PUBLIC_SITE_BYTES
+        self.assertEqual(MAX_SITE_BYTES, 900 * 1024 ** 2)
+        self.assertGreater(MAX_PUBLIC_SITE_BYTES, MAX_SITE_BYTES)
+        self.assertLess(MAX_PUBLIC_SITE_BYTES, 1_000_000_000)
+        archive, batch, _ = package(self.root, NOW)
+        site = self.root / "site-budget"
+        site.mkdir()
+        # Model a full archive plus the shell and history index without
+        # allocating a large video fixture.
+        original_stat = Path.stat
+        class Sized:
+            def __init__(self, stat, size):
+                self.stat, self.st_size = stat, size
+            def __getattr__(self, key):
+                return getattr(self.stat, key)
+        payload = site / "large-media-fixture"
+        payload.write_bytes(b"fixture")
+        def sized_stat(path, *args, **kwargs):
+            stat = original_stat(path, *args, **kwargs)
+            return Sized(stat, MAX_SITE_BYTES) if path == payload else stat
+        with patch.object(Path, "stat", sized_stat):
+            index = write_public_index(site, [(batch, digest(archive), "scheduled")],
+                                       current_edition=batch["updated_at"], now=NOW)
+        self.assertEqual(len(index["entries"]), 1)
 
 
 class ReleaseHistoryTests(unittest.TestCase):
