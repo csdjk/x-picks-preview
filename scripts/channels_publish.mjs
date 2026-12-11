@@ -20,6 +20,8 @@ export const CHANNELS_SELECTORS = Object.freeze({
   coverFile:'[data-xpicks-channels-cover-file="true"]',
   coverConfirm:'[data-xpicks-channels-cover-confirm="true"]',
   coverDirect:'[data-xpicks-channels-cover-direct="true"]',
+  repostSource:'[data-xpicks-channels-repost-source="true"]',
+  repostConfirm:'[data-xpicks-channels-repost-confirm="true"]',
 });
 const clean=value=>String(value??'').replace(/\r\n?/g,'\n').replace(/\u00a0/g,' ').replace(/[ \t]+\n/g,'\n').trim();
 const hash=value=>crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -195,6 +197,17 @@ function channelsDOM(request={mode:'inspect'}) {
   };
   const coverDialogs=dialogs.filter(el=>/编辑分享卡片|编辑视频号动态封面|编辑动态封面|编辑个人主页卡片|编辑封面/.test(dialogOwnText(el)));
   const cropDialogs=dialogs.filter(el=>/裁剪封面图|裁剪封面|裁剪图片/.test(dialogOwnText(el)));
+  const repostDialogs=dialogs.filter(el=>el.matches('.weui-desktop-dialog')
+    &&ownText(el.querySelector('.weui-desktop-dialog__title'))==='添加转载来源');
+  const repostDialog=dialogs.length===1&&repostDialogs.length===1?repostDialogs[0]:null;
+  const sourceInputs=repostDialog?[...repostDialog.querySelectorAll('textarea.repost-textarea[placeholder="在此处填写转载来源，例如视频链接或账号名等"][maxlength="500"]')].filter(visible):[];
+  const sourceInput=sourceInputs.length===1?sourceInputs[0]:null;
+  const sourceButtons=repostDialog?[...repostDialog.querySelectorAll('button')].filter(el=>visible(el)&&ownText(el)==='完成'): [];
+  const sourceButton=sourceButtons.length===1?sourceButtons[0]:null;
+  const knownRepostDialog=!!sourceInput&&!!sourceButton&&!repostDialog.querySelector('a,input,select,[contenteditable],[role=checkbox]');
+  if(request.mode==='repostSource')return mark('repost-source',knownRepostDialog?sourceInput:null);
+  if(request.mode==='repostConfirm')return mark('repost-confirm',knownRepostDialog&&enabled(sourceButton)&&clean(sourceInput.value)===request.value?sourceButton:null);
+
   const coverSlots={
     landscape:one('div.horizon-cover-wrap,div.horizontal-cover-wrap'),
     portrait:one('div.vertical-cover-wrap'),
@@ -245,8 +258,17 @@ function channelsDOM(request={mode:'inspect'}) {
     .flatMap(el=>[...(el.files||[])].map(file=>({name:file.name,size:file.size,lastModified:file.lastModified}))):[];
   const currentCover=coverDialogs.length===1?coverDialogs[0]:null;
   const canvasState=coverCanvas(currentCover),coverFiles=uploadFiles(currentCover);
-  const coverSlot=currentCover?/分享卡片/.test(ownText(currentCover.querySelector('.weui-desktop-dialog__title')))?'landscape':
-    /个人主页卡片/.test(ownText(currentCover.querySelector('.weui-desktop-dialog__title')))?'portrait':'':'';
+  const coverTitle=ownText(currentCover?.querySelector('.weui-desktop-dialog__title'));
+  const combinedPortrait=!!coverSlots.portrait&&!coverSlots.landscape
+    &&ownText(coverSlots.portrait.querySelector('.cover-tips')).replace(/\s+/g,'')==='个人主页和分享卡片(3:4)';
+  // The combined 3:4 editor uses the generic title "编辑封面"; its two
+  // preview labels and sole portrait entry identify this native dialog.
+  const combinedEditor=combinedPortrait&&coverTitle==='编辑封面'
+    &&dialogOwnText(currentCover).includes('个人主页卡片预览')
+    &&dialogOwnText(currentCover).includes('分享卡片预览')
+    &&!!currentCover.querySelector('.single-cover-uploader-wrap input[type=file]');
+  const coverSlot=currentCover?combinedPortrait&&(/个人主页.*分享卡片|个人主页卡片/.test(coverTitle)||combinedEditor)?'portrait':
+    /分享卡片/.test(coverTitle)?'landscape':/个人主页卡片/.test(coverTitle)?'portrait':'':'';
   if(request.mode==='coverProof') {
     if(!canvasState?.completeFrame||cropDialogs.length||coverFiles.length>1)return null;
     const canvas=[...currentCover.querySelectorAll('canvas.cr-image')].find(el=>visible(el)
@@ -387,10 +409,12 @@ function channelsDOM(request={mode:'inspect'}) {
     &&form.contains(title)&&form.contains(editor)&&submit&&form.contains(submit)
     &&['封面预览','视频描述','短标题','定时发表','视频标注'].every(label=>formLabels.includes(label))
     &&formLabels.every(label=>knownLabels.includes(label))
-    &&coverSlots.landscape&&coverSlots.portrait&&form.contains(coverSlots.landscape)&&form.contains(coverSlots.portrait)
+    &&coverSlots.portrait&&form.contains(coverSlots.portrait)
+    &&(coverSlots.landscape&&form.contains(coverSlots.landscape)
+      ||combinedPortrait&&videos.length===1&&videos[0].videoWidth>0&&videos[0].videoHeight>videos[0].videoWidth)
     &&[...form.querySelectorAll('.post-with-mark-tag .mark-tag-select')].some(visible)
     &&[...form.querySelectorAll('.form-btns button')].some(el=>visible(el)&&ownText(el)==='保存草稿');
-  const composerVariant=knownForm?'desktop-video-20261210':'';
+  const composerVariant=knownForm?(combinedPortrait?'desktop-portrait-combined-20261211':'desktop-video-20261210'):'';
   if(knownForm&&!originals.length)original='not_requested';
   if(knownForm&&!visibilityNodes.length&&!audienceControls.length)visibility='platform_default';
   const nativeChoices=form?[...form.querySelectorAll('.position-display .location-name,.post-album-display .display-text,.link-display-wrap,.activity-display')]
@@ -401,8 +425,11 @@ function channelsDOM(request={mode:'inspect'}) {
   const selectedMark=one('.post-with-mark-tag .mark-tag-select > .select-display');
   const selectedMarkText=ownText(selectedMark);
   const contentLabel=selectedMark?(selectedMarkText==='选择视频标注'?'':selectedMarkText):labels.length===1?labels[0]:'';
-  const initialCoversReady=Object.values(covers).every(cover=>cover.loaded&&cover.signature
-    &&(!composerVariant||cover.signature.split('|').every(value=>{
+  // Native vertical video has a single combined 3:4 card; landscape video
+  // still requires both cards. Never infer this variant from a missing image.
+  const requiredCovers=composerVariant==='desktop-portrait-combined-20261211'?['portrait']:['landscape','portrait'];
+  const initialCoversReady=requiredCovers.every(slot=>covers[slot].loaded&&covers[slot].signature
+    &&(!composerVariant||covers[slot].signature.split('|').every(value=>{
       try {const url=new URL(value);return url.protocol==='https:'&&url.hostname==='finder.video.qq.com';}catch {return false;}
     })));
   const settings=controls.map(el=>[el.name||controlLabel(el),checked(el)])
@@ -415,7 +442,7 @@ function channelsDOM(request={mode:'inspect'}) {
   const receiptTitle=clean(receiptScope?.querySelector('.post-title,.title-text,.video-title')?.textContent);
   const receiptLink=receiptScope?[...receiptScope.querySelectorAll('a[href]')].find(el=>/^https:\/\/channels\.weixin\.qq\.com\//.test(el.href))?.href||'':'';
   const receiptSignature=success?JSON.stringify([location.href,successNodes.map(ownText),receiptTitle,receiptLink]):'';
-  const unknownDialogs=dialogs.filter(el=>!coverDialogs.includes(el)&&!cropDialogs.includes(el));
+  const unknownDialogs=dialogs.filter(el=>!coverDialogs.includes(el)&&!cropDialogs.includes(el)&&!(knownRepostDialog&&el===repostDialog));
   // Only a plain, standalone publish confirmation belongs to this click.
   // Terms, originality, scheduling and permission prompts always stay manual.
   let confirmButton=null;
@@ -436,13 +463,15 @@ function channelsDOM(request={mode:'inspect'}) {
     hasTitle:!!title,hasEditor:!!editor,title:clean(title?.value),text:readEditable(editor),
     token:document.documentElement.getAttribute('data-xpicks-channels-token')||'',
     mediaPresent,mediaReady,mediaSignature,fileNames:selectedFiles.map(f=>f.name),uploadBusy:busy,
-    contentLabel,original,schedule,visibility,composerVariant,nativeChoices,settingsSignature,covers,coverSignature:JSON.stringify(covers),
+    contentLabel,original,schedule,visibility,composerVariant,nativeChoices,settingsSignature,covers,requiredCovers,coverSignature:JSON.stringify(covers),
     coverSlots:Object.fromEntries(Object.entries(coverSlots).map(([name,el])=>[name,!!el])),
     coverOpen:coverDialogs.length>0,cropOpen:cropDialogs.length>0,
     coverDialogPreview:canvasState?{signature:canvasState.signature,loaded:canvasState.completeFrame,source:'',completeFrame:false}:
       coverDialogs.length===1?preview(coverDialogs[0]):{signature:'',loaded:false},
     coverCanvas:canvasState,coverUploadFiles:coverFiles,coverSlot,initialCoversReady,
     coverRecommendationOpen:recommendations.length>0,coverRecommendationSlot:recommendationSlot,
+    repostSourceOpen:knownRepostDialog,repostSourceValue:knownRepostDialog?clean(sourceInput.value):'',
+    repostSourceText:clean(form?.querySelector('.post-with-mark-tag .mark-tag-body')?.innerText||''),
     blockedDialog:unknownDialogs.length>0,submitConfirmation,submitEnabled:enabled(submit),errors,
     success,receiptTitle,receiptLink,receiptSignature};
   if(request.mode==='waitValue')return state[request.kind]===request.value||login||challenge||errors.length>0||state.blockedDialog;
@@ -463,6 +492,8 @@ function channelsDOM(request={mode:'inspect'}) {
     (canvasState?.width===request.expected.width&&canvasState?.height===request.expected.height
       &&(!coverFiles.length||coverFiles.length===1&&coverFiles[0].name===request.expected.name&&coverFiles[0].size===request.expected.size));
   if(request.mode==='waitCoverClosed')return !state.coverOpen&&!state.cropOpen;
+  if(request.mode==='waitRepostSource')return state.repostSourceOpen&&state.repostSourceValue===request.value||login||challenge||state.blockedDialog;
+  if(request.mode==='waitRepostClosed')return !state.repostSourceOpen||login||challenge||state.blockedDialog;
   return state;
 }
 export const inspectChannels=page=>page.evaluate(channelsDOM,{mode:'inspect'});
@@ -538,14 +569,20 @@ async function put(ctx,selector,value,kind) {
   await checkpoint(ctx,after);return true;
 }
 function settingsReady(state) {
-  const nativeDefault=state.composerVariant==='desktop-video-20261210';
+  const nativeDefault=['desktop-video-20261210','desktop-portrait-combined-20261211'].includes(state.composerVariant);
   return (state.original==='no'||nativeDefault&&state.original==='not_requested')
     &&state.schedule==='immediate'
     &&(state.visibility==='public'||nativeDefault&&state.visibility==='platform_default');
 }
+function requiredCoverSlots(state) {
+  return state.composerVariant==='desktop-portrait-combined-20261211'&&state.coverSlots?.portrait&&!state.coverSlots?.landscape
+    ?['portrait']:['landscape','portrait'];
+}
 function coversReady(state,input,draft) {
-  return !!input.cover_file&&draft.channels?.covers_done?.landscape&&draft.channels?.covers_done?.portrait
-    &&state.covers.landscape.loaded&&state.covers.portrait.loaded;
+  const source=draft.channels?.repost_source_done;
+  return !state.repostSourceOpen&&!draft.channels?.pending_repost_source
+    &&(!source||source===input.source&&state.repostSourceText?.includes(source))
+    &&!!input.cover_file&&requiredCoverSlots(state).every(slot=>draft.channels?.covers_done?.[slot]&&state.covers[slot].loaded);
 }
 function fullImageMatches(preview,input) {
   // Until a live cover editor has been verified, only a complete displayed
@@ -571,10 +608,48 @@ function exactCoverProof(proof,expected,slot) {
     &&(proof.files.length===0||proof.files.length===1&&proof.files[0].name===expected.name
       &&proof.files[0].size===expected.size&&Math.abs(proof.files[0].lastModified-expected.lastModified)<=2);
 }
+// This is the native attribution dialog, not a publish confirmation. Its
+// source belongs in the platform's source field rather than the caption.
+async function applyRepostSource(input,ctx) {
+  const {page,draft}=ctx,record=draft.channels;
+  let state=await inspectChannels(page);
+  const pending=record.pending_repost_source;
+  if(!state.repostSourceOpen&&!pending)return null;
+  if(input.label!=='内容为转载'||state.contentLabel!==input.label||!unchanged(state,draft)
+    ||pauseForState(state)||input.source.length>500||draft.submission_started)return preserved();
+  if(pending&&pending.value!==input.source)return preserved();
+  if(!state.repostSourceOpen) {
+    if(pending?.stage!=='saving'||!state.repostSourceText?.includes(input.source))
+      return result('user_editing','视频号转载来源保存结果待核对，未重复确认。');
+    record.repost_source_done=input.source;delete record.pending_repost_source;await checkpoint(ctx,state);return null;
+  }
+  if(state.repostSourceValue&&state.repostSourceValue!==input.source)return preserved();
+  if(pending?.stage==='saving')return result('user_editing','视频号转载来源保存结果待核对，未重复确认。');
+  record.pending_repost_source={value:input.source,stage:'filling'};await checkpoint(ctx);
+  if(state.repostSourceValue!==input.source) {
+    if(!await page.evaluate(channelsDOM,{mode:'repostSource'}))return preserved();
+    await page.fill(CHANNELS_SELECTORS.repostSource,input.source);
+    await page.waitForFunction(channelsDOM,{mode:'waitRepostSource',value:input.source},{timeout:8000}).catch(ordinaryTimeout);
+  }
+  state=await inspectChannels(page);
+  if(!unchanged(state,draft)||pauseForState(state)||!state.repostSourceOpen||state.repostSourceValue!==input.source
+    ||!await page.evaluate(channelsDOM,{mode:'repostConfirm',value:input.source}))return preserved();
+  record.pending_repost_source.stage='saving';await checkpoint(ctx);
+  await clickChannels(page,CHANNELS_SELECTORS.repostConfirm,async()=>{
+    const current=await inspectChannels(page);
+    return unchanged(current,draft)&&!pauseForState(current)&&current.repostSourceOpen&&current.repostSourceValue===input.source;
+  });
+  state=await wait(page,'waitRepostClosed',10000);
+  if(!unchanged(state,draft)||pauseForState(state)||state.repostSourceOpen
+    ||!state.repostSourceText?.includes(input.source))
+    return result('user_editing','视频号转载来源保存结果待核对，已保留现场。');
+  record.repost_source_done=input.source;delete record.pending_repost_source;await checkpoint(ctx,state);return null;
+}
 async function applyCovers(input,ctx) {
   const {page,draft}=ctx;
   if(!input.cover_file)return result('user_editing','视频号尚未设置选题封面，请在平台核对横版、竖版封面。');
-  for(const slot of ['landscape','portrait']) {
+  const first=await inspectChannels(page);
+  for(const slot of requiredCoverSlots(first)) {
     const slotInput={...input,cover_file:input.coverFiles[slot],coverDigest:input.coverDigests[slot]},expected=input.coverProofs[slot];
     let state=await inspectChannels(page),pending=draft.channels.cover_in_progress;
     if(draft.channels.covers_done?.[slot]) {
@@ -687,7 +762,7 @@ async function confirmSubmission(ctx) {
 async function stableInitialCovers(page) {
   const deadline=Date.now()+50000;
   let state=await wait(page,'waitInitialCovers',50000);
-  const complete=value=>value.mediaReady&&value.covers.landscape.loaded&&value.covers.portrait.loaded
+  const complete=value=>value.mediaReady&&requiredCoverSlots(value).every(slot=>value.covers[slot].loaded)
     &&value.initialCoversReady!==false&&!value.coverOpen&&!value.cropOpen;
   while(Date.now()<deadline) {
     if(pauseForState(state)||state.errors.length)return null;
@@ -817,11 +892,12 @@ export async function prepareChannels(data,ctx) {
       if(state.contentLabel!==input.label||!unchanged(state,draft,['contentLabel']))return preserved();
       await checkpoint(ctx,state);
     }
+    const sourceResult=await applyRepostSource(input,ctx);if(sourceResult)return sourceResult;
     const coverResult=await applyCovers(input,ctx);if(coverResult)return coverResult;
     state=await inspectChannels(page);
     if(pauseForState(state))return pauseForState(state);
     if(!unchanged(state,draft)||state.text!==input.body||state.title!==input.title)return preserved();
-    if(state.errors.length||!state.mediaReady||state.uploadBusy||!state.submitEnabled||!settingsReady(state)||!coversReady(state,input,draft)
+    if(state.errors.length||!state.mediaReady||state.uploadBusy||!state.submitEnabled||!settingsReady(state)||!coversReady(state,input,draft)||state.repostSourceOpen||draft.channels.pending_repost_source
        ||state.coverOpen||state.cropOpen||state.contentLabel!==input.label)return result('user_editing',state.errors[0]||'视频号草稿尚未就绪，请在平台查看。');
     draft.ready=true;await checkpoint(ctx,state);return result('ready');
   }catch(error){return {...result(human(error)||draft.channels?'user_editing':'error',error?.message||'视频号备稿尚未完成，已保留进度。'),...interruption(error)};}
@@ -848,7 +924,7 @@ async function finishChannelsClick(ctx,beforeSubmission) {
   const {page,draft}=ctx;
   const sameEditor=state=>state.isChannels&&state.token===draft.token&&state.url===draft.channels.submission_url&&state.hasEditor;
   const canConfirm=state=>sameEditor(state)&&unchanged(state,draft)&&!state.login&&!state.challenge
-    &&!state.success&&!state.errors.length&&state.mediaReady&&!state.uploadBusy&&!state.coverOpen&&!state.cropOpen
+    &&!state.success&&!state.errors.length&&state.mediaReady&&!state.uploadBusy&&!state.coverOpen&&!state.cropOpen&&!state.repostSourceOpen
     &&/^(?:(?:确认|确定)(?:发表|发布)?|发表|发布)$/.test(state.submitConfirmation);
   let after,interrupted,clickedAt;
   for(let step=0;step<2;step++) {

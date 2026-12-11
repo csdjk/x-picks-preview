@@ -93,6 +93,8 @@ export async function inspectBilibili(page) {
     const tagInput = one('#tag-container input[placeholder*="标签"]') || one('input[placeholder*="标签"]');
     const statementInput = one('.creation-statement-container input[placeholder*="创作声明"]');
     const statement = clean(statementInput?.value);
+    const statementOptions=[...document.querySelectorAll('.creation-statement-container .bcc-option')]
+      .filter(visible).map(el=>clean(el.innerText||el.textContent));
     const body = document.body.innerText || '';
     const isCreator = location.hostname === 'member.bilibili.com';
     const login = /passport\.bilibili\.com/.test(location.hostname) || (!document.querySelector('.bcc-upload-wrapper') && !title && /扫码登录|密码登录|短信登录/.test(body));
@@ -207,7 +209,7 @@ export async function inspectBilibili(page) {
     return {url:location.href,isCreator,login,challenge,success,frameComplete,resultLink,receiptTitle,receiptSignature,token:document.documentElement.getAttribute('data-xpicks-bilibili-token') || '',
       title:clean(title?.value),text:clean(richText),source:clean(source?.value),tags,tagInput:clean(tagInput?.value),copyright,category,
       hasTitle:!!title,hasEditor:!!editor,hasSource:!!source,hasTags:!!tagInput,hasCategory:!!categoryNode,
-      hasStatement:!!statementInput,statement,editRevision:Number(document.documentElement.getAttribute('data-xpicks-bilibili-edit-revision')||0),
+      hasStatement:!!statementInput,statement,statementOptions,editRevision:Number(document.documentElement.getAttribute('data-xpicks-bilibili-edit-revision')||0),
       aiDeclared:statement==='含AI生成内容'||!!declaration,mediaPresent:videoItems.length>0 || !!video,mediaReady:uploadComplete&&!uploadBusy&&!uploadFailed,
       fileNames,uploadBusy,uploadFailed,mediaSignature:JSON.stringify([fileNames,video?.currentSrc || video?.src || '',videoItems.length]),
       coverSignature,coverReady,coverOpen,cropOpen,userCoverSelected,
@@ -234,6 +236,14 @@ const pause=state=>state.login?answer('login','请先登录 B 站创作中心。
 async function clickText(page,text) {
   const marked=await page.evaluate(text=>{
     const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0&&getComputedStyle(e).display!=='none'&&getComputedStyle(e).visibility!=='hidden';
+    // Prefer the actual native option row rather than a nested text span.
+    const native=[...document.querySelectorAll('.creation-statement-container .bcc-option')]
+      .filter(e=>visible(e)&&e.textContent.trim()===text);
+    if(native.length) {
+      if(native.length!==1)return false;
+      document.querySelectorAll('[data-xpicks-bilibili-choice]').forEach(e=>e.removeAttribute('data-xpicks-bilibili-choice'));
+      native[0].setAttribute('data-xpicks-bilibili-choice','true');return true;
+    }
     const nodes=[...document.querySelectorAll('label,button,[role=radio],.check-radio,.select-item,.copyright-item,span,div')]
       .filter(e=>visible(e)&&!e.closest('[contenteditable],textarea,input')&&e.textContent.trim()===text&&!e.querySelector('input[type=text],textarea'));
     const leaves=nodes.filter(e=>!nodes.some(child=>child!==e&&e.contains(child)));
@@ -246,9 +256,24 @@ async function clickText(page,text) {
   await page.click('[data-xpicks-bilibili-choice="true"]');return true;
 }
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+// Selecting the native repost statement removes exactly the original-only
+// watermark setting. No other settings change is authorized by this transition.
+function nativeRepostSettingsChanged(state,pending) {
+  if(pending.key!=='statement'||pending.expected?.statement!=='内容为转载'||state.statement!=='内容为转载'
+    ||state.copyright!=='repost'||!state.hasSource||!state.settingsSafe)return false;
+  try {
+    const old=JSON.parse(pending.before.settingsSignature),current=JSON.parse(state.settingsSignature);
+    if(!Array.isArray(old)||old.length!==4||!Array.isArray(old[3])||!Array.isArray(current)||current.length!==4)return false;
+    const matches=old[3].filter(row=>equal(row,['添加水印','开启',true]));
+    if(matches.length!==1)return false;
+    const expected=[...old.slice(0,3),old[3].filter(row=>!equal(row,['添加水印','开启',true]))];
+    return equal(current,expected);
+  } catch {return false;}
+}
 function pendingMatches(state,draft,pending) {
   if(!pending||pending.request_hash!==draft.bilibili?.request_hash||state.token!==draft.token||pending.token!==draft.token)return false;
-  return protectedFields.filter(key=>!pending.allow.includes(key)).every(key=>equal(state[key],pending.before[key]));
+  return protectedFields.filter(key=>!pending.allow.includes(key)).every(key=>equal(state[key],pending.before[key])
+    ||key==='settingsSignature'&&nativeRepostSettingsChanged(state,pending));
 }
 function expectedPending(state,pending) {
   return Object.entries(pending.expected).every(([key,value])=>equal(state[key],value));
@@ -280,7 +305,7 @@ async function mutate(ctx,action,allow,expected,step) {
     if(ctx.draft.bilibili.pending_operation)return false;
     ctx.draft.bilibili.pending_operation={key:step.key,token:ctx.draft.token,request_hash:ctx.draft.bilibili.request_hash,
       before:captured(before),before_checks:Object.fromEntries(Object.keys(step.expected).map(key=>[key,before[key]])),
-      allow,expected:step.expected,intermediate:step.intermediate,complete:step.complete};
+      allow,expected:step.expected,intermediate:step.intermediate,complete:step.complete,edit_revision:before.editRevision};
     await checkpoint(ctx);
   }
   try {
@@ -307,6 +332,61 @@ async function acknowledgeLegacyPaste(ctx,input,state) {
     ||record.request_hash!==input.request_hash||state.text!==input.text||!state.hasEditor
     ||!unchanged(state,ctx.draft,['text']))return false;
   record.body_done=true;await checkpoint(ctx,state);return true;
+}
+// The native classifier may replace its provisional partition after upload,
+// even while the creation-statement dropdown is opening. Accept this one
+// derived field only on an unchanged, owned, pre-copy upload. A real user
+// category selection requires additional trusted events and stays protected.
+function initialNativeCategory(state,input,draft,pending=null) {
+  const record=draft.bilibili,baseline=pending?.before||record.last;
+  const stem=path.basename(input.media_file,path.extname(input.media_file));
+  const revision=pending?(pending.edit_revision??record.upload_revision)+1:record.upload_revision;
+  if(!baseline||!state.hasStatement||!state.mediaReady||!record.media_recorded
+    ||record.request_hash!==input.request_hash||state.token!==draft.token
+    ||record.title_done||record.body_done||record.source_done||record.cover_done||record.cover_in_progress
+    ||draft.submission_started||draft.published||!state.settingsSafe||!matchingFile(state,input)
+    ||!state.fileNames.length||state.title!==stem||baseline.title!==stem||state.text||baseline.text
+    ||state.source||state.tagInput||!nativeUnmarked(state.statement)||state.copyright==='original'
+    ||state.aiDeclared||state.editRevision!==revision
+    ||!['游戏','动画','科技数码','人工智能','生活','vlog','影视','音乐','知识','娱乐','资讯','运动','美食','时尚','汽车','动物圈','鬼畜'].includes(state.category)
+    ||!protectedFields.filter(k=>k!=='category').every(k=>equal(state[k],baseline[k])))return false;
+  if(pending) {
+    const expected=input.ai_generated?'含AI生成内容':'内容为转载';
+    if(pending.key!=='statement'||pending.token!==draft.token||pending.request_hash!==input.request_hash
+      ||pending.expected?.statement!==expected||!state.statementOptions?.includes(expected))return false;
+  }
+  return true;
+}
+async function acknowledgeInitialCategory(ctx,input,state,pending=null) {
+  if(!initialNativeCategory(state,input,ctx.draft,pending))return false;
+  if(pending)pending.before.category=state.category;
+  await checkpoint(ctx,state);
+  return true;
+}
+async function chooseNativeStatement(ctx,input,expected) {
+  let state=await inspectBilibili(ctx.page);
+  if(!state.statementOptions?.includes(expected)) {
+    await ctx.page.click(BILIBILI_SELECTORS.statement);
+    await ctx.page.waitForFunction(label=>[...document.querySelectorAll('.creation-statement-container .bcc-option')]
+      .some(e=>e.getBoundingClientRect().width>0&&e.textContent.trim()===label),expected,{timeout:10000});
+    state=await inspectBilibili(ctx.page);
+  }
+  const pending=ctx.draft.bilibili.pending_operation;
+  if(!pendingMatches(state,ctx.draft,pending)) {
+    if(!await acknowledgeInitialCategory(ctx,input,state,pending))return false;
+  }
+  if(expectedPending(state,pending))return true;
+  if(!nativeUnmarked(state.statement))return false;
+  return clickText(ctx.page,expected);
+}
+async function resumeNativeStatement(ctx,input,state) {
+  const pending=ctx.draft.bilibili.pending_operation;
+  if(pending?.key!=='statement'||!state.statementOptions?.includes(pending.expected?.statement)
+    ||!initialNativeCategory(state,input,ctx.draft,pending))return false;
+  // The dropdown remains open and the expected selection has not happened.
+  // This is a metadata choice, never the final publish button.
+  if(!await acknowledgeInitialCategory(ctx,input,state,pending))return false;
+  return await chooseNativeStatement(ctx,input,pending.expected.statement)&&await reconcilePending(ctx);
 }
 async function waitMedia(page) {
   await page.waitForFunction(()=>{
@@ -597,7 +677,10 @@ export async function prepareBilibili(data,ctx) {
         state=await inspectBilibili(page);
       }
       if(draft.bilibili.pending_operation) {
-        if(!await reconcilePending(ctx))return editing();
+        if(!await reconcilePending(ctx)) {
+          state=await inspectBilibili(page);
+          if(!await resumeNativeStatement(ctx,input,state))return editing();
+        }
         state=await inspectBilibili(page);
       } else if(await acknowledgeLegacyPaste(ctx,input,state)) {
         state=await inspectBilibili(page);
@@ -609,7 +692,7 @@ export async function prepareBilibili(data,ctx) {
           state=await settleInitialMetadata(ctx,input,state);
           if(!firstUploadState(state,input,draft))return answer('user_editing','B 站上传后的原生表单仍需核对，已保留原草稿。');
         }
-      } else if(!unchanged(state,draft))return editing();
+      } else if(!unchanged(state,draft)&&!await acknowledgeInitialCategory(ctx,input,state))return editing();
       if(addingDerivedCover) {
         // This upgrades only the derived image; the original approved copy, file
         // metadata and source must still hash exactly like the existing request.
@@ -667,7 +750,7 @@ export async function prepareBilibili(data,ctx) {
       await checkpoint(ctx,state);
     }
     state=await inspectBilibili(page);
-    if(!unchanged(state,draft))return editing();
+    if(!unchanged(state,draft)&&!await acknowledgeInitialCategory(ctx,input,state))return editing();
     if(state.hasStatement) {
       if(input.source_in_caption&&!state.hasSource&&!input.text.includes(input.source))
         return answer('error','B 站分享文案需保留原视频来源地址，请在工具中补充后继续。');
@@ -676,12 +759,8 @@ export async function prepareBilibili(data,ctx) {
         // This exact label is Bilibili's automatic initial setting, observed
         // on an owned, unedited upload. Do not treat it as an author choice.
         if(!nativeUnmarked(state.statement)||state.statement!==(draft.bilibili.last?.statement||''))return editing();
-        if(!await mutate(ctx,async()=>{
-          await page.click(BILIBILI_SELECTORS.statement);
-          await page.waitForFunction(label=>[...document.querySelectorAll('.creation-statement-container .bcc-option')]
-            .some(e=>e.getBoundingClientRect().width>0&&e.textContent.trim()===label),expected,{timeout:10000});
-          return clickText(page,expected);
-        },['statement','copyright','aiDeclared'],s=>s.statement===expected&&s.copyright!=='original',
+        if(!await mutate(ctx,()=>chooseNativeStatement(ctx,input,expected),
+          ['statement','copyright','aiDeclared'],s=>s.statement===expected&&s.copyright!=='original',
           {key:'statement',expected:{statement:expected,copyright:input.ai_generated?'':'repost',aiDeclared:input.ai_generated}}))return answer('user_editing','B 站创作声明尚未选定，草稿已保留。');
       }
     } else if(state.copyright!=='repost') {

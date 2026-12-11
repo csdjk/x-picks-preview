@@ -62,6 +62,18 @@ def collect(service, ident, *, browser=browser_step, drafter=None, preferences_l
                "channels": ["游戏开发", "AI", "艺术"], "action": "collect",
                "expected_accounts": service.status()["accounts"],
                "resume_user_confirmed": task.get("resume_user_confirmed", False)}
+    def close_collection():
+        try:
+            outcome = browser({**request, "reason": "collection_complete"}, "finishCommentSpace", timeout=60)
+        except Exception:
+            outcome = {"closed": False, "reason": "工作区关闭暂未确认"}
+        service.finish_collection_workspace(ident, closed=outcome.get("closed") is True,
+                                            reason=outcome.get("reason") or "")
+    if task.get("cleanup_only"):
+        # A retry of a completed collection is cleanup-only. Never open a new
+        # Space or read new posts while an old Space needs attention.
+        close_collection()
+        return
     raw = None
     try:
         raw = browser(request, "collectComments", timeout=600)
@@ -87,24 +99,12 @@ def collect(service, ident, *, browser=browser_step, drafter=None, preferences_l
         result["warnings"] = list(raw.get("warnings") or []) + list(loaded.get("warnings") or []) + list(result.get("warnings") or [])
         result["coverage"] = result.get("coverage") or raw.get("coverage", [])
         atomic_json(directory / "drafts.json", result)
-        service.import_drafts(result, collection_id=ident)
+        service.import_drafts(result, collection_id=ident, workspace_pending=True)
         if raw.get("needs_user_action") or raw.get("blocked_platforms"):
-            with service.transaction() as db:
-                current = service.get(db, ident, "collections")
-                current.update(state="blocked", message="可用草稿已保存，另一个平台需要登录或核验")
-                service.put(db, ident, current, "collections")
+            service.finish_collection_workspace(ident, closed=False, account_blocked=True,
+                                                reason="账号仍需用户处理，已保留原工作区")
         else:
-            # Separate browser round: final close only after the complete result was observed and saved.
-            try:
-                outcome = browser({**request, "reason": "collection_complete"}, "finishCommentSpace", timeout=60)
-            except Exception:
-                outcome = {"closed": False}
-            if outcome.get("closed") is False:
-                with service.transaction() as db:
-                    current = service.get(db, ident, "collections")
-                    current.setdefault("warnings", []).append("草稿已保存，工作区仍保留供检查")
-                    current["workspace_closed"] = False
-                    service.put(db, ident, current, "collections")
+            close_collection()
     except Exception as error:
         atomic_json(directory / "failure.json", {"code": getattr(error, "code", ""),
                     "message": str(error)[:600], "at": service.clock().isoformat()})
@@ -163,7 +163,7 @@ def queue(service, ident, *, browser=browser_step, wait=time.sleep):
                 break
         if last_request and not keep_space:
             outcome = browser({**last_request, "reason": "completed"}, "finishCommentSpace", timeout=60)
-            workspace_closed = outcome.get("closed") is not False
+            workspace_closed = outcome.get("closed") is True
         elif not last_request:
             # No native Space was opened by this worker.
             workspace_closed = False

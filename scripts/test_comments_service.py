@@ -295,6 +295,45 @@ class CommentServiceTests(unittest.TestCase):
         self.assertEqual(self.service.status()["counts"]["queued"],0)
 
 
+    def test_unverified_collection_cleanup_blocks_new_spaces_and_only_retries_cleanup(self):
+        task=self.service.collect()["collection"]
+        calls=[]
+        def browser(request,method,**kwargs):
+            calls.append(method)
+            if method=="collectComments":
+                return {"accounts":{"x":self.owner},"posts":[self.candidate()]}
+            self.assertEqual(self.service.collection(task["id"])["state"],"running")
+            self.assertEqual(self.service.collection(task["id"])["phase"],"cleanup")
+            # A refresh arriving during closing cannot start another collection.
+            self.assertEqual(self.service.collect()["collection"]["id"],task["id"])
+            return {"closed":False,"reason":"用户新增页面"}
+        collect(self.service,task["id"],browser=browser,drafter=lambda *a,**kw:{"status":"ready","items":[self.candidate()]},
+                preferences_loader=lambda **kw:{"preferences":{},"warnings":[]})
+        self.assertEqual(calls,["collectComments","finishCommentSpace"])
+        saved=self.service.collection(task["id"])
+        self.assertEqual(saved["state"],"blocked")
+        self.assertTrue(saved["workspace_cleanup_pending"])
+        self.assertEqual(saved["count"],1)
+        self.assertEqual(self.service.status()["counts"]["pending"],1)
+        self.at+=timedelta(days=1)
+        self.assertIsNone(self.service.collect("scheduled"))
+        retry=self.service.collect()["collection"]
+        self.assertEqual(retry["id"],task["id"])
+        self.assertTrue(retry["cleanup_only"])
+        calls.clear()
+        def cleanup(request,method,**kw):
+            calls.append(method)
+            return {"closed":True}
+        collect(self.service,retry["id"],browser=cleanup,drafter=lambda *a,**kw:self.fail("must not generate new drafts"))
+        self.assertEqual(calls,["finishCommentSpace"])
+        saved=self.service.collection(task["id"])
+        self.assertEqual(saved["state"],"ready")
+        self.assertTrue(saved["workspace_closed"])
+        self.assertFalse(saved["workspace_cleanup_pending"])
+        self.assertEqual(saved["count"],1)
+        self.assertEqual(self.service.status()["counts"],{"pending":1,"queued":0,"sent":0})
+        self.assertNotEqual(self.service.collect()["collection"]["id"],task["id"])
+
     def test_platform_limits_persist_and_bound_collection_snapshot(self):
         self.assertEqual(self.service.status()["settings"]["limits"], {"x":12,"xhs":12})
         self.service.configure_limit("x", 3)

@@ -790,3 +790,48 @@ test('Bilibili waits for both native cover canvases instead of rejecting an init
  assert.equal(result.state,'ready',result.message);
  assert.equal(page.coverUploads,1);assert.equal(page.coverSaves,1);assert.equal(submissions(page),0);
 });
+
+
+// Regression from the live Riot draft: after opening the declaration dropdown,
+// the automatic category changes and selecting repost removes only watermark.
+test('late native category and repost-only watermark removal resume the original upload',async()=>{
+ const input=nativeData(),page=new NativePage();
+ const oldSettings=JSON.stringify([[],[false],['公开可见'],[['添加水印','开启',true],['互动管理','关闭评论',false]]]);
+ const nextSettings=JSON.stringify([[],[false],['公开可见'],[['互动管理','关闭评论',false]]]);
+ page.nativeAfterUpload={settingsSignature:oldSettings};
+ const click=page.click.bind(page);
+ page.click=async selector=>{
+  if(selector===BILIBILI_SELECTORS.statement){
+   page.state.statementOptions=['内容为转载','含AI生成内容'];
+   page.state.category='动画';page.state.editRevision=1;
+  }
+  await click(selector);
+  if(page.state.statement==='内容为转载'&&selector.includes('bilibili-choice')){
+   page.state.statementOptions=[];page.state.settingsSignature=nextSettings;page.state.hasSource=true;page.state.editRevision=2;
+  }
+ };
+ const {ctx}=context(page);
+ const out=await prepareBilibili(input,ctx);
+ assert.equal(out.state,'ready',out.message);
+ assert.equal(page.state.title,input.title);
+ assert.equal(page.state.source,input.source_url);
+ assert.deepEqual(page.state.tags,input.tags);
+ assert.equal(page.actions.filter(x=>x==='upload:'+BILIBILI_SELECTORS.upload).length,1);
+ assert.equal(submissions(page),0);
+});
+test('a changed user setting is not treated as the native repost watermark removal',async()=>{
+ const page=new NativePage(),input=nativeData();
+ page.nativeAfterUpload={settingsSignature:JSON.stringify([[],[false],['公开可见'],[['添加水印','开启',true],['互动管理','关闭评论',false]]])};
+ const click=page.click.bind(page);
+ page.click=async selector=>{
+  await click(selector);
+  if(page.state.statement==='内容为转载'&&selector.includes('bilibili-choice')){
+   page.state.hasSource=true;
+   page.state.settingsSignature=JSON.stringify([[],[false],['公开可见'],[['互动管理','关闭评论',true]]]);
+  }
+ };
+ const {ctx}=context(page);
+ assert.equal((await prepareBilibili(input,ctx)).state,'user_editing');
+ assert.equal(submissions(page),0);
+ assert.equal(page.actions.some(x=>x==='fill:'+BILIBILI_SELECTORS.title),false);
+});

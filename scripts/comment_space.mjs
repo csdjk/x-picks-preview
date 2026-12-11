@@ -83,6 +83,11 @@ export function assertWorkspace(workspace,config) {
     throw fail("COMMENT_SPACE_OWNER_MISMATCH","This saved Space belongs to a different task.");
   }
 }
+// Chromium/Ego may open its configured New Tab page rather than about:blank.
+export function isStartupTab(tab) {
+  return tab?.openedBy === "agent" && tab.label === "p1" &&
+    ["about:blank","chrome://newtab/","chrome://newtab"].includes(tab.url);
+}
 export async function acquireCommentSpace(config,bindings) {
   if(typeof globalThis.taskSpace!=="function"||typeof globalThis.listTaskSpaces!=="function")throw fail("COMMENT_EGO_REQUIRED","Use ego-browser nodejs for comment browser work.");
   const ids=[...new Set(Object.values(bindings).map(a=>a.profile_id))];
@@ -94,6 +99,8 @@ export async function acquireCommentSpace(config,bindings) {
     const entry=(await globalThis.listTaskSpaces()).find(s=>Number(s.id)===Number(workspace.space_id));
     if(!entry)throw fail("COMMENT_SPACE_MISSING","The saved comment Space is unavailable; this attempt was preserved.",{space_id:workspace.space_id});
     if(entry.profileId!==profile_id||workspace.profile_id!==profile_id)throw fail("COMMENT_ACCOUNT_PROFILE_MISMATCH","The saved Space does not use the bound comment profile.");
+    if((workspace.name&&entry.name!==workspace.name)||entry.pinned===true||(entry.createdBy&&entry.createdBy!=="agent"))
+      throw fail("COMMENT_SPACE_OWNER_MISMATCH","The saved Space identity has changed. It was left untouched.",{space_id:workspace.space_id,needs_user_action:true});
     if(entry.ownership==="agentDelegatedToUser") {
       if(!config.resume_user_confirmed)throw fail("COMMENT_USER_ACTION_REQUIRED","Complete the requested account step in the same Space and resume.",{space_id:workspace.space_id,needs_user_action:true});
       task=await globalThis.takeOverTaskSpace(Number(workspace.space_id));
@@ -103,7 +110,7 @@ export async function acquireCommentSpace(config,bindings) {
     const name="评论工作台 "+config.workspace_owner_id.slice(-26);
     task=await globalThis.taskSpace(name,{profileId:profile_id});
     workspace={version:1,owner:OWNER,workspace_owner_id:config.workspace_owner_id,space_id:Number(task.spaceId),profile_id,name:task.name||name,page_labels:{},managed_pages:[],initial_blank_labels:[],created_at:now(),state:"open",operations:{}};
-    for(const initial of await task.pages())if(initial.label==="p1"&&initial.openedBy==="agent"&&await initial.url()==="about:blank") {
+    for(const initial of await task.tabs())if(isStartupTab(initial)) {
       workspace.initial_blank_labels.push(initial.label);workspace.managed_pages.push(initial.label);
     }
     await writeJson(config.workspace_file,workspace);
@@ -122,7 +129,17 @@ export async function platformPage(ctx,platform) {
   }
   const used=new Set(Object.values(ctx.workspace.page_labels));
   let page=null;
-  for(const candidate of pages)if(!used.has(candidate.label)&&candidate.openedBy==="agent"&&(ctx.workspace.initial_blank_labels||[]).includes(candidate.label)&&await candidate.url()==="about:blank") {page=candidate;break;}
+  // tabs() reports the browser's actual New Tab URL; page.url() can expose
+  // the extension's internal URL for the same tab. Use native tab metadata.
+  const tabs=await ctx.task.tabs();
+  for(const candidate of pages) {
+    if(used.has(candidate.label)||candidate.openedBy!=="agent"||!(ctx.workspace.initial_blank_labels||[]).includes(candidate.label))continue;
+    const tab=tabs.find(t=>t.label===candidate.label);
+    if(!isStartupTab(tab))continue;
+    // Do not inspect or interact with the extension dashboard itself.
+    if(tab.url!=="about:blank")await candidate.goto("about:blank");
+    page=candidate;break;
+  }
   if(!page)page=await ctx.task.newPage();
   ctx.workspace.page_labels[platform]=page.label;
   ctx.workspace.managed_pages=[...new Set([...(ctx.workspace.managed_pages||[]),page.label])];
@@ -141,24 +158,33 @@ export async function handoffCommentSpace(ctx,error) {
 export async function finishCommentSpace(request={}) {
   const config=validateConfig(request),workspace=await readJson(config.workspace_file);
   assertWorkspace(workspace,config);
-  if(workspace.state==="closed")return {closed:true,space_id:workspace.space_id};
+  if(workspace.state==="closed") {
+    const present=(await globalThis.listTaskSpaces()).some(s=>Number(s.id)===Number(workspace.space_id));
+    return {closed:!present,space_id:workspace.space_id,...(present?{reason:"工作区记录与浏览器状态不一致，已保留。"}:{})};
+  }
   let unresolved=Object.values(workspace.operations||{}).some(o=>["uncertain","submitting"].includes(o.state));
   for(const operation of Object.values(workspace.operations||{}))if(operation.marker_file&&operation.state!=="sent") {
     const marker=await readJson(safePrivatePath(config.private_root,operation.marker_file,"marker_file"));
     if(marker&&marker.state!=="sent")unresolved=true;
   }
-  if(workspace.state==="blocked"||workspace.needs_user_action||unresolved)return {closed:false,reason:unresolved?"评论结果仍待核验":"任务仍需用户处理",space_id:workspace.space_id};
+  if(unresolved)return {closed:false,reason:"评论结果仍待核验",space_id:workspace.space_id};
   if(!["completed","cancelled","collection_complete","collected"].includes(request.reason))return {closed:false,reason:"缺少已完成或取消的任务状态",space_id:workspace.space_id};
   const entry=(await globalThis.listTaskSpaces()).find(s=>Number(s.id)===Number(workspace.space_id));
   if(!entry) {
-    await writeJson(config.workspace_file,{...workspace,state:"closed",closed_at:now()});
+    await writeJson(config.workspace_file,{...workspace,state:"closed",needs_user_action:false,blocked_reason:null,closed_at:now()});
     return {closed:true,space_id:workspace.space_id};
   }
-  if(entry.ownership!=="agent"||entry.profileId!==workspace.profile_id)return {closed:false,reason:"Space 由用户控制或账户配置不一致",space_id:workspace.space_id};
+  if(workspace.state==="blocked"||workspace.needs_user_action)return {closed:false,reason:"任务仍需用户处理",space_id:workspace.space_id};
+  if(entry.ownership!=="agent"||entry.profileId!==workspace.profile_id||
+     (workspace.name&&entry.name!==workspace.name)||entry.pinned===true||
+     (entry.createdBy&&entry.createdBy!=="agent"))return {closed:false,reason:"Space 由用户控制、已固定或归属不一致",space_id:workspace.space_id};
   const task=await globalThis.taskSpace(Number(workspace.space_id));
   const allowed=new Set([...Object.values(workspace.page_labels||{}),...(workspace.managed_pages||[]),...(workspace.initial_blank_labels||[]),...(workspace.auxiliary_pages||[])]);
   const tabs=await task.tabs();
-  let preserve=tabs.some(t=>!t.label||!allowed.has(t.label)||t.openedBy!=="agent")?"Space 中有用户新增页面，已保留。":null;
+  const platformLabels=new Set(Object.values(workspace.page_labels||{}));
+  let preserve=tabs.some(t=>!t.label||!allowed.has(t.label)||t.openedBy!=="agent"||
+    ((workspace.initial_blank_labels||[]).includes(t.label)&&!platformLabels.has(t.label)&&!isStartupTab(t)))
+    ?"Space 中有用户新增或已导航的页面，已保留。":null;
   if(!preserve) {
     const pages=await task.pages();
     for(const [platform,label] of Object.entries(workspace.page_labels||{})) {
@@ -176,6 +202,20 @@ export async function finishCommentSpace(request={}) {
     return {closed:false,reason:preserve,space_id:workspace.space_id};
   }
   await task.finish({keep:[]});
-  await writeJson(config.workspace_file,{...workspace,state:"closed",closed_at:now()});
+  // Only persist "closed" after the browser index confirms the Space is gone.
+  // Do not reclaim a remaining user-owned window or retry destructive operations.
+  const deadline=Date.now()+2500;
+  let remaining;
+  do {
+    remaining=(await globalThis.listTaskSpaces()).find(s=>Number(s.id)===Number(workspace.space_id));
+    if(!remaining||Date.now()>=deadline)break;
+    await new Promise(resolve=>setTimeout(resolve,150));
+  }while(true);
+  if(remaining) {
+    const reason="任务结果已保存，但尚未确认 Space 已关闭。";
+    await writeJson(config.workspace_file,{...workspace,state:"cleanup_pending",needs_user_action:false,blocked_reason:reason,updated_at:now()});
+    return {closed:false,reason,space_id:workspace.space_id};
+  }
+  await writeJson(config.workspace_file,{...workspace,state:"closed",needs_user_action:false,blocked_reason:null,closed_at:now()});
   return {closed:true,space_id:workspace.space_id};
 }

@@ -451,7 +451,7 @@ async function inspectMarkup(html,options={}) {
   for(const root of roots) {
     for(const input of root.querySelectorAll('input'))input.checked=input.hasAttribute('checked');
     for(const img of root.querySelectorAll('img'))Object.assign(img,{complete:true,naturalWidth:320,naturalHeight:240});
-    for(const video of root.querySelectorAll('video'))Object.assign(video,{src:video.getAttribute('src')||'',currentSrc:video.getAttribute('src')||'',readyState:4});
+    for(const video of root.querySelectorAll('video'))Object.assign(video,{src:video.getAttribute('src')||'',currentSrc:video.getAttribute('src')||'',readyState:4,videoWidth:Number(video.getAttribute('data-width')||1920),videoHeight:Number(video.getAttribute('data-height')||1080)});
   }
   const values={window,document:window.document,getComputedStyle:style,
     location:new URL(options.url||'https://channels.weixin.qq.com/platform/post/create')};
@@ -992,4 +992,72 @@ test('native cover entry offscreen after text editing scrolls then verifies the 
  };
  await clickChannels(page,CHANNELS_SELECTORS.coverEntry);
  assert.deepEqual(calls,['clickPoint','scrollTarget','clickPoint',['native',100,200]]);
+});
+
+
+test('live vertical-video combined 3:4 card is recognized only from the verified native structure',async()=>{
+ const html=nativeComposer('<div class="form-item"><div class="label">声明原创</div><label><input type="checkbox">声明后，作品将展示原创标记，有机会获得广告收入。</label></div>')
+  .replace('<div class="horizon-cover-wrap"><img src="https://example.invalid/share.jpg"></div>','')
+  .replace('<img src="https://example.invalid/portrait.jpg"></div>','<img src="https://finder.video.qq.com/fixture.jpg"><div class="cover-tips">个人主页和分享卡片(3:4)</div></div>')
+  .replace('<video src=', '<video data-width="1080" data-height="1920" src=');
+ const state=await inspectMarkup(html,{shadow:true});
+ assert.equal(state.composerVariant,'desktop-portrait-combined-20261211');
+ assert.deepEqual(state.requiredCovers,['portrait']);
+ assert.equal(state.initialCoversReady,true);
+ assert.equal(state.original,'no');assert.equal(state.visibility,'platform_default');
+ for(const altered of [html.replace('个人主页和分享卡片(3:4)','其他卡片'),html.replace('data-height="1920"','data-height="720"')]){
+  const v=await inspectMarkup(altered,{shadow:true});
+  assert.equal(v.composerVariant,'');assert.equal(v.initialCoversReady,false);
+ }
+ const editor='<div class="weui-desktop-dialog"><h3 class="weui-desktop-dialog__title">编辑封面</h3><div class="single-cover-uploader-wrap"><input type="file" accept="image/png"></div><div>个人主页卡片预览</div><div>分享卡片预览</div><button>确认</button></div>';
+ assert.equal((await inspectMarkup(html+editor,{shadow:true})).coverSlot,'portrait');
+ assert.equal((await inspectMarkup(html+editor.replace('分享卡片预览','其他预览'),{shadow:true})).coverSlot,'');
+});
+test('portrait-only combined native composer prepares its one actual cover and keeps attribution separate',async()=>{
+ const page=new FakePage();
+ page.afterUpload={composerVariant:'desktop-portrait-combined-20261211',visibility:'platform_default',
+   covers:{landscape:image('',false),portrait:image('auto:portrait')},coverSlots:{landscape:false,portrait:true},initialCoversReady:true};
+ const originalWait=page.waitForFunction.bind(page);
+ page.waitForFunction=async(fn,request)=>{
+   if(request?.mode==='waitInitialCovers')return true;
+   return originalWait(fn,request);
+ };
+ const origEval=page.evaluate.bind(page);
+ page.evaluate=async(fn,request)=>{
+  if(request?.mode==='repostSource'||request?.mode==='repostConfirm')return page.state.repostSourceOpen;
+  return origEval(fn,request);
+ };
+ const origFill=page.fill.bind(page);
+ page.fill=async(selector,value)=>{
+  if(selector===CHANNELS_SELECTORS.repostSource){page.actions.push(['fill-source',value]);page.state.repostSourceValue=value;return;}
+  return origFill(selector,value);
+ };
+ const origClick=page.click.bind(page);
+ page.click=async selector=>{
+  if(selector===CHANNELS_SELECTORS.repostConfirm){page.actions.push(['save-source']);page.state.repostSourceOpen=false;page.state.repostSourceText='转载来源: '+page.state.repostSourceValue;return;}
+  await origClick(selector);
+  if(selector===CHANNELS_SELECTORS.choice&&page.pending==='内容为转载'){page.state.repostSourceOpen=true;page.state.repostSourceValue='';}
+ };
+ const input={...data(),source_in_caption:false};
+ const {ctx}=context(page),out=await prepareChannels(input,ctx);
+ assert.equal(out.state,'ready',out.message);
+ assert.equal(page.state.title,input.title);
+ assert.equal(page.state.text.includes(input.source_url),false);
+ assert.equal(ctx.draft.channels.repost_source_done,input.source_url);
+ assert.deepEqual(ctx.draft.channels.covers_done,{portrait:true});
+ assert.equal(page.actions.filter(x=>x[0]==='upload'&&x[1]===CHANNELS_SELECTORS.upload).length,1);
+ assert.equal(page.actions.filter(x=>x[0]==='upload'&&x[1]===CHANNELS_SELECTORS.coverFile).length,1);
+ assert.equal(submitted(page),0);
+ assert.equal((await prepareChannels(input,ctx)).state,'ready');
+ assert.equal(page.actions.filter(x=>x[0]==='save-source').length,1);
+});
+test('native repost attribution dialog is not a publication confirmation',async()=>{
+ const dialog='<div class="weui-desktop-dialog"><h3 class="weui-desktop-dialog__title">添加转载来源</h3><textarea class="repost-textarea" placeholder="在此处填写转载来源，例如视频链接或账号名等" maxlength="500">https://example.org/original</textarea><button>取消</button><button>完成</button></div>';
+ await inspectMarkup(nativeComposer()+dialog,{shadow:true,run:async(page,window)=>{
+  const state=await inspectChannels(page);
+  assert.equal(state.repostSourceOpen,true);
+  assert.equal(state.submitConfirmation,'');
+  const root=window.document.querySelector('wujie-app').shadowRoot;
+  assert.equal(root.querySelectorAll(CHANNELS_SELECTORS.publishConfirm).length,0);
+ }});
 });

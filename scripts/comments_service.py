@@ -393,14 +393,22 @@ class Comments:
                     or current and current["state"] == "blocked"):
                 return None
             # Reuse a blocked task's Space after a manual retry; never evade a handoff by creating another.
-            reuse = current and current["state"] in {"failed", "blocked"} and not current.get("workspace_closed")
+            cleanup_only = bool(current and current.get("workspace_cleanup_pending") and not current.get("workspace_closed"))
+            if cleanup_only and source == "scheduled":
+                return None
+            reuse = current and (cleanup_only or current["state"] in {"failed", "blocked"}) and not current.get("workspace_closed")
             ident = current["id"] if reuse else stamp_id("collect")
             stamp = self.clock().isoformat()
-            task = {"id": ident, "state": "queued", "phase": "collect", "message": "正在读取合适的帖子…",
+            task = {"id": ident, "state": "queued", "phase": "cleanup" if cleanup_only else "collect",
+                    "message": "正在核对上次工作区…" if cleanup_only else "正在读取合适的帖子…",
                     "updated_at": stamp, "started_at": stamp, "worker_pid": None, "source": source,
                     "attempt": current.get("attempt", 0) + 1 if reuse else 1,
                     "platform": "x", "limit": saved_limits(settings)["x"],
                     "resume_user_confirmed": source == "manual"}
+            if cleanup_only:
+                task.update(workspace_cleanup_pending=True, cleanup_only=True, workspace_closed=False,
+                            count=current.get("count", 0), warnings=current.get("warnings", []),
+                            coverage=current.get("coverage", []))
             self.put(db, ident, task, "collections")
             self.put(db, "latest_collection", ident)
             settings["next_run_at"] = next_slot(self.clock())
@@ -444,7 +452,26 @@ class Comments:
                             updated_at=self.clock().isoformat())
                 self.put(db, ident, task, "collections")
 
-    def import_drafts(self, result, *, collection_id=None):
+    def finish_collection_workspace(self, ident, *, closed, reason="", account_blocked=False):
+        """Finish only the current collection's cleanup. No browser acquisition here."""
+        with self.transaction() as db:
+            task = self.get(db, ident, "collections")
+            if not task or task["state"] != "running" or task["phase"] != "cleanup":
+                return
+            count = task.get("count", 0)
+            task.update(state="ready" if closed else "blocked",
+                        phase="draft" if closed or account_blocked else "cleanup",
+                        workspace_closed=closed is True,
+                        workspace_cleanup_pending=not closed and not account_blocked,
+                        message=(f"新增 {count} 条评论草稿" if count else "暂时没有新的合适帖子") if closed
+                                else ("草稿已保存，请在原工作区处理账号问题" if account_blocked
+                                      else "草稿已保存，旧工作区待清理，请处理后刷新"),
+                        updated_at=self.clock().isoformat())
+            if not closed and reason:
+                task["warnings"] = list(dict.fromkeys([*task.get("warnings", []), str(reason)[:200]]))[:20]
+            self.put(db, ident, task, "collections")
+
+    def import_drafts(self, result, *, collection_id=None, workspace_pending=False):
         warnings, accepted = list(result.get("warnings") or []), 0
         with self.transaction() as db:
             bindings = self.get(db, "accounts")
@@ -493,9 +520,14 @@ class Comments:
                 task = self.get(db, collection_id, "collections")
                 if not task or task["state"] != "running":
                     raise RuntimeError("采集任务已结束")
-                task.update(state="ready", phase="draft", message=f"新增 {accepted} 条评论草稿" if accepted else "暂时没有新的合适帖子",
+                task.update(state="running" if workspace_pending else "ready",
+                            phase="cleanup" if workspace_pending else "draft",
+                            message="草稿已保存，正在关闭工作区…" if workspace_pending
+                                    else (f"新增 {accepted} 条评论草稿" if accepted else "暂时没有新的合适帖子"),
                             count=accepted, warnings=warnings[:20], coverage=result.get("coverage", []),
                             updated_at=self.clock().isoformat())
+                if workspace_pending:
+                    task["workspace_cleanup_pending"] = True
                 self.put(db, collection_id, task, "collections")
         return {"ok": True, "count": accepted}
 

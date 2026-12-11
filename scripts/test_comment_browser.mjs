@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import {OWNER,stableJson,sha256,approvalDigest,createMarker,readJson,validateConfig,sameAccount,finishCommentSpace,writeJson} from "./comment_space.mjs";
+import {OWNER,stableJson,sha256,approvalDigest,createMarker,readJson,validateConfig,sameAccount,finishCommentSpace,writeJson,isStartupTab,acquireCommentSpace,platformPage} from "./comment_space.mjs";
 import {validateApproval,invokeSubmissionPermit,executeComment} from "./comment_browser.mjs";
 import {xIdentity,openXSource,verifyXSnapshot,guardXNavigation,selectXReceipt,confirmXParent,submitXComment,numericMetric} from "./comment_x.mjs";
 import {xhsIdentity,openXhsSource,verifyXhsSnapshot,guardXhsNavigation,selectXhsReceipt,xhsRecentLabel,submitXhsComment} from "./comment_xhs.mjs";
@@ -204,4 +204,84 @@ test("login-hidden targets preserve the current task instead of reporting a gene
     const page={evaluate:async()=>view,goto:async()=>{},waitForFunction:async()=>{}};
     await assert.rejects((platform==="x"?openXSource:openXhsSource)(page,a.source_url,a),e=>e.needs_user_action===true&&e.code.includes("LOGIN"));
   }
+});
+
+
+test("Ego startup New Tab is a known blank page; user/unknown pages are not",()=>{
+  for(const url of ["about:blank","chrome://newtab/","chrome://newtab"])
+    assert.equal(isStartupTab({label:"p1",openedBy:"agent",url}),true);
+  for(const tab of [
+    {label:"p1",openedBy:"user",url:"chrome://newtab/"},
+    {label:"p1",openedBy:"unknown",url:"about:blank"},
+    {label:"p2",openedBy:"agent",url:"chrome://newtab/"},
+    {label:"p1",openedBy:"agent",url:"https://wetab.example/"},
+    {label:"p1",openedBy:"agent",url:"chrome://newtab/?user=1"},
+  ])assert.equal(isStartupTab(tab),false);
+});
+test("initial agent New Tab is reused, and completed Space is actually removed",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"comment-startup-test-")),file=path.join(root,"space.json");
+  const oldList=globalThis.listTaskSpaces,oldSpace=globalThis.taskSpace;
+  let startupURL="chrome://newtab/";
+  const initial={label:"p1",openedBy:"agent",url:async()=>startupURL==="chrome://newtab/"?"chrome-extension://fixture/index.html":startupURL,
+    goto:async url=>{assert.equal(url,"about:blank");startupURL=url}};
+  let removed=false,newPages=0,finished=0;
+  const task={spaceId:15,name:"评论工作台 fixture",pages:async()=>[initial],
+    tabs:async()=>[{label:"p1",openedBy:"agent",url:startupURL}],
+    newPage:async()=>{newPages++;throw Error("unnecessary new tab")},
+    finish:async()=>{finished++;removed=true},handOff:async()=>assert.fail("unexpected handoff")};
+  try {
+    globalThis.listTaskSpaces=async()=>removed?[]:[{id:15,name:task.name,createdBy:"agent",pinned:false,profileId:"FixtureProfile",ownership:"agent"}];
+    globalThis.taskSpace=async()=>task;
+    const config=validateConfig({private_root:root,output_dir:root,workspace_file:file,job_id:"fixture"});
+    const ctx=await acquireCommentSpace(config,{x:account});
+    assert.deepEqual(ctx.workspace.initial_blank_labels,["p1"]);
+    assert.equal((await platformPage(ctx,"x")).label,"p1");
+    assert.equal(newPages,0);
+    // An unused default tab is also safe at completion.
+    ctx.workspace.page_labels={};await writeJson(file,ctx.workspace);
+    assert.equal((await finishCommentSpace({...config,reason:"collection_complete"})).closed,true);
+    assert.equal(finished,1);assert.equal((await readJson(file)).state,"closed");
+  } finally {globalThis.listTaskSpaces=oldList;globalThis.taskSpace=oldSpace;await fs.rm(root,{recursive:true,force:true})}
+});
+test("a recorded initial tab that has been navigated is protected",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"comment-navigation-test-")),file=path.join(root,"space.json");
+  const oldList=globalThis.listTaskSpaces,oldSpace=globalThis.taskSpace;
+  let handedOff=0;
+  try {
+    await writeJson(file,{version:1,owner:OWNER,workspace_owner_id:"fixture",space_id:15,profile_id:"FixtureProfile",
+      state:"open",page_labels:{},initial_blank_labels:["p1"],managed_pages:["p1"],operations:{}});
+    globalThis.listTaskSpaces=async()=>[{id:15,profileId:"FixtureProfile",ownership:"agent"}];
+    globalThis.taskSpace=async()=>({tabs:async()=>[{label:"p1",openedBy:"agent",url:"https://example.org/user-page"}],
+      finish:async()=>assert.fail("must preserve navigated tab"),handOff:async()=>handedOff++});
+    const result=await finishCommentSpace({private_root:root,output_dir:root,workspace_file:file,job_id:"fixture",reason:"completed"});
+    assert.equal(result.closed,false);assert.equal(handedOff,1);
+  }finally{globalThis.listTaskSpaces=oldList;globalThis.taskSpace=oldSpace;await fs.rm(root,{recursive:true,force:true})}
+});
+test("native finish that retains the Space is not reported as closed",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"comment-retained-test-")),file=path.join(root,"space.json");
+  const oldList=globalThis.listTaskSpaces,oldSpace=globalThis.taskSpace;
+  let finished=0;
+  try{
+    await writeJson(file,{version:1,owner:OWNER,workspace_owner_id:"fixture",space_id:15,profile_id:"FixtureProfile",
+      state:"open",page_labels:{},initial_blank_labels:["p1"],managed_pages:["p1"],operations:{}});
+    globalThis.listTaskSpaces=async()=>[{id:15,profileId:"FixtureProfile",ownership:finished?"user":"agent"}];
+    globalThis.taskSpace=async()=>({tabs:async()=>[{label:"p1",openedBy:"agent",url:"chrome://newtab/"}],pages:async()=>[],finish:async()=>finished++});
+    const result=await finishCommentSpace({private_root:root,output_dir:root,workspace_file:file,job_id:"fixture",reason:"completed"});
+    assert.equal(result.closed,false);assert.equal(finished,1);assert.equal((await readJson(file)).state,"cleanup_pending");
+  }finally{globalThis.listTaskSpaces=oldList;globalThis.taskSpace=oldSpace;await fs.rm(root,{recursive:true,force:true})}
+});
+
+
+test("completed cleanup may observe a manually closed blocked Space without reclaiming it",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"comment-manual-close-test-")),file=path.join(root,"space.json");
+  const oldList=globalThis.listTaskSpaces,oldSpace=globalThis.taskSpace;
+  try{
+    await writeJson(file,{version:1,owner:OWNER,workspace_owner_id:"fixture",space_id:15,profile_id:"FixtureProfile",
+      state:"blocked",needs_user_action:true,operations:{}});
+    globalThis.listTaskSpaces=async()=>[];
+    globalThis.taskSpace=async()=>assert.fail("no browser acquisition for absent Space");
+    const result=await finishCommentSpace({private_root:root,output_dir:root,workspace_file:file,job_id:"fixture",reason:"completed"});
+    assert.equal(result.closed,true);
+    assert.equal((await readJson(file)).state,"closed");
+  }finally{globalThis.listTaskSpaces=oldList;globalThis.taskSpace=oldSpace;await fs.rm(root,{recursive:true,force:true})}
 });
