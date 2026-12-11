@@ -6,11 +6,11 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=23">
-  <link rel="stylesheet" href="analytics.css?v=1">
-  <link rel="stylesheet" href="comments.css?v=2">
+  <link rel="stylesheet" href="style.css?v=25">
+  <link rel="stylesheet" href="analytics.css?v=2">
+  <link rel="stylesheet" href="comments.css?v=3">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=30"></script>
+  <script type="module" src="app.js?v=33"></script>
   <script type="module" src="regenerate.js?v=2"></script>
 </head>
 <body>
@@ -24,13 +24,13 @@
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.7 4.7"/></symbol>
     <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M7.5 3v4M16.5 3v4M3.5 10h17"/></symbol>
     <symbol id="i-feedback" viewBox="0 0 24 24"><path d="M20.5 11.5a8.5 8.5 0 0 1-8.5 8.5H5l-3 2 1.8-5.2A8.5 8.5 0 1 1 20.5 11.5Z"/><path d="M8 10h8M8 14h5"/></symbol>
+    <symbol id="i-comments" viewBox="0 0 24 24"><path d="M20.5 11.2a8.5 8.5 0 0 1-8.7 8.3H5.1L2 21l1.9-5.5A8.5 8.5 0 1 1 20.5 11.2Z"/><path d="M7.5 9.8h9M7.5 13.9h6"/></symbol>
+    <symbol id="i-analytics" viewBox="0 0 24 24"><path d="M3.5 4.5v15h17"/><path d="m6.5 14 4.2-4.2 3.3 3.3 5-6.1"/><path d="M15.5 7h4v4"/></symbol>
   </svg>
   <header class="masthead">
     <div class="wrap masthead-inner">
       <a class="brand" href="./" aria-label="X 每日选题首页"><span class="brand-mark" aria-hidden="true">𝕏</span>每日选题</a>
       <div class="masthead-actions">
-        <button id="comments-open" type="button" class="feedback-access">评论</button>
-        <button id="analytics-open" type="button" class="feedback-access">复盘</button>
         <div class="batch-history-access">
           <button id="batch-history-open" type="button" class="feedback-access" aria-expanded="false" aria-controls="batch-history-panel"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-calendar"></use></svg>选题历史</button>
           <section id="batch-history-panel" class="batch-history-panel" role="dialog" aria-label="最近 5 天的选题历史" hidden>
@@ -45,6 +45,11 @@
       </div>
     </div>
   </header>
+  <nav class="workbench-nav" id="workbench-float" aria-label="运营工作台">
+    <button class="workbench-grip" type="button" aria-label="移动运营工具栏，方向键移动，Home 恢复默认位置" title="拖拽移动 · 双击复位"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.55"/><circle cx="16" cy="6" r="1.55"/><circle cx="8" cy="12" r="1.55"/><circle cx="16" cy="12" r="1.55"/><circle cx="8" cy="18" r="1.55"/><circle cx="16" cy="18" r="1.55"/></svg></button>
+        <button id="comments-open" type="button" class="workbench-entry workbench-entry-comments" aria-haspopup="dialog"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-comments"></use></svg><span>评论</span></button>
+        <button id="analytics-open" type="button" class="workbench-entry workbench-entry-analytics" aria-haspopup="dialog"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-analytics"></use></svg><span>复盘</span></button>
+      </nav>
   <main class="wrap" id="workspace">
     <div class="desk-heading">
       <div class="intro heading">
@@ -157,7 +162,7 @@
       <section class="publish-panel" hidden aria-label="发布到平台">
         <div class="publish-heading"><h3>发布</h3><span class="publish-media"></span><button class="publish-close secondary" type="button" aria-label="收起发布面板" title="收起">×</button></div>
         <div class="publish-selection" role="group" aria-label="选择发布平台"></div>
-        <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案"></div><button class="publish-copy secondary" type="button">复制</button></div>
+        <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案"></div><div class="publish-edit-tools"><label class="publish-sync" title="同步编辑其他未发布平台的对应字段"><input type="checkbox" checked aria-label="同步编辑"><span>同步编辑</span></label><button class="publish-copy secondary" type="button">复制</button></div></div>
         <div class="publish-editors"></div>
         <p class="publish-notice" role="status" aria-live="polite" hidden></p>
         <div class="publish-results" aria-label="各平台发布状态" aria-live="polite" hidden></div>
@@ -200,13 +205,13 @@
               <a class="project-page" target="_blank" rel="noopener noreferrer" hidden></a>
               <a class="repository-link" target="_blank" rel="noopener noreferrer" hidden></a>
             </div>
-            <details class="selection-reason" hidden>
-              <summary>依据与来源</summary>
+            <section class="selection-reason" hidden aria-label="依据与来源">
+              <h3>依据与来源</h3>
               <p class="reason-metrics" hidden></p>
               <p class="reason-difference"></p>
               <p class="reason-takeaway"></p>
               <div class="details-sources" hidden><ul></ul></div>
-            </details>
+            </section>
             <div class="votes" role="group" aria-label="选题反馈">
               <a class="vote" data-value="1" target="_blank" rel="noopener noreferrer" aria-label="喜欢这个选题，在 GitHub 提交反馈" title="喜欢"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-up"></use></svg></a>
               <a class="vote" data-value="-1" target="_blank" rel="noopener noreferrer" aria-label="不喜欢这个选题，在 GitHub 提交反馈" title="不喜欢"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-down"></use></svg></a>

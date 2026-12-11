@@ -417,3 +417,108 @@ test('adding a selected note and manually recording a comment never requests enq
   ui.selectView('sent','xhs');await flush();
   assert.match(card().querySelector('.comment-account').textContent,/手动记录/);
 });
+
+
+test('manual XHS queue freezes draft, gates one item and reports actual result without native enqueue',async t=>{
+  let data=[1,2].map(n=>item({id:'xhs:'+String(n).padStart(24,'a'),platform:'xhs',
+    source_id:String(n).padStart(24,'a'),source_url:'https://www.xiaohongshu.com/explore/'+String(n).padStart(24,'a'),
+    draft:'审核后文案 '+n,account:xhsBinding}));
+  let paused=false,posts=[];
+  const manualQueue=()=>{
+    const jobs=data.filter(i=>['queued','manual_review','manual_uncertain'].includes(i.state)).map(i=>i.job);
+    const active=jobs.some(j=>j.state==='manual_review'||j.state==='manual_uncertain');
+    return {paused,state:paused?'paused':active?'review':jobs.length?'waiting':'idle',items:jobs,
+      next_job_id:paused||active?null:jobs.find(j=>j.state==='queued')?.id||null};
+  };
+  const makeStatus=()=>status({manual_queue:manualQueue(),counts_by_platform:{
+    x:{pending:1,queued:0,sent:0},xhs:{pending:data.filter(i=>i.state==='ready'||i.state==='failed').length,
+      queued:manualQueue().items.length,sent:data.filter(i=>i.state==='sent').length}}});
+  const {ui,requests}=mount(t,(url,options)=>{
+    if(options.method==='POST'){
+      const body=JSON.parse(options.body);posts.push(body);
+      if(['pause','resume'].includes(body.action)){assert.equal(body.platform,'xhs');paused=body.action==='pause';return reply({ok:true,manual_queue:manualQueue()})}
+      const i=data.findIndex(d=>d.id===body.id||d.job?.id===body.job_id);
+      assert.ok(i>=0);let d=data[i];
+      if(body.action==='enqueue_note')d={...d,draft:body.draft,state:'queued',revision:d.revision+1,job:{id:'manual-job-'+i,platform:'xhs',manual:true,state:'queued',text:body.draft,can_cancel:true}};
+      else if(body.action==='begin_note'){
+        assert.equal(manualQueue().next_job_id,body.job_id);
+        d={...d,state:'manual_review',revision:d.revision+1,job:{...d.job,state:'manual_review',can_cancel:false}};
+      }else if(body.action==='finish_note'){
+        assert.equal(body.outcome,'sent');d={...d,state:'sent',revision:d.revision+1,manual_reported_at:stamp,job:{...d.job,state:'sent',can_cancel:false}};
+      }else if(body.action==='cancel')d={...d,state:'ready',revision:d.revision+1,job:{...d.job,state:'cancelled',can_cancel:false}};
+      else throw Error('unexpected '+body.action);
+      data[i]=d;return reply({ok:true,item:d,job:d.job});
+    }
+    if(url.pathname.endsWith('/status'))return reply(makeStatus());
+    const view=url.searchParams.get('view'),platform=url.searchParams.get('platform');
+    return reply({items:platform==='x'?[item()]:data.filter(d=>view==='pending'?d.state==='ready':view==='sent'?d.state==='sent':['queued','manual_review','manual_uncertain'].includes(d.state))});
+  });
+  ui.open();await ui.refresh();ui.selectView('pending','xhs');await flush();
+  const editor=card().querySelector('textarea');
+  editor.value='确切的手动评论';editor.dispatchEvent(new Event('input',{bubbles:true}));
+  byText('加入队列',card()).click();await flush();
+  assert.deepEqual(posts[0],{action:'enqueue_note',id:data[0].id,revision:1,draft:'确切的手动评论'});
+  byText('加入队列',card()).click();await flush();
+  ui.selectView('queue','xhs');await flush();
+  assert.equal(document.querySelectorAll('.comment-card').length,2);
+  let starts=[...document.querySelectorAll('.comment-card')].map(c=>byText('去发布',c));
+  assert.deepEqual(starts.map(b=>b.disabled),[false,true]);
+  document.querySelector('[data-comments-pause]').click();await flush();
+  assert.deepEqual(posts[2],{action:'pause',platform:'xhs'});
+  assert.equal(byText('去发布',card()).disabled,true);
+  document.querySelector('[data-comments-pause]').click();await flush();
+  assert.deepEqual(posts[3],{action:'resume',platform:'xhs'});
+  byText('去发布',card()).click();await flush();
+  assert.deepEqual(posts[4],{action:'begin_note',job_id:'manual-job-0',revision:2});
+  assert.equal(card().querySelector('textarea').hidden,true);
+  assert.equal(card().querySelector('.comment-sent-copy').textContent,'确切的手动评论');
+  assert.ok([...card().querySelectorAll('a')].some(a=>a.textContent==='打开笔记 ↗'&&!a.hidden&&a.href===data[0].source_url));
+  assert.equal(byText('取消排队',card()),undefined);
+  assert.ok(byText('结果待核对',card()));
+  window.confirm=()=>false;
+  byText('已发布',card()).click();await flush();assert.equal(posts.length,5);
+  window.confirm=()=>true;
+  byText('已发布',card()).click();await flush();
+  assert.deepEqual(posts[5],{action:'finish_note',job_id:'manual-job-0',revision:3,outcome:'sent'});
+  assert.equal(byText('去发布',card()).disabled,false);
+  byText('取消排队',card()).click();await flush();
+  assert.deepEqual(posts[6],{action:'cancel',job_id:'manual-job-1'});
+  assert.equal(posts.some(p=>p.action==='enqueue'),false);
+  ui.selectView('sent','xhs');await flush();
+  assert.match(card().querySelector('.comment-account').textContent,/手动记录/);
+});
+
+
+test('X reading view supports 100 archived sources without drafting or enqueueing',async t=>{
+  let limit=100,posts=[];
+  const all=Array.from({length:120},(_,i)=>({id:'x:'+String(987654321000+i),platform:'x',
+    source_url:'https://x.com/game_author/status/'+String(987654321000+i),
+    author:'游戏作者',text:'关于游戏渲染的原帖正文 '+i,observed_at:stamp}));
+  const makeStatus=()=>status({settings:{...status().settings,reading_limit:limit,limits:{x:12,xhs:12}}});
+  const {ui,requests}=mount(t,(url,options)=>{
+    if(options.method==='POST'){
+      const body=JSON.parse(options.body);posts.push(body);
+      assert.equal(body.action,'reading_limit');limit=body.limit;return reply({settings:makeStatus().settings});
+    }
+    if(url.pathname.endsWith('/status'))return reply(makeStatus());
+    return reply({items:url.searchParams.get('view')==='candidates'?all.slice(0,limit):[item()]});
+  });
+  ui.open();await ui.refresh();
+  document.querySelector('[data-view="candidates"]').click();await flush();
+  assert.equal(document.querySelectorAll('[data-reading-id]').length,100);
+  assert.equal(card().querySelector('textarea'),null);
+  assert.equal(card().querySelector('button'),null);
+  const count=document.querySelector('[data-comments-limit]');
+  assert.equal(count.value,'100');
+  assert.equal(count.max,'100');
+  count.value='65';count.dispatchEvent(new Event('change'));await flush();
+  assert.deepEqual(posts,[{action:'reading_limit',limit:65}]);
+  assert.equal(document.querySelectorAll('[data-reading-id]').length,65);
+  document.querySelector('[data-comments-collect]').click();await flush();
+  assert.equal(posts.length,1);
+  ui.selectView('pending','x');await flush();
+  assert.equal(count.value,'12');
+  assert.equal(count.max,'24');
+  ui.selectView('pending','xhs');await flush();
+  assert.equal(document.querySelector('[data-view="candidates"]').hidden,true);
+});

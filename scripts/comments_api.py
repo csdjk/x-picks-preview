@@ -50,10 +50,18 @@ def post(handler):
             result = service.collect(platform=payload.get("platform", "x"))
         elif action == "limit" and keys == {"action", "platform", "limit"}:
             result = service.configure_limit(payload["platform"], payload["limit"])
+        elif action == "reading_limit" and keys == {"action", "limit"}:
+            result = service.configure_reading_limit(payload["limit"])
         elif action == "add_note" and keys == {"action", "url", "text", "draft"}:
             result = service.add_note(payload["url"], payload["text"], payload["draft"])
         elif action == "mark_note_done" and keys == {"action", "id", "revision", "draft"}:
             result = service.mark_note_done(payload["id"], payload["revision"], payload["draft"])
+        elif action == "enqueue_note" and keys == {"action", "id", "revision", "draft"}:
+            result = service.enqueue_note(payload["id"], payload["revision"], payload["draft"])
+        elif action == "begin_note" and keys == {"action", "job_id", "revision"}:
+            result = service.begin_note(payload["job_id"], payload["revision"])
+        elif action == "finish_note" and keys == {"action", "job_id", "revision", "outcome"}:
+            result = service.finish_note(payload["job_id"], payload["revision"], payload["outcome"])
         elif action == "save" and keys == {"action", "id", "revision", "draft"}:
             result = service.save(payload["id"], payload["revision"], payload["draft"])
         elif action == "enqueue" and keys == {"action", "id", "revision", "draft", "account_id"}:
@@ -68,6 +76,8 @@ def post(handler):
             result = service.reconcile(payload["job_id"])
         elif action in {"pause", "resume"} and keys == {"action"}:
             result = service.pause(action == "pause")
+        elif action in {"pause", "resume"} and keys == {"action", "platform"} and payload["platform"] == "xhs":
+            result = service.pause_notes(action == "pause")
         elif action == "settings" and keys == {"action", "enabled"}:
             result = service.configure(payload["enabled"])
         else:

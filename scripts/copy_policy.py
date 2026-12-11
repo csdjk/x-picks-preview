@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 EDITORIAL_RULES = """先读完整原帖正文、展开内容和已核实的一手资料，先理解主题、作者要传达的事实和读者价值，再用画面补充。没有正文才以视觉为主，禁止用封面想象视频动作。
 标题和每个平台的正文都要让读者不看图也能知道具体游戏、工具、作品或模型名称。首句优先交代对象和核心发现；必要的金额、版本、密码、条件、操作步骤不能因为平台文案较短而丢失。先提炼核心事实，再独立改写；不要用泛泛的画面解说代替信息。
 用本账号分享有趣发现的自然中文，少套话。禁用“原帖称”“据原帖”“作者表示”“原帖提到”“画面中可以看到”“视频中展示了”等转述模板；不自动附“原帖 @账号”或来源履历。可自然提及有价值的作者贡献，尊重必要署名及平台转载声明。不得虚构亲测、原创、上市状态、开源许可、价格或效果。对未经证实的用户指定线索，明确写尚未确认、传闻或待核实，不把推测写成事实；自动选题仍不得选未经证实的传闻。
-发帖正文仅在确有经核实的主项目开源仓库、官方产品页、作品官网或官方体验入口时加一个直达链接，单列最后一行。优先上游仓库。X/Twitter 原帖及其他社交、转载、资讯、聚合或推广地址只保留在选题来源元数据中，不附入正文；没有符合条件的链接就不加。不得删改作者公开的完整原始提示词。"""
+发帖正文仅在确有经核实的主项目开源仓库、官方产品页、作品官网或官方体验入口时加一个直达链接，单列最后一行。优先上游仓库。所有发布平台（含 X 本身）的正文均不附 X/Twitter 原帖直链、t.co 短链；其他社交、转载、资讯、聚合或推广地址只保留在选题来源元数据中，不附入正文；没有符合条件的链接就不加。不得删改作者公开的完整原始提示词。"""
 
 # Avoid treating a social post, shortened URL, paper/news article or aggregator
 # as a project home. Other hosts still require editorial verification of identity.
@@ -26,6 +26,45 @@ TEMPLATE = re.compile(
     r"作者\s*(?:表示|称|提到|指出|介绍称)|根据(?:原帖|帖子)(?:描述|内容)|"
     r"画面中(?:可以|能够|能)看到|视频(?:中)?(?:展示了|展示的是)|"
     r"^(?:素材来源|原作者|原帖)\s*[:：@]", re.M)
+
+
+# Source metadata and publication copy are separate. Preserve project links,
+# author attribution and verified verbatim prompts; discard X post/short URLs
+# in editable legacy drafts as well as newly created publication snapshots.
+SOCIAL_URL = re.compile(r'https?://[^\s<>"\'，。！？；、）】》)\]]+', re.I)
+EMPTY_SOURCE_LINE = re.compile(r"^[ \t]*(?:(?:[-*•]\s*)?(?:X\s*原帖|原帖(?:链接|地址)?|原文(?:链接|地址)?|素材来源|来源(?:链接)?|参考链接|原作者链接|Source|Original post)\s*[:：]?)?[ \t]*$", re.I)
+
+def without_social_source_links(text, literal=None):
+    if not isinstance(text, str):
+        return text
+    marker = "\x00verified-source-prompt\x00"
+    protected = bool(literal and isinstance(literal, str) and literal in text and marker not in text)
+    checked = text.replace(literal, marker, 1) if protected else text
+    changed = False
+    def remove(match):
+        nonlocal changed
+        try:
+            host = (urlsplit(match[0]).hostname or "").lower().rstrip(".")
+        except ValueError:
+            return match[0]
+        if any(host == domain or host.endswith("." + domain) for domain in ("x.com", "twitter.com", "t.co", "twimg.com")):
+            changed = True
+            return ""
+        return match[0]
+    # Keep line breaks that belonged to the surrounding prose. Only remove a
+    # source label when it would otherwise be left as an empty URL-only line.
+    lines = []
+    for line in checked.split("\n"):
+        cleaned = SOCIAL_URL.sub(remove, line)
+        if cleaned != line:
+            cleaned = re.sub(r"\[([^\]\n]*)\]\(\)", r"\1", cleaned).rstrip()
+            if not cleaned.strip() or EMPTY_SOURCE_LINE.fullmatch(cleaned):
+                continue
+        lines.append(cleaned)
+    if not changed:
+        return text
+    result = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return result.replace(marker, literal, 1) if protected else result
 
 
 def project_resource(url):

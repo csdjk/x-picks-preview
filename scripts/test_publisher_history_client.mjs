@@ -23,7 +23,7 @@ async function harness(t) {
   });
   const source = (await readFile(new URL('../site/publisher.js', import.meta.url), 'utf8'))
     .replace(/from '\.\/publication-history\.js\?v=\d+'/, 'from ' + JSON.stringify(historyURL))
-    + '\nexport {makeModel, selectedWork, platformReport, workspaceNotice, active, applyReport, draw, submit, platformAction, beginSelection, choosePlatforms, firstTab};\n';
+    + '\nexport {makeModel, selectedWork, platformReport, workspaceNotice, active, applyReport, draw, submit, platformAction, beginSelection, choosePlatforms, firstTab, changeCopy, invalidCopy, synchronizeField};\n';
   const publisher = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
   return {history, publisher};
 }
@@ -295,4 +295,58 @@ test('a stale retry click cannot resubmit a published or uncertain platform', as
   model.job.platforms.xhs = {state: 'blocked', can_retry: false, intent: 'publish'};
   await p.platformAction(model, {markSource: () => 'source'}, 'retry', 'xhs');
   assert.deepEqual(calls, []);
+});
+
+
+test('synchronized body reaches all editable platforms, including unselected ones, without source URLs', async t => {
+  const {publisher:p}=await harness(t);
+  const model=p.makeModel(entry,'new');
+  model.copy={x:{body:'原文'},...Object.fromEntries(['xhs','douyin','kuaishou','bilibili','channels'].map(key=>[key,{title:'原有标题文字',body:'平台旧稿',tags:['AI']}]))};
+  assert.equal(model.sync,true);
+  model.selected=['xhs'];
+  const body='两项核心事实：120 位动画师，3 万张手绘帧。\n\n原作者：@riotgames\n\nhttps://x.com/riotgames/status/2130724162570523110';
+  p.changeCopy(model,'xhs','body',body);
+  for(const value of Object.values(model.copy)){
+    assert.equal(value.body,'两项核心事实：120 位动画师，3 万张手绘帧。\n\n原作者：@riotgames');
+  }
+  p.changeCopy(model,'bilibili','title','一个很长的标题，这里包含标点和足够多的字供各个平台适配。');
+  assert.ok(model.copy.xhs.title.length<=20);
+  assert.ok(model.copy.douyin.title.length<=30);
+  assert.ok(model.copy.channels.title.length<=16);
+  assert.match(model.copy.channels.title,/^[\p{L}\p{N}]+$/u);
+  assert.equal('title' in model.copy.x,false);
+  p.changeCopy(model,'bilibili','tags',['一','二','三','四','五','六','七','八']);
+  assert.equal(model.copy.xhs.tags.length,5);
+  assert.equal(model.copy.bilibili.tags.length,8);
+  assert.equal('tags' in model.copy.x,false);
+});
+test('sync respects immutable history, unresolved submissions, and switch off', async t => {
+  const {publisher:p}=await harness(t);
+  const model=p.makeModel(entry,'same');
+  const original={...structuredClone(copy),douyin:{title:'旧标题',body:'实际发布正文\n\nhttps://x.com/artist/status/123',tags:['AI']},
+    kuaishou:{title:'待核实标题',body:'待核实正文',tags:['AI']},channels:{title:'旧平台内容分享',body:'原稿',tags:['AI']}};
+  model.copy=structuredClone(original);
+  model.job={id:'job',event:entry.id,edition:'same',state:'partial',platforms:{douyin:{state:'published'},kuaishou:{state:'uncertain'}}};
+  p.changeCopy(model,'xhs','body','同步后新文案');
+  assert.deepEqual(model.copy.douyin,original.douyin);
+  assert.deepEqual(model.copy.kuaishou,original.kuaishou);
+  assert.equal(model.copy.x.body,'同步后新文案');
+  assert.equal(model.copy.channels.body,'同步后新文案');
+  model.sync=false;
+  p.changeCopy(model,'xhs','body','独立文案');
+  assert.equal(model.copy.xhs.body,'独立文案');
+  assert.equal(model.copy.x.body,'同步后新文案');
+  model.sync=true;model.selected=['channels'];
+  p.changeCopy(model,'xhs','body','关键事实'.repeat(300));
+  assert.equal(model.copy.channels.body.length,1200);
+  assert.match(p.invalidCopy(model),/视频号正文/);
+});
+test('link cleanup keeps verified prompts, author names, GitHub and lookalike hosts intact',async t=>{
+  const {publisher:p}=await harness(t);
+  const text='原文正文\n素材来源：https://twitter.com/a/status/12?s=20\n原作者：@a\n\nhttps://github.com/a/project';
+  assert.equal(p.withoutSourceLinks(text), '原文正文\n原作者：@a\n\nhttps://github.com/a/project');
+  assert.equal(p.withoutSourceLinks('作品 https://x.com.evil.test/path'),'作品 https://x.com.evil.test/path');
+  const literal='  原始提示词  https://x.com/a/status/1\n  preserve  ';
+  assert.equal(p.withoutSourceLinks('介绍\n\n'+literal+'\n\nhttps://x.com/a/status/2',{generation_prompt:{text:literal}}),'介绍\n\n'+literal);
+  assert.equal(p.withoutSourceLinks('新稿\n原帖：https://t.co/example'),'新稿');
 });

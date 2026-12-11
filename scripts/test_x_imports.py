@@ -114,7 +114,13 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(new["entry"]["body"],"新版正文")
         historical = imported_entry(self.root,old["entry"]["id"],old["edition"])
         self.assertEqual(historical[1]["body"],old["entry"]["body"])
-        self.assertEqual(self.publish.status(old["edition"],old["entry"]["id"])["copy"]["x"]["body"],old["entry"]["body"])
+        # The archived import remains immutable, but its editable publish copy
+        # follows the current no-X-source-links policy.
+        self.assertIn(URL, historical[1]["body"])
+        self.assertEqual(self.publish.status(old["edition"],old["entry"]["id"])["copy"]["x"]["body"],
+                         old["entry"]["body"].removesuffix("\n\n" + URL))
+        self.assertEqual(imported_entry(self.root,old["entry"]["id"],old["edition"])[1]["body"],
+                         old["entry"]["body"])
         self.assertEqual(self.publish.status(new["edition"],new["entry"]["id"])["copy"]["x"]["body"],"新版正文")
         self.assertEqual(self.generate.call_count,2)
         self.run_local.assert_not_called()

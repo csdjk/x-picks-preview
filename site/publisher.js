@@ -13,16 +13,103 @@ const stateNames = {queued: '等待中', preparing: '准备素材', ready: '草�
 const models = new Map();
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 let preferences = ['x', 'xhs'];
+let syncPreference = true;
 let stored = {};
 try {
   const value = JSON.parse(localStorage.getItem(storeKey));
   if (value && typeof value === 'object') {
     stored = value.records && typeof value.records === 'object' ? value.records : {};
+    syncPreference = value.sync !== false;
     if (Array.isArray(value.selection) && value.selection.length && value.selection.every(key => names[key])) {
       preferences = [...new Set(value.selection)];
     }
   }
 } catch {}
+
+// Keep source URLs in the source panel, not in editable captions.
+// Never rewrite an explicitly preserved verbatim generation prompt.
+export function withoutSourceLinks(text, entry) {
+  if (typeof text !== 'string') return text;
+  const literal = entry?.generation_prompt?.text;
+  const marker = '\u0000verified-source-prompt\u0000';
+  const protect = typeof literal === 'string' && literal.length && text.includes(literal) && !text.includes(marker);
+  const checked = protect ? text.replace(literal, marker) : text;
+  let changed = false;
+  const cleaned = checked.split('\n').flatMap(line => {
+    let value = line.replace(/https?:\/\/[^\s<>"'，。！？；、）】》)\]]+/gi, url => {
+      let host;
+      try { host = new URL(url).hostname.toLowerCase().replace(/\.$/, ''); } catch { return url; }
+      if (['x.com','twitter.com','t.co','twimg.com'].some(domain => host === domain || host.endsWith('.' + domain))) {
+        changed = true; return '';
+      }
+      return url;
+    });
+    if (value !== line) {
+      value = value.replace(/\[([^\]\n]*)\]\(\)/g, '$1').trimEnd();
+      if (!value.trim() || /^[ \t]*(?:[-*•]\s*)?(?:X\s*原帖|原帖(?:链接|地址)?|原文(?:链接|地址)?|素材来源|来源(?:链接)?|参考链接|原作者链接|Source|Original post)\s*[:：]?[ \t]*$/i.test(value)) return [];
+    }
+    return [value];
+  }).join('\n');
+  if (!changed) return text;
+  const result = cleaned.replace(/\n{3,}/g, '\n\n').trim();
+  return protect ? result.replace(marker, () => literal) : result;
+}
+
+const fallbackLimits = {
+  x: {body:2500}, xhs:{title:20,body:1000,tags:5}, douyin:{title:30,body:1000,tags:5},
+  kuaishou:{title:30,body:500,tags:5,body_includes_title:true},
+  bilibili:{title:80,body:2000,tags:10,min_tags:1,body_excludes_tags:true},
+  channels:{title:16,body:1000,tags:5,min_title:6,title_alphanumeric:true}
+};
+function limitFor(model, platform) {
+  return {...fallbackLimits[platform], ...model.limits?.[platform]};
+}
+function editablePlatform(model, key) {
+  const state = platformReport(model, key)?.state;
+  return !['published','uncertain','queued','preparing','publishing'].includes(state);
+}
+function cleanEditableCopy(model) {
+  if (!model.copy) return;
+  for (const key of platforms) {
+    if (usablePart(model.copy[key], key) && editablePlatform(model, key)) {
+      model.copy[key].body = withoutSourceLinks(model.copy[key].body, model.entry);
+    }
+  }
+}
+// Adapt corresponding fields independently. Never silently truncate factual
+// body text: invalidCopy reports the destination's budget before publishing.
+function fitSyncedTitle(text, limit) {
+  let value = text.replace(/\s+/g, ' ').trim();
+  if (!value) return '';
+  if (limit.title_alphanumeric) {
+    value = Array.from(value).filter(char => /^[\p{L}\p{N}]$/u.test(char)).join('');
+    if (!value) return '';
+  }
+  if (limit.title && value.length > limit.title) {
+    let clipped = '';
+    for (const char of value) {
+      if ((clipped + char).length > limit.title) break;
+      clipped += char;
+    }
+    value = clipped.trimEnd();
+  }
+  return value;
+}
+function fitSyncedTags(tags, limit) {
+  const values = [...new Set(tags)].filter(tag => tag.length <= 20 && /^[\p{L}\p{N}_-]+$/u.test(tag));
+  return values.slice(0, limit.tags ?? values.length);
+}
+function synchronizeField(model, source, field, value) {
+  if (model.sync === false) return;
+  for (const key of model.available || platforms) {
+    if (key === source || !usablePart(model.copy?.[key], key) || !editablePlatform(model, key)) continue;
+    if (key === 'x' && field !== 'body') continue;
+    const limit = limitFor(model, key);
+    if (field === 'body') model.copy[key].body = value;
+    else if (field === 'title') model.copy[key].title = fitSyncedTitle(value, limit);
+    else if (field === 'tags') model.copy[key].tags = fitSyncedTags(value, limit);
+  }
+}
 
 function keyFor(edition, event) { return edition + '/' + event; }
 function usablePart(value, platform) {
@@ -89,7 +176,7 @@ function persist(model) {
   for (const key of keys.slice(0, Math.max(0, keys.length - 80))) {
     if (!active({job: stored[key]?.job})) delete stored[key];
   }
-  try { localStorage.setItem(storeKey, JSON.stringify({selection: preferences, records: stored})); } catch {}
+  try { localStorage.setItem(storeKey, JSON.stringify({selection: preferences, sync: syncPreference, records: stored})); } catch {}
 }
 function makeModel(entry, edition) {
   const key = keyFor(edition, entry.id);
@@ -102,10 +189,11 @@ function makeModel(entry, edition) {
   const available = compatiblePlatforms(entry, saved?.job);
   const selected = (saved?.selected?.filter?.(platform => names[platform]) || preferences).filter(key => available.includes(key));
   const model = {key, entry, edition, available, limits: {}, selected: selected.length ? selected : ['x', 'xhs'],
-    copy: usableCopy(saved?.copy) ? clone(saved.copy) : null, edited: Boolean(saved?.edited),
+    copy: usableCopy(saved?.copy) ? clone(saved.copy) : null, edited: Boolean(saved?.edited), sync: syncPreference,
     job: saved?.job?.event === entry.id && saved.job.edition === edition ? saved.job : null,
     tab: names[saved?.tab] ? saved.tab : 'xhs', views: new Set(), loaded: false,
     pending: false, message: '', disconnected: false, timer: 0, revision: 0, failures: 0, requested: false};
+  cleanEditableCopy(model);
   models.set(key, model);
   return model;
 }
@@ -162,6 +250,7 @@ function applyReport(model, report, submitted = false) {
     if (job && (job.event !== model.entry.id || job.edition !== model.edition)) throw new Error('任务与当前选题不一致。');
     model.job = job;
   }
+  cleanEditableCopy(model);
   // Persist the publication receipt before any UI can mark this item complete.
   ingestPublicationReport(report, {entry: model.entry, edition: model.edition, copy: model.copy});
   model.loaded = true;
@@ -289,6 +378,7 @@ async function submit(model, view, action, platforms = selectedWork(model), reso
       return;
     }
   }
+  cleanEditableCopy(model);
   model.pending = true;
   model.revision++;
   clearTimeout(model.timer);
@@ -343,7 +433,10 @@ async function platformAction(model, view, action, key) {
 
 function changeCopy(model, platform, field, value) {
   if (!model.copy) return;
+  if (!editablePlatform(model, platform) || active(model) || model.pending || model.routing || !usablePart(model.copy[platform], platform)) return;
+  if (field === 'body') value = withoutSourceLinks(value, model.entry);
   model.copy[platform][field] = value;
+  synchronizeField(model, platform, field, value);
   model.edited = true;
   persist(model);
   draw(model);
@@ -351,7 +444,7 @@ function changeCopy(model, platform, field, value) {
 function invalidCopy(model) {
   if (!model.copy) return '正在读取文案…';
   for (const key of selectedWork(model)) {
-    const copy = model.copy[key], limit = model.limits[key] || {};
+    const copy = model.copy[key], limit = limitFor(model, key);
     if (!usablePart(copy, key)) return '正在读取' + names[key] + '文案…';
     if (!copy.body.trim()) return names[key] + '正文不能为空。';
     if (key !== 'x') {
@@ -473,6 +566,7 @@ export function mountPublisher(detail, entry, options) {
   const check = query('.publish-check');
   const local = query('.publish-local');
   const copyButton = query('.publish-copy');
+  const sync = query('.publish-sync input');
   const legacy = query('.publish-legacy');
   const fields = buildPlatformEditors(panel);
   const rows = Object.fromEntries(platforms.map(key => [key, platformRow(key)]));
@@ -482,12 +576,13 @@ export function mountPublisher(detail, entry, options) {
   local.href = 'http://127.0.0.1:18741/?pick=' + encodeURIComponent(entry.id);
   const media = entry.media;
   const kind = media?.preview_video || media?.type === 'video' ? '视频' : media ? '图片' : '纯文字';
-  setText(query('.publish-media'), kind + (media ? ' · 自动附上当前素材' : ''));
+  setText(query('.publish-media'), kind);
   const view = {detail, history: Boolean(options.history), markSource: options.markSource, render() {
     const busy = active(model);
     const unavailable = !model.loaded || model.disconnected || model.recover;
     const selected = selectedWork(model);
     const locked = model.pending || model.routing || busy;
+    if (sync) { sync.checked = model.sync !== false; sync.disabled = locked; }
     const tab = firstTab(model);
     const history = publicationFor(model.entry.id);
     const allDone = model.selected.length ? model.selected.every(key => platformReport(model, key)?.state === 'published')
@@ -520,7 +615,7 @@ export function mountPublisher(detail, entry, options) {
     }
     for (const counter of detail.querySelectorAll('.publish-title-count')) {
       const key = counter.dataset.platform, length = (model.copy?.[key]?.title || '').length;
-      const max = model.limits[key]?.title;
+      const max = limitFor(model, key).title;
       setText(counter, length + (max ? '/' + max : ''));
       counter.dataset.over = String(Boolean(max && length > max));
     }
@@ -597,6 +692,12 @@ export function mountPublisher(detail, entry, options) {
       fetchState(model);
     }
   }
+  sync?.addEventListener('change', () => {
+    if (active(model) || model.pending || model.routing) return;
+    syncPreference = sync.checked;
+    for (const item of models.values()) { item.sync = syncPreference; draw(item); }
+    persist(model);
+  });
   opener.addEventListener('click', () => toggle(panel.hidden));
   query('.publish-close').addEventListener('click', () => toggle(false));
   panel.addEventListener('keydown', event => {
@@ -633,8 +734,18 @@ export function mountPublisher(detail, entry, options) {
     });
   }
   for (const [platform, values] of Object.entries(fields)) for (const [field, node] of Object.entries(values)) {
-    node.addEventListener('input', () => changeCopy(model, platform, field, field === 'tags'
-      ? [...new Set(node.value.split(/[\s#＃,，]+/u).map(value => value.trim()).filter(Boolean))] : node.value));
+    node.addEventListener('input', () => {
+      if (field === 'body') {
+        const clean = withoutSourceLinks(node.value, model.entry);
+        if (clean !== node.value) {
+          const at = node.selectionStart;
+          node.value = clean;
+          node.setSelectionRange?.(Math.min(at, clean.length), Math.min(at, clean.length));
+        }
+      }
+      changeCopy(model, platform, field, field === 'tags'
+        ? [...new Set(node.value.split(/[\s#＃,，]+/u).map(value => value.trim()).filter(Boolean))] : node.value);
+    });
   }
   main.addEventListener('click', () => submit(model, view, 'publish'));
   prepare.addEventListener('click', () => submit(model, view, 'prepare'));

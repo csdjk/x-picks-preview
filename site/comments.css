@@ -1,6 +1,6 @@
-.comments-open { position:relative; border:0; padding:0; background:transparent; white-space:nowrap; }
+.comments-open { position:relative; white-space:nowrap; }
 .comments-open[data-state=running]::after { content:""; width:5px; height:5px; border-radius:50%; background:var(--accent); }
-.comments-panel { position:fixed; z-index:60; top:68px; right:max(16px,calc((100vw - 1440px)/2)); display:flex; flex-direction:column; width:min(860px,calc(100vw - 32px)); height:min(850px,calc(100dvh - 90px)); min-width:0; overflow:hidden; color:var(--ink); background:#101012fa; border:1px solid var(--line-strong); border-radius:16px; box-shadow:0 24px 90px #000b; backdrop-filter:blur(20px); animation:comments-enter var(--motion-view,210ms) var(--ease-out) both; }
+.comments-panel { position:fixed; z-index:60; top:var(--workbench-panel-top,68px); right:max(16px,calc((100vw - 1440px)/2)); display:flex; flex-direction:column; width:min(860px,calc(100vw - 32px)); height:min(850px,calc(100dvh - var(--workbench-panel-top,68px) - 16px)); min-width:0; overflow:hidden; color:var(--ink); background:#101012fa; border:1px solid var(--line-strong); border-radius:16px; box-shadow:0 24px 90px #000b; backdrop-filter:blur(20px); animation:comments-enter var(--motion-view,210ms) var(--ease-out) both; }
 .comments-heading { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:20px 24px 15px; flex:none; }
 .comments-heading h2 { font-size:20px; letter-spacing:-.025em; }
 .comments-heading p { margin-top:5px; color:var(--quiet); font-size:11px; line-height:1.5; }
@@ -75,7 +75,7 @@
  .comments-tabs button:not([aria-selected=true]):hover,.comment-quiet:hover { color:var(--ink); background:var(--hover); }
 }
 @media (max-width:700px) {
- .comments-panel { top:60px; right:8px; width:calc(100vw - 16px); height:calc(100dvh - 72px); border-radius:13px; }
+ .comments-panel { top:var(--workbench-panel-top,60px); right:8px; width:calc(100vw - 16px); height:calc(100dvh - var(--workbench-panel-top,60px) - 12px); border-radius:13px; }
  .comments-heading { padding:15px 14px 12px; gap:10px; }
  .comments-heading h2 { font-size:18px; }
  .comments-heading p { max-width:200px; font-size:10px; }

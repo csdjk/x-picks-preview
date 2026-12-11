@@ -1301,6 +1301,31 @@ class PlatformCopyTest(unittest.TestCase):
         result["xhs"]["tags"].append("不应影响源稿")
         self.assertEqual(entry["xhs"]["tags"], COPY["xhs"]["tags"])
 
+    def test_legacy_source_links_removed_on_all_platforms_without_mutating_source(self):
+        from copy_policy import without_social_source_links
+        url = "https://x.com/artist/status/1234567890123456789"
+        entry = copy.deepcopy(ENTRY)
+        entry.pop("repository")
+        entry["url"] = url
+        entry["body"] = "120 位动画师，3 万张手绘帧。\n\n原作者：@artist\n\n" + url
+        entry["showcase"] = {"post": url}
+        entry["media"]["source"] = url
+        before = copy.deepcopy(entry)
+        result = default_copy(entry, PLATFORM_ORDER)
+        for key, part in result.items():
+            self.assertNotIn("https://x.com/", part["body"], key)
+            self.assertIn("120 位动画师", part["body"])
+            self.assertIn("@artist", part["body"])
+        self.assertEqual(entry, before)
+        self.assertEqual(source_credit(entry)["source_url"], url)
+        submitted = copy.deepcopy(result)
+        for part in submitted.values():
+            part["body"] += "\n\n素材来源：" + url
+        self.assertEqual(validate_copy(submitted, PLATFORM_ORDER, entry), result)
+        literal = "  literal https://x.com/artist/status/123\n  spaces  "
+        self.assertEqual(without_social_source_links("正文\n\n" + literal + "\n\n" + url, literal), "正文\n\n" + literal)
+        self.assertEqual(without_social_source_links("正文 https://x.com.evil.test/path"), "正文 https://x.com.evil.test/path")
+
     def test_xiaohongshu_title_uses_utf16_and_body_budget_includes_topics(self):
         good = {"title": "😀" * 10, "body": "字" * 995, "tags": ["AI"]}
         self.assertEqual(validate_xhs(good), good)

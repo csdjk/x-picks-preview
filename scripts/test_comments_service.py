@@ -336,6 +336,132 @@ class CommentServiceTests(unittest.TestCase):
         self.assertRaises(RuntimeError,self.service.add_note,url,"重新添加","")
         self.assertRaises(ValueError,self.service.mark_note_done,self.add()["id"],1,"错误平台")
 
+    def test_manual_queue_fifo_pause_cancel_and_restart(self):
+        def note(n):
+            return self.service.add_note("https://www.xiaohongshu.com/explore/" + ("%024x" % n),
+                                         "用户选定的笔记", "人工编辑的评论草稿")["item"]
+        a, b, c = note(1), note(2), note(3)
+        qa = self.service.enqueue_note(a["id"], a["revision"], "第一条已审核文案")
+        qb = self.service.enqueue_note(b["id"], b["revision"], "第二条已审核文案")
+        qc = self.service.enqueue_note(c["id"], c["revision"], "第三条已审核文案")
+        ja,jb,jc = [q["job"]["id"] for q in (qa,qb,qc)]
+        self.assertEqual(self.launches, [])
+        status = self.service.status()
+        self.assertEqual(status["queue"]["items"], [])
+        self.assertEqual(status["manual_queue"]["next_job_id"], ja)
+        self.assertEqual(status["counts_by_platform"]["xhs"]["queued"], 3)
+        self.assertEqual([x["id"] for x in self.service.items("queue","xhs")["items"]], [a["id"],b["id"],c["id"]])
+        with self.assertRaises(RuntimeError):
+            self.service.enqueue_note(a["id"], a["revision"], "重复加入")
+        with self.assertRaises(RuntimeError):
+            self.service.begin_note(jb, qb["item"]["revision"])
+        with self.assertRaises(RuntimeError):
+            self.service.finish_note(ja, qa["item"]["revision"], "sent")
+        self.service.pause_notes(True)
+        self.assertFalse(self.service.status()["queue"]["paused"])
+        with self.assertRaises(RuntimeError):
+            self.service.begin_note(ja, qa["item"]["revision"])
+        self.service.pause_notes(False)
+        review=self.service.begin_note(ja, qa["item"]["revision"])
+        self.assertEqual(review["job"]["state"], "manual_review")
+        self.assertEqual(review["job"]["text"], "第一条已审核文案")
+        self.assertFalse(review["job"]["can_cancel"])
+        with self.assertRaises(RuntimeError):
+            self.service.cancel(ja)
+        self.assertIsNone(self.service.status()["manual_queue"]["next_job_id"])
+        with self.assertRaises(RuntimeError):
+            self.service.begin_note(jb, qb["item"]["revision"])
+        self.assertFalse(self.service.permit(ja,"0"*32,"no")["allowed"])
+        reopened=Comments(self.root, launcher=lambda *args: self.fail("manual tasks must not launch a worker"))
+        reopened.kick()
+        self.assertEqual(reopened.item(a["id"])["state"], "manual_review")
+        uncertain=reopened.finish_note(ja, review["item"]["revision"], "uncertain")
+        self.assertEqual(uncertain["item"]["state"], "manual_uncertain")
+        self.assertTrue(reopened.status()["manual_queue"]["paused"])
+        with self.assertRaises(RuntimeError):
+            reopened.pause_notes(False)
+        self.assertFalse(reopened.status()["queue"]["paused"])
+        done=reopened.finish_note(ja, uncertain["item"]["revision"], "sent")
+        self.assertTrue(done["item"]["manual_reported_at"])
+        self.assertNotIn("receipt", done["job"])
+        self.assertEqual(done["item"]["draft"],"第一条已审核文案")
+        with self.assertRaises(RuntimeError):
+            reopened.finish_note(ja, done["item"]["revision"], "sent")
+        with self.assertRaises(RuntimeError):
+            reopened.enqueue_note(a["id"], done["item"]["revision"],"重复评论")
+        reopened.pause_notes(False)
+        self.assertEqual(reopened.status()["manual_queue"]["next_job_id"],jb)
+        review2=reopened.begin_note(jb,qb["item"]["revision"])
+        failed=reopened.finish_note(jb,review2["item"]["revision"],"failed")
+        self.assertEqual(failed["item"]["state"],"failed")
+        self.assertEqual(failed["item"]["draft"],"第二条已审核文案")
+        self.assertTrue(reopened.status()["manual_queue"]["paused"])
+        self.assertFalse(reopened.status()["queue"]["paused"])
+        cancelled=reopened.cancel(jc)
+        self.assertEqual(cancelled["item"]["state"],"ready")
+        self.assertEqual(cancelled["item"]["draft"],"第三条已审核文案")
+        reopened.kick()
+        self.assertEqual(reopened.status()["counts_by_platform"]["xhs"],{"pending":2,"queued":0,"sent":1})
+
+    def test_manual_queue_never_enters_x_worker_and_rejects_modified_snapshot(self):
+        note=self.service.add_note("https://www.xiaohongshu.com/explore/"+"a"*24,"笔记","已审核文案")["item"]
+        q=self.service.enqueue_note(note["id"],note["revision"],note["draft"])
+        job_id=q["job"]["id"]
+        self.assertEqual(self.launches,[])
+        x=self.add()
+        sent=self.service.enqueue(x["id"],x["revision"],"X 回复",self.owner["account_id"])
+        runner=self.service.kick()
+        self.assertTrue(runner)
+        self.assertTrue(self.service.claim_runner(runner["id"]))
+        nxt=self.service.next_job(runner["id"])
+        self.assertEqual(nxt["job"]["id"],sent["job"]["id"])
+        self.assertEqual(nxt["job"]["approval"]["platform"],"x")
+        with self.service.transaction() as db:
+            job=self.service.get(db,job_id,"jobs")
+            job["approval"]["text"]="篡改后的文案"
+            self.service.put(db,job_id,job,"jobs")
+        with self.assertRaises(RuntimeError):
+            self.service.begin_note(job_id,q["item"]["revision"])
+        self.assertEqual(self.service.item(note["id"])["state"],"queued")
+
+    def test_reading_candidates_bounded_deduped_and_read_only(self):
+        self.assertEqual(self.service.status()["settings"]["reading_limit"],100)
+        for invalid in (0,101,True,1.5,"100"):
+            with self.assertRaises(ValueError):
+                self.service.configure_reading_limit(invalid)
+        # Existing collection records, not network calls or automatic comments.
+        existing=self.add()
+        def source(i,**kw):
+            row=self.candidate(str(987654321000+i))
+            row.update(text="游戏开发中关于三维渲染和材质的技术讨论，这是足够具体的正文。",
+                       published_at=self.at.isoformat(),observed_at=self.at.isoformat(),**kw)
+            return row
+        for n in range(6):
+            directory=self.root/"collections"/("fixture-"+str(n))
+            directory.mkdir(parents=True)
+            rows=[source(n*25+i) for i in range(25)]
+            rows.append(source(1000,unsafe=True))
+            rows.append({**source(1001),"published_at":(self.at-timedelta(days=8)).isoformat()})
+            rows.append({**source(1002),"source_url":existing["source_url"],"source_id":existing["source_id"]})
+            rows.append(source(0))
+            (directory/"collection.json").write_text(json.dumps({"posts":rows},ensure_ascii=False),encoding="utf-8")
+        before=self.service.status()["counts"]
+        response=self.service.items("candidates","x")
+        self.assertEqual(response["limit"],100)
+        self.assertEqual(len(response["items"]),100)
+        self.assertEqual(len({r["id"] for r in response["items"]}),100)
+        self.assertTrue(all("draft" not in r and "account" not in r and "job" not in r for r in response["items"]))
+        self.assertNotIn(existing["id"],{r["id"] for r in response["items"]})
+        self.assertEqual(self.service.status()["counts"],before)
+        self.assertEqual(self.launches,[])
+        self.service.configure_reading_limit(13)
+        self.assertEqual(len(self.service.items("candidates","x")["items"]),13)
+        reopened=Comments(self.root,launcher=lambda *a: self.fail("reading must not launch workers"))
+        self.assertEqual(reopened.status()["settings"]["reading_limit"],13)
+        self.assertEqual(reopened.status()["settings"]["limits"],{"x":12,"xhs":12})
+        with self.assertRaises(ValueError):
+            reopened.items("candidates","xhs")
+
     def test_collection_worker_uses_platform_and_requested_limit(self):
         self.service.configure_limit("x", 5)
         task=self.service.collect()["collection"]

@@ -1,7 +1,7 @@
-import {mountComments} from "./comments.js?v=2";
+import {mountComments} from "./comments.js?v=4";
 import {mountAnalytics} from "./analytics.js?v=3";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
-import {mountPublisher} from "./publisher.js?v=5";
+import {mountPublisher, withoutSourceLinks} from "./publisher.js?v=6";
 import {mountXImport, mountAttachments} from "./x-import.js?v=2";
 import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=2";
 import {mountGenerationPrompt} from "./generation-prompt.js?v=1";
@@ -380,15 +380,23 @@ function renderPublicationSummary(detail, entry) {
   panel.replaceChildren(fragment);
 }
 
+function postingBody(entry) {
+  return withoutSourceLinks(entry.body, entry);
+}
 function shortBody(entry) {
-  const url = entry.publish_url ?? entry.url;
-  return url && entry.body.endsWith('\n' + url)
-    ? entry.body.slice(0, -(url.length + 1)).trimEnd()
-    : entry.body;
+  const body = postingBody(entry), url = entry.publish_url ?? entry.url;
+  return url && body.endsWith('\n' + url)
+    ? body.slice(0, -(url.length + 1)).trimEnd()
+    : body;
 }
 
 function sourcesFor(entry) {
-  return entry.sources?.length ? entry.sources : (entry.url ? [{label: entry.original ? '主参考资料' : '官方来源', url: entry.url}] : []);
+  const sources = entry.sources?.length ? [...entry.sources] : (entry.url ? [{label: entry.original ? '主参考资料' : '官方来源', url: entry.url}] : []);
+  for (const url of [entry.showcase?.post, entry.media?.source]) {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url) || sources.some(source => source.url === url)) continue;
+    sources.push({label: url === entry.showcase?.post ? 'X 原帖' : '素材来源', url});
+  }
+  return sources;
 }
 
 function projectPageLink(link, entry) {
@@ -831,7 +839,7 @@ function configureCompose(detail, entry, attachment, context) {
   const composeLabel = compose.querySelector('.compose-label');
   const web = detail.querySelector('.compose-web');
   const hint = detail.querySelector('.handoff');
-  const webUrl = 'https://x.com/intent/tweet?' + new URLSearchParams({text: entry.body});
+  const webUrl = 'https://x.com/intent/tweet?' + new URLSearchParams({text: postingBody(entry)});
   compose.href = webUrl;
   if (!attachment) {
     hint.hidden = true;
@@ -882,7 +890,7 @@ function configureCompose(detail, entry, attachment, context) {
   const share = detail.querySelector('.share-file');
   const shareLabel = share.querySelector('.compose-label');
   const idleLabel = shareLabel.textContent;
-  const accepts = (file) => navigator.canShare?.({files: [file], text: entry.body});
+  const accepts = (file) => navigator.canShare?.({files: [file], text: postingBody(entry)});
   if (!attachment.mime || !navigator.share || typeof File === 'undefined' ||
       !accepts(new File([], attachment.filename, {type: attachment.mime}))) {
     composeLabel.textContent = '去 X 网页版';
@@ -927,7 +935,7 @@ function configureCompose(detail, entry, attachment, context) {
         if (!navigator.userActivation?.isActive) return;
       }
       shareLabel.textContent = '正在分享…';
-      await navigator.share({files: [file], text: entry.body});
+      await navigator.share({files: [file], text: postingBody(entry)});
     } catch (error) {
       if (!share.isConnected) return;
       if (error.name !== 'AbortError') hint.textContent = '分享失败，可重试或改用网页版。';
@@ -1011,9 +1019,10 @@ function renderPreview(entry, direction = 0) {
   });
   refresh.addEventListener('click', () => load(true));
   const postingUrl = entry.publish_url ?? entry.url;
-  if (postingUrl && entry.body.endsWith('\n' + postingUrl)) {
+  const caption = postingBody(entry);
+  if (postingUrl && caption.endsWith('\n' + postingUrl)) {
     const official = query('.official');
-    official.before(entry.body.slice(bodyText.length, -postingUrl.length));
+    official.before(caption.slice(bodyText.length, -postingUrl.length));
     official.href = postingUrl;
     official.textContent = postingUrl;
   } else {
@@ -1158,7 +1167,7 @@ function renderPreview(entry, direction = 0) {
   const copyLabel = copy.querySelector('.copy-label') || copy;
   const copyDefault = copyLabel.textContent;
   copy.addEventListener('click', async () => {
-    const copied = await copyBody(entry.body);
+    const copied = await copyBody(postingBody(entry));
     if (!detail.isConnected) return;
     if (copied) {
       clearTimeout(copyReset);
@@ -1425,8 +1434,8 @@ async function load(refresh = false, automatic = false, targetId = new URLSearch
     get('title').textContent = targetId ? '历史精选' : isToday ? '今日精选' : '最近一期精选';
     get('edition-date').dateTime = batch.date;
     get('edition-date').textContent = batch.date.replaceAll('-', ' / ');
-    get('update').textContent = '北京时间 ' + clockFormatter.format(updated) + ' 更新'
-      + (targetId ? ' · ' + batch.items.length + ' 条' : isToday ? '' : ' · 今日尚无新一期');
+    get('update').textContent = (isToday ? '' : dateFormatter.format(updated) + ' ') + clockFormatter.format(updated) + ' 更新'
+      + (targetId ? ' · ' + batch.items.length + ' 条' : '');
     const editionChanged = batchEdition !== batch.updated_at;
     const old = new Map(entries.map(entry => [entry.id, entry]));
     entries = batch.items.map(next => {
@@ -1635,6 +1644,79 @@ window.addEventListener('storage', event => {
   try { syncFlags(); } catch { return; }
   render();
 });
+function mountFloatingWorkbench() {
+  const bar = get('workbench-float'), grip = bar?.querySelector('.workbench-grip');
+  if (!bar || !grip) return;
+  const key = 'x-picks-workbench-position-v1';
+  let saved = null, drag = null;
+  try {
+    const value = JSON.parse(localStorage.getItem(key));
+    if (value && Number.isFinite(value.x) && Number.isFinite(value.y)) {
+      saved = {x: Math.max(0, Math.min(1, value.x)), y: Math.max(0, Math.min(1, value.y))};
+    }
+  } catch {}
+  const inset = 5;
+  function range() {
+    return {x: Math.max(0, document.documentElement.clientWidth - bar.offsetWidth - 2 * inset),
+      y: Math.max(0, window.innerHeight - bar.offsetHeight - 2 * inset)};
+  }
+  function position(x, y) {
+    const r = range();
+    x = Math.min(inset + r.x, Math.max(inset, x));
+    y = Math.min(inset + r.y, Math.max(inset, y));
+    bar.style.left = x + 'px'; bar.style.top = y + 'px'; bar.style.right = 'auto';
+  }
+  function remember() {
+    const r = range(), rect = bar.getBoundingClientRect();
+    saved = {x: r.x ? Math.max(0, Math.min(1, (rect.left - inset) / r.x)) : 0,
+      y: r.y ? Math.max(0, Math.min(1, (rect.top - inset) / r.y)) : 0};
+    try { localStorage.setItem(key, JSON.stringify(saved)); } catch {}
+  }
+  function layout() {
+    if (drag) return;
+    const r = range();
+    if (saved) { position(inset + saved.x * r.x, inset + saved.y * r.y); return; }
+    const desktop = window.innerWidth > 800, main = get('workspace')?.getBoundingClientRect();
+    const x = desktop && main ? Math.min(inset + r.x, main.right + 7) : inset + r.x;
+    position(x, Math.max(65, window.innerHeight * (desktop ? .31 : .58)));
+  }
+  function reset() {
+    saved = null;
+    try { localStorage.removeItem(key); } catch {}
+    layout();
+  }
+  grip.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || drag) return;
+    const rect = bar.getBoundingClientRect();
+    drag = {id: event.pointerId, dx: event.clientX - rect.left, dy: event.clientY - rect.top, moved: false, x:event.clientX, y:event.clientY};
+    grip.setPointerCapture(event.pointerId);
+    bar.setAttribute('data-dragging','');
+  });
+  grip.addEventListener('pointermove', event => {
+    if (!drag || event.pointerId !== drag.id) return;
+    if (Math.hypot(event.clientX-drag.x, event.clientY-drag.y) > 3) drag.moved = true;
+    if (drag.moved) position(event.clientX-drag.dx,event.clientY-drag.dy);
+  });
+  const finish = event => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const moved = drag.moved;
+    drag = null; bar.removeAttribute('data-dragging');
+    if (moved) remember();
+  };
+  for (const name of ['pointerup','pointercancel','lostpointercapture']) grip.addEventListener(name, finish);
+  grip.addEventListener('dblclick', reset);
+  grip.addEventListener('keydown', event => {
+    const offsets = {ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
+    if (event.key === 'Home') { event.preventDefault(); reset(); return; }
+    if (!offsets[event.key]) return;
+    event.preventDefault();
+    const [x,y]=offsets[event.key], rect=bar.getBoundingClientRect(), step=event.shiftKey?40:10;
+    position(rect.left+x*step,rect.top+y*step);remember();
+  });
+  window.addEventListener('resize', layout);
+  layout();
+}
+mountFloatingWorkbench();
 mountAnalytics({button: get("analytics-open"), inform});
 mountComments({button: get("comments-open"), inform});
 refreshPublications();

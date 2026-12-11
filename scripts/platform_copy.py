@@ -1,6 +1,7 @@
 """Platform-specific copy with conservative defaults for historical editions."""
 import re
 from urllib.parse import urlsplit
+from copy_policy import without_social_source_links
 
 PLATFORM_ORDER = ("x", "xhs", "douyin", "kuaishou", "bilibili", "channels")
 PLATFORM_NAMES = {"x": "X", "xhs": "小红书", "douyin": "抖音", "kuaishou": "快手", "bilibili": "B站", "channels": "视频号"}
@@ -76,12 +77,12 @@ def validate_xhs(value):
 def xhs_copy(entry, supplied=None):
     value = supplied if supplied is not None else entry.get("xhs")
     if value is not None:
-        return validate_xhs(value)
+        return validate_xhs(clean_part(value, entry))
     tags = ["AI", "创作工具", "技术分享"] if entry["scope"] == "ai" else ["游戏开发", "独立游戏", "游戏设计"]
     if entry.get("repository"):
         tags = [tags[0], "开源项目", "技术分享"]
     return validate_xhs({"title": TITLES.get(entry["id"]) or short_title(entry),
-                         "body": entry["body"], "tags": tags})
+                         "body": without_social_source_links(entry["body"], prompt_literal(entry)), "tags": tags})
 
 def source_credit(entry):
     media, showcase = entry.get("media") or {}, entry.get("showcase") or {}
@@ -165,10 +166,21 @@ def validate_video_copy(value, platform):
     return {"title": title.strip(), "body": body.strip(), "tags": list(tags)}
 
 
+def prompt_literal(entry):
+    prompt = (entry or {}).get("generation_prompt")
+    return prompt.get("text") if isinstance(prompt, dict) else None
+
+
+def clean_part(part, entry=None):
+    if not isinstance(part, dict) or not isinstance(part.get("body"), str):
+        return part
+    return {**part, "body": without_social_source_links(part["body"], prompt_literal(entry))}
+
+
 def video_copy(entry, platform):
     supplied = (entry.get("platform_copy") or {}).get(platform)
     if supplied is not None:
-        return validate_video_copy(supplied, platform)
+        return validate_video_copy(clean_part(supplied, entry), platform)
     base = xhs_copy(entry)
     title = (channels_title(base["title"]) if platform == "channels" else
              fit_title(entry["title"] if platform == "bilibili" else base["title"], PLATFORM_LIMITS[platform]["title"]))
@@ -179,16 +191,16 @@ def video_copy(entry, platform):
         # The reviewed X copy already contains the complete core facts. Reuse
         # the full short copy instead of cutting an arbitrary third paragraph.
         # Bilibili can use the longer reviewed XHS draft when it fits.
-        body = base["body"] if platform == "bilibili" else entry["body"]
+        body = base["body"] if platform == "bilibili" else without_social_source_links(entry["body"], prompt_literal(entry))
         part = {"title": title, "body": body, "tags": tags}
         try:
             return validate_video_copy(part, platform)
         except ValueError:
-            return validate_video_copy({**part, "body": entry["body"]}, platform)
+            return validate_video_copy({**part, "body": without_social_source_links(entry["body"], prompt_literal(entry))}, platform)
     credit = source_credit(entry)
     repository = entry.get("repository")
     main_url = repository.get("url") if isinstance(repository, dict) else repository if isinstance(repository, str) else None
-    main_url = main_url or entry.get("url")
+    main_url = without_social_source_links(main_url or entry.get("url") or "")
     paragraphs = [value.strip() for value in re.split(r"\n\s*\n", base["body"]) if value.strip()]
     if not main_url:
         main_url = next((value for value in reversed(paragraphs) if re.fullmatch(r"https?://\S+", value)), None)
@@ -203,7 +215,9 @@ def video_copy(entry, platform):
     if credit["source_author"]:
         attribution.append("原作者：" + credit["source_author"])
     if credit["source_url"] and credit["source_url"] != main_url:
-        attribution.append("素材来源：" + credit["source_url"])
+        source_link = without_social_source_links(credit["source_url"])
+        if source_link:
+            attribution.append("素材来源：" + source_link)
     tail = "\n".join(attribution)
     if main_url:
         tail = (tail + "\n\n" if tail else "") + main_url
@@ -236,17 +250,17 @@ def default_copy(entry, platforms=("x", "xhs")):
     for platform in platforms:
         if platform not in PLATFORM_ORDER:
             raise ValueError("未知的发布平台。")
-        result[platform] = ({"body": entry["body"]} if platform == "x" else xhs_copy(entry)
+        result[platform] = ({"body": without_social_source_links(entry["body"], prompt_literal(entry))} if platform == "x" else xhs_copy(entry)
                             if platform == "xhs" else video_copy(entry, platform))
     return result
 
 
-def validate_copy(value, platforms):
+def validate_copy(value, platforms, entry=None):
     if not isinstance(value, dict) or set(value) - set(PLATFORM_ORDER):
         raise ValueError("发布文案格式无效。")
     result = {}
     for platform in platforms:
-        part = value.get(platform)
+        part = clean_part(value.get(platform), entry)
         if platform == "xhs":
             result[platform] = validate_xhs(part)
         elif platform in PLATFORM_ORDER[2:]:

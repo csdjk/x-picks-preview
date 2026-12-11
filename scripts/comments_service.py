@@ -23,10 +23,17 @@ PROJECT = Path(__file__).resolve().parents[1]
 DEFAULT_ROOT = PROJECT.parent / "Temp" / "x-picks-comments"
 ID = re.compile(r"[a-z][a-z0-9-]{7,90}")
 ACTIVE = {"queued", "preparing", "submitting", "reconciling"}
+MANUAL_ACTIVE = {"manual_review", "manual_uncertain"}
+QUEUE_STATES = ACTIVE | MANUAL_ACTIVE | {"uncertain"}
 EDITABLE = {"ready", "failed"}
 TABLES = {"kv", "items", "jobs", "collections"}
 COMMENT_LIMITS = {"x": 24, "xhs": 50}
 DEFAULT_LIMITS = {"x": 12, "xhs": 12}
+MAX_READING_CANDIDATES = 100
+
+def reading_limit(settings):
+    n = settings.get("reading_limit")
+    return n if type(n) is int and 1 <= n <= MAX_READING_CANDIDATES else MAX_READING_CANDIDATES
 
 def comment_limit(platform, value):
     if platform not in COMMENT_LIMITS or type(value) is not int or not 1 <= value <= COMMENT_LIMITS[platform]:
@@ -150,9 +157,13 @@ class Comments:
                          "next_run_at": next_slot(clock())})
                 self.put(db, "queue", {"paused": False, "next_send_at": None, "message": ""})
                 self.put(db, "accounts", {})
+            if self.get(db, "manual_queue") is None:
+                self.put(db, "manual_queue", {"paused": False, "sequence": 0, "message": ""})
             settings = self.get(db, "settings")
-            if settings.get("limits") != saved_limits(settings):
+            if (settings.get("limits") != saved_limits(settings)
+                    or settings.get("reading_limit") != reading_limit(settings)):
                 settings["limits"] = saved_limits(settings)
+                settings["reading_limit"] = reading_limit(settings)
                 self.put(db, "settings", settings)
 
     @contextmanager
@@ -199,9 +210,11 @@ class Comments:
             return None
         value = {key: copy.deepcopy(job[key]) for key in
                  ("id", "candidate_id", "state", "message", "approved_at", "updated_at", "sent_at",
-                  "receipt", "reconcile_requested") if key in job}
+                  "receipt", "reconcile_requested", "manual", "manual_opened_at", "manual_reported_at") if key in job}
+        if job.get("manual"):
+            value["text"] = job["approval"]["text"]
         value["platform"] = job.get("approval", {}).get("platform")
-        value["can_cancel"] = job["state"] in {"queued", "preparing"}
+        value["can_cancel"] = job["state"] == "queued" if job.get("manual") else job["state"] in {"queued", "preparing"}
         if value.get("state") in {"preparing", "submitting"}:
             value["state"] = "sending"
         return value
@@ -218,6 +231,25 @@ class Comments:
             value["state"] = "sending"
         return value
 
+    @staticmethod
+    def manual_order(jobs):
+        return sorted((j for j in jobs if j.get("manual") is True and j.get("approval", {}).get("platform") == "xhs"),
+                      key=lambda j: (j.get("manual_sequence", 0), j["approved_at"], j["id"]))
+
+    def manual_status(self, db, jobs):
+        q = self.get(db, "manual_queue") or {"paused": False, "message": ""}
+        manual = self.manual_order(jobs)
+        unresolved = any(j["state"] in MANUAL_ACTIVE for j in manual)
+        legacy = [j for j in jobs if not j.get("manual") and j.get("approval", {}).get("platform") == "xhs"
+                  and j["state"] in QUEUE_STATES]
+        blocked = unresolved or any(j["state"] != "queued" for j in legacy)
+        pending = next((j for j in manual if j["state"] == "queued"), None)
+        return {"paused": bool(q["paused"]), "message": q.get("message", ""),
+                "state": "paused" if q["paused"] else "review" if blocked else "waiting" if pending or legacy else "idle",
+                "next_job_id": pending["id"] if pending and not blocked and not q["paused"] else None,
+                "items": [self.public_job(j) for j in manual if j["state"] in QUEUE_STATES]
+                         + [self.public_job(j) for j in legacy]}
+
     def status(self):
         with self.transaction() as db:
             items = self.rows(db, "items")
@@ -226,29 +258,87 @@ class Comments:
             running = next((j for j in jobs if j["state"] in {"preparing", "submitting", "reconciling"}), None)
             q["state"] = "sending" if running else "paused" if q["paused"] else "waiting" if any(
                 j["state"] == "queued" and j.get("approval", {}).get("platform") == "x" for j in jobs) else "idle"
-            q["items"] = [self.public_job(j) for j in jobs if j["state"] in ACTIVE | {"uncertain"}]
+            q["items"] = [self.public_job(j) for j in jobs if not j.get("manual") and j["state"] in ACTIVE | {"uncertain"}]
+            manual_queue = self.manual_status(db, jobs)
             collection = self.get(db, self.get(db, "latest_collection"), "collections")
             collection = {k: v for k, v in (collection or {"state": "idle"}).items()
                           if k in {"id", "state", "phase", "message", "updated_at", "count", "warnings", "coverage", "platform", "limit"}}
             counts_by_platform = {
                 platform: {"pending": sum(i["platform"] == platform and i["state"] in EDITABLE for i in items),
-                           "queued": sum(j.get("approval", {}).get("platform") == platform and j["state"] in ACTIVE | {"uncertain"} for j in jobs),
+                           "queued": sum(j.get("approval", {}).get("platform") == platform and j["state"] in QUEUE_STATES for j in jobs),
                            "sent": sum(i["platform"] == platform and i["state"] == "sent" for i in items)}
                 for platform in COMMENT_LIMITS}
             return {"version": 1, "settings": self.get(db, "settings"), "accounts": self.get(db, "accounts"),
-                    "collection": collection, "queue": q, "counts_by_platform": counts_by_platform,
+                    "collection": collection, "queue": q, "manual_queue": manual_queue, "counts_by_platform": counts_by_platform,
                     "counts": {"pending": sum(i["state"] in EDITABLE for i in items),
-                               "queued": sum(j["state"] in ACTIVE | {"uncertain"} for j in jobs),
+                               "queued": sum(j["state"] in QUEUE_STATES for j in jobs),
                                "sent": sum(i["state"] == "sent" for i in items)}}
 
+    def reading_candidates(self):
+        """Browse recent already-collected source material, with no draft or send operation."""
+        from comment_drafts import build_input
+        with self.transaction() as db:
+            limit = reading_limit(self.get(db, "settings"))
+            excluded = [i["source_url"] for i in self.rows(db, "items")]
+        now_at = self.clock()
+        paths = []
+        # Only local collection snapshots; do not crawl additional posts or start workers.
+        for path in (self.root / "collections").glob("*/collection.json"):
+            try:
+                if not path.is_symlink() and path.is_file() and path.stat().st_size <= 8 * 1024 * 1024:
+                    paths.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        result, seen = [], set()
+        for _, path in sorted(paths, reverse=True)[:40]:
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not isinstance(payload, dict):
+                    continue
+                rows = []
+                for row in payload.get("posts", [])[:250]:
+                    if not isinstance(row, dict) or row.get("platform") != "x":
+                        continue
+                    try:
+                        observed = instant(row["observed_at"])
+                        published = instant(row["published_at"]) if row.get("published_at") else observed
+                        if not (now_at - timedelta(days=7) <= observed <= now_at + timedelta(minutes=5)
+                                and now_at - timedelta(days=7) <= published <= now_at + timedelta(minutes=5)):
+                            continue
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                    rows.append(row)
+                context, sources, _ = build_input({**payload, "posts": rows}, existing_sources=excluded)
+                for candidate in context["posts"]:
+                    key = candidate["candidate_id"]
+                    if key in seen:
+                        continue
+                    source = sources[key]
+                    seen.add(key)
+                    result.append({"id": key, "platform": "x", "source_url": source["source_url"],
+                                   "author": candidate["author"], "text": candidate["source"]["text"],
+                                   "published_at": candidate["published_at"], "observed_at": candidate["observed_at"]})
+                    if len(result) >= limit:
+                        return {"version": 1, "items": result, "limit": limit}
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                continue
+        return {"version": 1, "items": result, "limit": limit}
+
     def items(self, view="pending", platform=None):
+        if view == "candidates" and platform == "x":
+            return self.reading_candidates()
         if view not in {"pending", "queue", "sent"} or platform not in {None, "x", "xhs"}:
             raise ValueError("评论筛选无效")
-        states = {"pending": EDITABLE, "queue": ACTIVE | {"uncertain"}, "sent": {"sent"}}[view]
+        states = {"pending": EDITABLE, "queue": QUEUE_STATES, "sent": {"sent"}}[view]
         with self.transaction() as db:
             rows = [self.public_item(db, item) for item in self.rows(db, "items")
                     if item["state"] in states and (not platform or item["platform"] == platform)]
-        rows.sort(key=lambda row: row.get("updated_at", ""), reverse=view != "queue")
+            if view == "queue" and platform == "xhs":
+                order = {job["id"]: i for i, job in enumerate(self.manual_order(self.rows(db, "jobs")))}
+                rows.sort(key=lambda row: (0 if row["state"] in MANUAL_ACTIVE else 1,
+                                           order.get(row.get("job", {}).get("id"), -1), row.get("updated_at", "")))
+            else:
+                rows.sort(key=lambda row: row.get("updated_at", ""), reverse=view != "queue")
         return {"version": 1, "items": rows}
 
     def existing_sources(self):
@@ -270,6 +360,15 @@ class Comments:
             if enabled and not settings["enabled"]:
                 settings["next_run_at"] = next_slot(self.clock())
             settings["enabled"] = enabled
+            self.put(db, "settings", settings)
+        return {"ok": True, "settings": settings}
+
+    def configure_reading_limit(self, limit):
+        if type(limit) is not int or not 1 <= limit <= MAX_READING_CANDIDATES:
+            raise ValueError("候选浏览数量应为 1–100 的整数")
+        with self.transaction() as db:
+            settings = self.get(db, "settings")
+            settings["reading_limit"] = limit
             self.put(db, "settings", settings)
         return {"ok": True, "settings": settings}
 
@@ -424,6 +523,113 @@ class Comments:
             self.put(db, ident, item, "items")
             return {"ok": True, "item": self.public_item(db, item)}
 
+    def enqueue_note(self, ident, revision, draft):
+        """A queue entry is a frozen manual-publishing task, never a browser send job."""
+        with self.transaction() as db:
+            item = self._editable(db, ident, revision)
+            if item["platform"] != "xhs":
+                raise ValueError("此操作仅用于小红书")
+            text = draft_text(draft, "xhs")
+            source = source_identity("xhs", item["source_url"])
+            if ident != "xhs:" + source or item["source_id"] != source:
+                raise RuntimeError("笔记地址或标识已变化")
+            if any(j["candidate_id"] == ident and j["state"] in QUEUE_STATES | {"sent"}
+                   for j in self.rows(db, "jobs")):
+                raise RuntimeError("该笔记已有待处理或已评论记录")
+            stamp = self.clock().isoformat()
+            job_id = stamp_id("manual-note")
+            q = self.get(db, "manual_queue")
+            q["sequence"] = int(q.get("sequence", 0)) + 1
+            approval = {"id": job_id, "candidate_id": ident, "revision": revision,
+                        "platform": "xhs", "source_id": source, "source_url": item["source_url"],
+                        "text": text, "approved_at": stamp}
+            approval["digest"] = digest(approval)
+            job = {"id": job_id, "candidate_id": ident, "approval": approval, "manual": True,
+                   "manual_sequence": q["sequence"], "state": "queued", "message": "等待逐条发布",
+                   "approved_at": stamp, "updated_at": stamp}
+            item.update(draft=text, revision=revision+1, state="queued", manual_only=True,
+                        job_id=job_id, updated_at=stamp)
+            self.put(db, "manual_queue", q)
+            self.put(db, job_id, job, "jobs")
+            self.put(db, ident, item, "items")
+            return {"ok": True, "item": self.public_item(db, item), "job": self.public_job(job)}
+
+    def _manual_job(self, db, job_id, revision):
+        job = self.get(db, job_id, "jobs")
+        if not job or job.get("manual") is not True:
+            raise RuntimeError("该手动任务不存在")
+        item = self.get(db, job["candidate_id"], "items")
+        approval = job["approval"]
+        if (type(revision) is not int or not item or item["revision"] != revision
+                or item.get("job_id") != job_id or item["state"] != job["state"]
+                or item["platform"] != "xhs" or approval["platform"] != "xhs"
+                or approval["candidate_id"] != item["id"] or approval["id"] != job_id
+                or approval["source_id"] != source_identity("xhs", item["source_url"])
+                or approval["source_url"] != item["source_url"]
+                or approval["text"] != item["draft"] or digest(approval) != approval["digest"]):
+            raise RuntimeError("待发布快照已变化，请刷新后核对")
+        return job, item
+
+    def begin_note(self, job_id, revision):
+        with self.transaction() as db:
+            job, item = self._manual_job(db, job_id, revision)
+            if job["state"] != "queued":
+                raise RuntimeError("该笔记已经进入人工核对，请勿重复发布")
+            q = self.manual_status(db, self.rows(db, "jobs"))
+            if q["paused"]:
+                raise RuntimeError("小红书队列已暂停")
+            if q["next_job_id"] != job_id:
+                raise RuntimeError("请先完成队首笔记或核实之前的评论结果")
+            stamp = self.clock().isoformat()
+            job.update(state="manual_review", manual_opened_at=stamp, updated_at=stamp,
+                       message="等待你在原笔记确认并发布")
+            item.update(state="manual_review", revision=revision+1, updated_at=stamp)
+            self.put(db, job_id, job, "jobs")
+            self.put(db, item["id"], item, "items")
+            return {"ok": True, "item": self.public_item(db, item), "job": self.public_job(job)}
+
+    def finish_note(self, job_id, revision, outcome):
+        """Explicit human report; never construct a native publish receipt."""
+        if outcome not in {"sent", "failed", "uncertain"}:
+            raise ValueError("人工评论结果无效")
+        with self.transaction() as db:
+            job, item = self._manual_job(db, job_id, revision)
+            if job["state"] not in MANUAL_ACTIVE:
+                raise RuntimeError("请先进入该笔记的人工发布流程")
+            stamp = self.clock().isoformat()
+            q = self.get(db, "manual_queue")
+            if outcome == "sent":
+                job.update(state="sent", manual_reported_at=stamp, message="用户记录已评论（未自动核验）")
+                item.update(state="sent", manual_reported_at=stamp)
+                if q.get("message") == "有一条评论待人工核实":
+                    q["message"] = "请手动继续队列" if q["paused"] else ""
+            elif outcome == "failed":
+                job.update(state="failed", message="用户确认未发送，草稿已保留")
+                item["state"] = "failed"
+                q.update(paused=True, message="未发送，草稿已保留")
+            else:
+                job.update(state="manual_uncertain", message="结果待人工核实，请勿重复发布")
+                item["state"] = "manual_uncertain"
+                q.update(paused=True, message="有一条评论待人工核实")
+            job["updated_at"] = stamp
+            item.update(revision=revision+1, updated_at=stamp, manual_only=True)
+            self.put(db, "manual_queue", q)
+            self.put(db, job_id, job, "jobs")
+            self.put(db, item["id"], item, "items")
+            return {"ok": True, "item": self.public_item(db, item), "job": self.public_job(job)}
+
+    def pause_notes(self, paused):
+        if type(paused) is not bool:
+            raise ValueError("队列设置无效")
+        with self.transaction() as db:
+            q = self.get(db, "manual_queue")
+            jobs = self.rows(db, "jobs")
+            if not paused and any(j["state"] == "manual_uncertain" for j in self.manual_order(jobs)):
+                raise RuntimeError("请先核实上一条评论结果")
+            q.update(paused=paused, message="小红书队列已暂停" if paused else "")
+            self.put(db, "manual_queue", q)
+            return {"ok": True, "manual_queue": self.manual_status(db, jobs)}
+
     def mark_note_done(self, ident, revision, draft):
         """The user records a manually sent comment, not a verified native receipt."""
         with self.transaction() as db:
@@ -476,7 +682,7 @@ class Comments:
         with self.transaction() as db:
             item = self._editable(db, ident, revision)
             if item["platform"] != "x":
-                raise ValueError("小红书笔记仅支持手动评论与记录，不加入发送队列")
+                raise ValueError("小红书请使用独立人工发布队列")
             bindings = self.get(db, "accounts")
             if not same_account(item["account"], bindings.get(item["platform"])) or account_id != item["account"]["account_id"]:
                 raise RuntimeError("发布账号已变化，请核对账号后重试")
@@ -502,10 +708,12 @@ class Comments:
     def cancel(self, job_id):
         with self.transaction() as db:
             job = self.get(db, job_id, "jobs")
-            if not job or job["state"] not in {"queued", "preparing"}:
+            if not job or job["state"] not in {"queued", "preparing"} or (job.get("manual") and job["state"] != "queued"):
                 raise RuntimeError("这条评论已进入提交或核验阶段，无法撤回队列")
-            job.update(state="cancelled", message="已取消", updated_at=self.clock().isoformat())
             item = self.get(db, job["candidate_id"], "items")
+            if job.get("manual"):
+                job, item = self._manual_job(db, job_id, item["revision"])
+            job.update(state="cancelled", message="已取消", updated_at=self.clock().isoformat())
             item.update(state="ready", revision=item["revision"]+1, updated_at=self.clock().isoformat())
             self.put(db, job_id, job, "jobs")
             self.put(db, item["id"], item, "items")
@@ -610,7 +818,7 @@ class Comments:
         with self.transaction() as db:
             job = self.get(db, job_id, "jobs")
             q = self.get(db, "queue")
-            if not job or not isinstance(token, str) or token != job.get("token") or approval_digest != job["approval"]["digest"]:
+            if not job or job.get("manual") or not isinstance(token, str) or token != job.get("token") or approval_digest != job["approval"]["digest"]:
                 return {"allowed": False, "reason": "授权无效", "state": "denied"}
             if job.get("approval", {}).get("platform") != "x":
                 return {"allowed": False, "reason": "小红书仅支持手动评论", "state": "denied"}

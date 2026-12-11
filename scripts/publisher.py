@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 
 from batch import EVENT, digest, require, timestamp
 from draft_bridge import ego_browser, find_entry, open_asset, prepare_request
-from platform_copy import default_copy, validate_copy, PLATFORM_ORDER, PLATFORM_NAMES, PLATFORM_LIMITS, source_credit
+from platform_copy import default_copy, validate_copy, PLATFORM_ORDER, PLATFORM_NAMES, PLATFORM_LIMITS, source_credit, clean_part
 from publication_history import aggregate, publish_targets, retain_media, verified_asset, MEDIA_FIELDS, instant
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -287,8 +287,9 @@ def media_for_job(archives, cache, job):
         if platform in PLATFORM_ORDER[2:]:
             require(data["media_file"] and data["mime"] == "video/mp4", PLATFORM_NAMES[platform] + "需要视频素材，请选择带视频的选题。")
             data.update(source_credit(entry))
-            if "publish_url" in entry:
-                data["source_in_caption"] = False
+            # Keep source metadata for native attribution fields, never append
+            # a social source URL to caption text on legacy or modern entries.
+            data["source_in_caption"] = False
             if platform == "douyin" and cover:
                 data.update(douyin_covers(cover, cache))
             if platform == "channels" and cover:
@@ -721,6 +722,10 @@ class Publisher:
             if job:
                 self._inherit_locks(job)
             selected_copy = {**default_copy(entry, PLATFORM_ORDER), **(copy.deepcopy(job["copy"]) if job else {})}
+            for platform, part in list(selected_copy.items()):
+                state = (job or {}).get("platforms", {}).get(platform, {}).get("state")
+                if state not in FINAL_LOCK and state not in {"queued", "preparing", "publishing"}:
+                    selected_copy[platform] = clean_part(part, entry)
             media = entry.get("media")
             return {"entry": {"id": event, "edition": edition, "media": {
                         "type": "video" if media and (media.get("preview_video") or media["type"] == "video") else ("image" if media else "text"),
@@ -770,7 +775,7 @@ class Publisher:
                 provided = copy.deepcopy(job["copy"]) if job else {}
                 missing = [p for p in platforms if p not in provided]
                 provided.update(default_copy(entry, missing))
-            content = validate_copy(provided, platforms)
+            content = validate_copy(provided, platforms, entry)
             if job is None:
                 require(action in {"prepare", "publish"}, "发布任务不存在。")
                 job = {"id": uuid.uuid4().hex, "event": event, "edition": edition, "intent": action,
