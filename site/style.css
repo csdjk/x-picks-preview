@@ -198,13 +198,11 @@ button svg, a svg, summary svg, .section-title svg, .body-head svg { display: bl
 
 @media (min-width: 801px) {
   .review-nav:has(.neighbors[hidden]) { display: none; }
-  .queue { position: sticky; top: 12px; display: flex; flex-direction: column; max-height: max(305px, calc(100vh - 178px)); max-height: max(305px, calc(100dvh - 178px)); }
-  #list { overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: thin; scrollbar-color: #424249 transparent; padding: 2px 5px 3px 1px; }
+  #list { padding: 2px 5px 3px 1px; }
 }
 @media (min-width: 801px) and (max-width: 1060px) {
   .desk-heading { gap: 12px; }
   .toolbar { width: 100%; }
-  .queue { max-height: max(275px, calc(100dvh - 225px)); }
   .workspace { grid-template-columns: minmax(240px, .78fr) minmax(0, 1.7fr); gap: 16px; }
   .card-open { grid-template-columns: 75px minmax(0, 1fr); gap: 9px; }
 }
@@ -606,4 +604,52 @@ details.batch-history-row { display: block; padding: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .workbench-nav .workbench-entry, .publish-sync input, .publish-sync input::after { transition: none; }
+}
+
+/* Viewport-sized desktop workspace. Header and list controls never participate
+   in either scrolling pane. The same panes become single-view on mobile. */
+html { height: 100%; overflow: hidden; scrollbar-gutter: auto; }
+body {
+  height: 100vh; height: 100dvh; min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.masthead { flex: 0 0 auto; }
+#workspace {
+  flex: 1 1 0; min-height: 0; display: flex; flex-direction: column;
+  overflow: hidden; padding-bottom: 8px;
+}
+#workspace > .desk-heading { flex: 0 0 auto; }
+#workbench {
+  flex: 1 1 0; min-height: 0; min-width: 0;
+  align-items: stretch; grid-template-rows: minmax(0, 1fr);
+  margin-bottom: 0; overflow: hidden;
+}
+#workbench > .queue {
+  position: static; display: flex; flex-direction: column;
+  min-height: 0; min-width: 0; max-height: none; overflow: hidden;
+}
+.queue-head, #history-status { flex: 0 0 auto; }
+#list, #preview {
+  position: relative; contain: layout;
+  min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden;
+  overscroll-behavior: contain; scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+  scroll-padding-block: 8px;
+}
+#list { flex: 1 1 0; padding: 2px 4px 6px 1px; }
+#preview { padding: 0 2px 8px 0; scrollbar-gutter: stable; }
+#preview > .detail { min-height: 0; }
+@media (max-width: 800px) {
+  #workspace { padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+  #workbench { display: flex; flex-direction: column; }
+  #workbench > .queue { flex: 1 1 0; }
+  #workbench.show-detail > .queue { display: none; }
+  #preview { flex: 1 1 0; padding-right: 0; scrollbar-gutter: auto; }
+  #workbench.show-detail #preview { display: block; }
+}
+/* Very short windows retain access to wrapped filters rather than starving
+   the content panes. Normally the header does not need its own scroll. */
+@media (max-height: 420px) {
+  #workspace > .desk-heading { max-height: 46dvh; overflow-y: auto; overscroll-behavior: contain; }
+  #workspace { padding-bottom: 3px; }
 }

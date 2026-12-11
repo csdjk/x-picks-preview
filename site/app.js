@@ -609,11 +609,12 @@ function focusList(id, scroll, top) {
     const candidate = cards.get(id);
     const card = candidate?.isConnected ? candidate : cards.get(selectedId);
     (card?.querySelector('.card-open') || get('query')).focus({preventScroll: true});
+    const list = get('list');
     if (card && Number.isFinite(top)) {
-      window.scrollBy(0, card.getBoundingClientRect().top - top);
+      list.scrollTop += card.getBoundingClientRect().top - top;
     } else {
-      window.scrollTo(0, scroll);
-      card?.scrollIntoView({block: 'nearest'});
+      list.scrollTop = scroll;
+      keepSelectedVisible(card);
     }
     if (card) reveal(card, -5, 'fast', 'X');
   });
@@ -656,10 +657,8 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('pagehide', pausePreviewVideo);
 
-function keepSelectedVisible() {
-  if (mobile.matches) return;
+function keepSelectedVisible(row = cards.get(selectedId)) {
   const list = get('list');
-  const row = cards.get(selectedId);
   if (!row?.isConnected || list.scrollHeight <= list.clientHeight) return;
   const panel = list.getBoundingClientRect();
   const bounds = row.getBoundingClientRect();
@@ -680,7 +679,7 @@ function showPreview(direction = 0) {
   renderPreview(visible.find(entry => entry.id === selectedId) || (retainedEntry?.id === selectedId ? retainedEntry : undefined), direction);
 }
 
-function openEntry(id) {
+function openEntry(id, {revealSelection = false} = {}) {
   retainedEntry = undefined;
   navigationRevision++;
   const oldId = selectedId;
@@ -688,7 +687,7 @@ function openEntry(id) {
   const direction = fromList ? 1 : Math.sign(visible.findIndex(item => item.id === id) -
     visible.findIndex(item => item.id === oldId));
   if (fromList) {
-    listScroll = window.scrollY;
+    listScroll = get('list').scrollTop;
     listTop = cards.get(id)?.getBoundingClientRect().top;
     history.replaceState({...history.state, picksFocus: id, picksScroll: listScroll, picksTop: listTop}, '');
   }
@@ -701,12 +700,8 @@ function openEntry(id) {
   const heading = get('preview').querySelector('h2');
   if (mobile.matches) {
     heading?.focus({preventScroll: true});
-    window.scrollTo(0, 0);
-  } else if (heading) {
-    const bounds = heading.getBoundingClientRect();
-    if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
-      get('preview').scrollIntoView({block: 'start'});
-    }
+    get('preview').scrollTop = 0;
+  } else if (revealSelection) {
     keepSelectedVisible();
   }
 }
@@ -715,7 +710,7 @@ function moveSelection(step) {
   const index = visible.findIndex(entry => entry.id === selectedId);
   const next = visible[index < 0 ? 0 : index + step];
   if (!next) return;
-  openEntry(next.id);
+  openEntry(next.id, {revealSelection: true});
   if (!mobile.matches) {
     const control = get('preview').querySelector(step > 0 ? '.next' : '.previous');
     (control.disabled ? get('preview').querySelector('h2') : control).focus({preventScroll: true});
@@ -955,6 +950,7 @@ function renderPreview(entry, direction = 0) {
   if (!entry) {
     shareRequest?.abort();
     releaseVideo();
+    area.scrollTop = 0;
     area.replaceChildren();
     area.hidden = true;
     shownId = undefined;
@@ -966,6 +962,9 @@ function renderPreview(entry, direction = 0) {
     updateActions(area, entry);
     return;
   }
+  // Passive refreshes of the same entry keep its reading position.
+  // A new selection always starts at the beginning of the detail pane.
+  const priorScroll = shownId === entry.id ? area.scrollTop : 0;
   shareRequest?.abort();
   releaseVideo();
   shownId = entry.id;
@@ -1196,6 +1195,7 @@ function renderPreview(entry, direction = 0) {
   }
   updateActions(detail, entry);
   area.replaceChildren(detail);
+  area.scrollTop = priorScroll;
   reveal(detail, direction ? direction * 8 : 3, 'view', direction ? 'X' : 'Y');
 }
 
@@ -1204,7 +1204,7 @@ function changeFlag(id, key, value, message, selector) {
   const original = visible.find(item => item.id === id) || (shownEntry?.id === id ? shownEntry : undefined) || entries.find(item => item.id === id);
   const context = original ? contextFor(original) : {edition: batchEdition};
   const oldManualAt = publicationFor(id)?.manual_at ?? null;
-  const restoreScroll = window.scrollY;
+  const restoreScroll = get('preview').scrollTop;
   const revision = navigationRevision;
   const wasDetail = detailRequested;
   const stored = saveFlag(id, {[key]: value});
@@ -1246,7 +1246,7 @@ function changeFlag(id, key, value, message, selector) {
         render();
       }
       get('preview').querySelector(selector)?.focus({preventScroll: true});
-      if (displaced && wasDetail) window.scrollTo(0, restoreScroll);
+      if (displaced && wasDetail) get('preview').scrollTop = restoreScroll;
     }
     inform(persisted ? '已撤销' : '已在本页撤销');
   });
@@ -1374,7 +1374,7 @@ function render({passive = false} = {}) {
   if (!passive && previousId !== selectedId && (mobileDetail || focusInDetail)) {
     const target = selectedId ? get('preview').querySelector('h2') : get('list').querySelector('button');
     target?.focus({preventScroll: true});
-    if (mobileDetail) window.scrollTo(0, 0);
+    if (mobileDetail) get('preview').scrollTop = 0;
   }
 }
 
@@ -1511,7 +1511,7 @@ async function selectBatch(id) {
   const selected = await load(false,false,id);
   if (selected) {
     get('list').scrollTop = 0;
-    if (mobile.matches) window.scrollTo({top:0,behavior:'instant'});
+    get('preview').scrollTop = 0;
   }
   return selected;
 }
@@ -1546,7 +1546,7 @@ const xImports = mountXImport({
     const opener = get('preview').querySelector('.publish-open');
     if (shownEntry === job.entry && opener?.getAttribute('aria-expanded') === 'false') opener.click();
     get('preview').querySelector('.detail-title')?.focus({preventScroll:true});
-    if (mobile.matches) window.scrollTo(0, 0);
+    if (mobile.matches) get('preview').scrollTop = 0;
   }
 });
 
@@ -1572,9 +1572,11 @@ get('list').addEventListener('keydown', event => {
   const next = visible[positions[event.key]];
   if (!next || next.id === visible[index]?.id) return;
   const target = cards.get(next.id).querySelector('.card-open');
-  if (mobile.matches) target.focus();
-  else {
-    openEntry(next.id);
+  if (mobile.matches) {
+    target.focus({preventScroll: true});
+    keepSelectedVisible(cards.get(next.id));
+  } else {
+    openEntry(next.id, {revealSelection: true});
     target.focus({preventScroll: true});
   }
 });
@@ -1612,7 +1614,7 @@ subscribePublications(() => {
   try { render({passive: true}); } finally { refreshingHistory = false; }
 });
 function setScrollPolicy() {
-  if ('scrollRestoration' in history) history.scrollRestoration = mobile.matches ? 'manual' : 'auto';
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 }
 setScrollPolicy();
 mobile.addEventListener('change', () => {
@@ -1636,7 +1638,7 @@ window.addEventListener('popstate', () => {
     focusList(history.state?.picksFocus || selectedId, history.state?.picksScroll || 0, history.state?.picksTop);
   } else if (mobile.matches && detailRequested) {
     get('preview').querySelector('.detail-title')?.focus({preventScroll: true});
-    window.scrollTo(0, 0);
+    get('preview').scrollTop = 0;
   }
 });
 window.addEventListener('storage', event => {
