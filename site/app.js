@@ -1,7 +1,7 @@
-import {mountComments} from "./comments.js?v=4";
-import {mountAnalytics} from "./analytics.js?v=3";
+import {mountComments} from "./comments.js?v=5";
+import {mountAnalytics} from "./analytics.js?v=4";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
-import {mountPublisher, withoutSourceLinks} from "./publisher.js?v=6";
+import {mountPublisher, withoutSourceLinks} from "./publisher.js?v=7";
 import {mountXImport, mountAttachments} from "./x-import.js?v=2";
 import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=2";
 import {mountGenerationPrompt} from "./generation-prompt.js?v=1";

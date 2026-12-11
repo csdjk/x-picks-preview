@@ -130,11 +130,16 @@ class ServiceTests(unittest.TestCase):
         report = self.report(job, [change])
         self.service.finish(job["id"], report)
         active = self.service.status()["active_strategy"]
+        self.assertEqual(active["entries"][0]["new_weight"], 1.05)
+        self.assertEqual(active["entries"][0]["report_id"], job["report_id"])
+        self.assertEqual(self.service.status()["strategy_history"][0]["revision"], active["revision"])
         self.assertEqual(self.service.policy()["weights"]["scope"]["ai"], 1.05)
         context = selection_context(self.root, at=self.moment)
         self.assertAlmostEqual(priority_delta({"scope":"ai"},context,at=self.moment),1)
         self.assertNotIn("owner", json.dumps(context))
         self.service.rollback(active["revision"])
+        self.assertTrue(self.service.status()["strategy_history"][0]["rolled_back"])
+        self.assertEqual(self.service.status()["strategy_history"][0]["report_id"], job["report_id"])
         self.assertEqual(self.service.policy()["weights"], {})
         with self.assertRaises(RuntimeError):
             self.service.rollback(active["revision"])

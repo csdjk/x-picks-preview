@@ -27,7 +27,8 @@ MANUAL_ACTIVE = {"manual_review", "manual_uncertain"}
 QUEUE_STATES = ACTIVE | MANUAL_ACTIVE | {"uncertain"}
 EDITABLE = {"ready", "failed"}
 TABLES = {"kv", "items", "jobs", "collections"}
-COMMENT_LIMITS = {"x": 24, "xhs": 50}
+COMMENT_LIMITS = {"x": 100, "xhs": 50}
+AUTO_BATCH_MAX = 24
 DEFAULT_LIMITS = {"x": 12, "xhs": 12}
 MAX_READING_CANDIDATES = 100
 
@@ -262,7 +263,7 @@ class Comments:
             manual_queue = self.manual_status(db, jobs)
             collection = self.get(db, self.get(db, "latest_collection"), "collections")
             collection = {k: v for k, v in (collection or {"state": "idle"}).items()
-                          if k in {"id", "state", "phase", "message", "updated_at", "count", "warnings", "coverage", "platform", "limit"}}
+                          if k in {"id", "state", "phase", "message", "updated_at", "count", "warnings", "coverage", "platform", "limit", "target_limit"}}
             counts_by_platform = {
                 platform: {"pending": sum(i["platform"] == platform and i["state"] in EDITABLE for i in items),
                            "queued": sum(j.get("approval", {}).get("platform") == platform and j["state"] in QUEUE_STATES for j in jobs),
@@ -399,11 +400,29 @@ class Comments:
             reuse = current and (cleanup_only or current["state"] in {"failed", "blocked"}) and not current.get("workspace_closed")
             ident = current["id"] if reuse else stamp_id("collect")
             stamp = self.clock().isoformat()
+            target = saved_limits(settings)["x"]
+            pending = sum(i["platform"] == "x" and i["state"] in EDITABLE for i in self.rows(db, "items"))
+            capacity = max(0, target - pending)
+            # A large review inventory does not increase the size or frequency
+            # of automated preparation runs, nor authorize additional sends.
+            batch_limit = min(AUTO_BATCH_MAX, capacity)
+            if not cleanup_only and not batch_limit:
+                settings["next_run_at"] = next_slot(self.clock())
+                self.put(db, "settings", settings)
+                if reuse:
+                    return {"ok": True, "collection": current}
+                task = {"id": ident, "state": "ready", "phase": "draft",
+                        "message": f"已有 {pending} 条待审核草稿，达到目标 {target} 条",
+                        "count": 0, "updated_at": stamp, "started_at": stamp,
+                        "platform": "x", "limit": 0, "target_limit": target, "workspace_closed": True}
+                self.put(db, ident, task, "collections")
+                self.put(db, "latest_collection", ident)
+                return {"ok": True, "collection": task}
             task = {"id": ident, "state": "queued", "phase": "cleanup" if cleanup_only else "collect",
                     "message": "正在核对上次工作区…" if cleanup_only else "正在读取合适的帖子…",
                     "updated_at": stamp, "started_at": stamp, "worker_pid": None, "source": source,
                     "attempt": current.get("attempt", 0) + 1 if reuse else 1,
-                    "platform": "x", "limit": saved_limits(settings)["x"],
+                    "platform": "x", "limit": batch_limit or 1, "target_limit": target,
                     "resume_user_confirmed": source == "manual"}
             if cleanup_only:
                 task.update(workspace_cleanup_pending=True, cleanup_only=True, workspace_closed=False,
@@ -478,7 +497,10 @@ class Comments:
             task = self.get(db, collection_id, "collections") if collection_id else None
             if collection_id and (not task or task["state"] != "running"):
                 raise RuntimeError("采集任务已结束")
-            collection_limit = comment_limit("x", task.get("limit", 12)) if task else None
+            collection_limit = min(AUTO_BATCH_MAX, comment_limit("x", task.get("limit", 12))) if task else None
+            if task and "target_limit" in task:
+                pending = sum(i["platform"] == "x" and i["state"] in EDITABLE for i in self.rows(db, "items"))
+                collection_limit = min(collection_limit, max(0, comment_limit("x", task["target_limit"]) - pending))
             for platform, observed in (result.get("accounts") or {}).items():
                 if platform not in {"x", "xhs"} or (task and platform != "x"):
                     continue

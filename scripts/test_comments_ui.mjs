@@ -518,7 +518,7 @@ test('X reading view supports 100 archived sources without drafting or enqueuein
   assert.equal(posts.length,1);
   ui.selectView('pending','x');await flush();
   assert.equal(count.value,'12');
-  assert.equal(count.max,'24');
+  assert.equal(count.max,'100');
   ui.selectView('pending','xhs');await flush();
   assert.equal(document.querySelector('[data-view="candidates"]').hidden,true);
 });

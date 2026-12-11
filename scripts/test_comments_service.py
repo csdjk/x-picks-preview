@@ -340,7 +340,7 @@ class CommentServiceTests(unittest.TestCase):
         self.service.configure_limit("xhs", 19)
         reopened=Comments(self.root, launcher=lambda *a: 9999)
         self.assertEqual(reopened.status()["settings"]["limits"],{"x":3,"xhs":19})
-        for platform,limit in [("x",0),("x",25),("x",True),("xhs",51),("unknown",1),("x",1.5)]:
+        for platform,limit in [("x",0),("x",101),("x",True),("xhs",51),("unknown",1),("x",1.5)]:
             with self.assertRaises(ValueError):
                 self.service.configure_limit(platform,limit)
         task=self.service.collect(platform="x")["collection"]
@@ -352,6 +352,21 @@ class CommentServiceTests(unittest.TestCase):
         self.assertEqual(result["count"],3)
         self.assertEqual(self.service.status()["counts_by_platform"]["x"]["pending"],3)
         self.assertEqual(self.service.status()["settings"]["limits"],{"x":1,"xhs":19})
+
+    def test_review_capacity_100_keeps_individual_collection_limit(self):
+        self.service.configure_limit("x",100)
+        self.assertEqual(self.service.status()["settings"]["limits"]["x"],100)
+        for n in range(5):
+            task=self.service.collect()["collection"]
+            self.assertEqual(task["target_limit"],100)
+            self.assertEqual(task["limit"],24 if n<4 else 4)
+            self.service.claim_collection(task["id"])
+            rows=[self.candidate(str(1000000+n*24+i)) for i in range(24)]
+            self.service.import_drafts({"items":rows},collection_id=task["id"])
+        self.assertEqual(self.service.status()["counts_by_platform"]["x"]["pending"],100)
+        launches=len(self.launches)
+        self.assertEqual(self.service.collect()["collection"]["limit"],0)
+        self.assertEqual(len(self.launches),launches)
 
     def test_manual_notes_are_deduplicated_and_never_enter_the_send_queue(self):
         url="https://www.xiaohongshu.com/explore/694dfda90000000020000001"

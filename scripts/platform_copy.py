@@ -212,8 +212,6 @@ def video_copy(entry, platform):
     if platform in {"douyin", "kuaishou", "channels"}:
         body_lines = body_lines[:3]
     attribution = []
-    if credit["source_author"]:
-        attribution.append("原作者：" + credit["source_author"])
     if credit["source_url"] and credit["source_url"] != main_url:
         source_link = without_social_source_links(credit["source_url"])
         if source_link:

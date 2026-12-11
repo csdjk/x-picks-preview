@@ -36,6 +36,9 @@ export function withoutSourceLinks(text, entry) {
   const checked = protect ? text.replace(literal, marker) : text;
   let changed = false;
   const cleaned = checked.split('\n').flatMap(line => {
+    if (/^\s*(?:[-*•]\s*)?(?:\*\*)?原作者\s*[:：]\s*(?:\*\*)?@[A-Za-z0-9_]{1,15}(?:\*\*)?\s*$/.test(line)) {
+      changed = true;return [];
+    }
     let value = line.replace(/https?:\/\/[^\s<>"'，。！？；、）】》)\]]+/gi, url => {
       let host;
       try { host = new URL(url).hostname.toLowerCase().replace(/\.$/, ''); } catch { return url; }

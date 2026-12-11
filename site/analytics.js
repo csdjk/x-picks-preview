@@ -274,10 +274,381 @@ export function renderAnalyticsReport(report,{activeStrategy=null,onRollback,dow
   }
   return article;
 }
+
+// Account interval metrics and cumulative post observations must not be added
+// together. All display windows use the selected report's recorded end date.
+const DASH_METRICS = [
+ ['impressions','曝光量'],['engagements','互动次数'],['engagement_rate','互动率'],['profile_visits','主页访问'],
+ ['net_follows','净增关注'],['follows','新增关注'],['unfollows','取消关注'],['bookmarks','收藏'],
+ ['likes','点赞'],['replies','回复'],['reposts','转帖'],['video_views','视频播放'],['media_views','媒体浏览'],['link_clicks','链接点击'],['views','公开浏览'],
+];
+const DASH_LABEL = Object.fromEntries(DASH_METRICS);
+const DASH_DIMENSIONS = {
+ scope:{game:'游戏开发',ai:'AI',github:'GitHub',art:'艺术',other:'其他',unknown:'未核实'},
+ media_type:{video:'视频',image:'图片',text:'纯文字',mixed:'混合素材',unknown:'未知'},
+ copy_length:{short:'短文案 ≤60 字',medium:'中等 61–140 字',long:'长文案 >140 字',unknown:'未知'},
+ hook_style:{exclamation:'首句感叹',question:'首句提问',plain:'首句陈述',unknown:'未知'},
+ time_window:{morning:'06–12 时',afternoon:'12–18 时',evening:'18–24 时',overnight:'00–06 时',unknown:'未记录时间'},
+};
+const DIMENSION_LABELS={scope:'内容题材',media_type:'素材类型',copy_length:'文案长度',hook_style:'首句表达',time_window:'发布时间'};
+const finite=value=>typeof value==='number'&&Number.isFinite(value);
+const validDay=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(Date.parse(value+'T00:00:00Z'))&&new Date(value+'T00:00:00Z').toISOString().slice(0,10)===value;
+const dayOf=value=>validDay(value)?value:typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(Date.parse(value)+8*3600000).toISOString().slice(0,10):'';
+const shiftDay=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
+const dayDistance=(a,b)=>Math.round((Date.parse(b+'T00:00:00Z')-Date.parse(a+'T00:00:00Z'))/86400000);
+const asCount=value=>finite(value)&&value>=0?value:null;
+const precisionOf=values=>values.some(x=>!['exact','rounded','approximate'].includes(x))?'unknown':values.some(x=>x!=='exact')?'rounded':'exact';
+function accountDays(report) {
+ const rows=new Map();
+ for(const row of array(report.account_series))if(validDay(row?.date)&&row.metrics&&typeof row.metrics==='object'&&!rows.has(row.date))rows.set(row.date,row);
+ return rows;
+}
+export function analyticsWindow(report,range='all') {
+ const series=accountDays(report),dates=[...series.keys()].sort();
+ const end=dayOf(report.period?.end)||dates.at(-1)||dayOf(report.collection_at)||dayOf(report.created_at);
+ const availableStart=dayOf(report.period?.start)||dates[0]||end;
+ const span=end&&availableStart?dayDistance(availableStart,end)+1:0;
+ const requested=['7','14','30'].includes(String(range))?Number(range):Math.min(366,Math.max(1,span));
+ const start=end?shiftDay(end,1-requested):'';
+ const rows=end?Array.from({length:requested},(_,i)=>{
+  const date=shiftDay(start,i),item=series.get(date),inside=(!availableStart||date>=availableStart)&&date<=end;
+  return {date,metrics:inside&&item?item.metrics:{},metric_precision:inside&&item?item.metric_precision||{}:{},observed:!!item&&inside,partial:date===end&&report.period?.includes_partial_day===true};
+ }):[];
+ return {start,end,requested,rows,observed:rows.filter(r=>r.observed).length,partial:rows.some(r=>r.partial),hasSeries:series.size>0,range:String(range),dateBasis:report.period?.date_basis||''};
+}
+function metricPoint(row,key) {
+ const values=row.metrics||{},precision=row.metric_precision||{},get=k=>asCount(values[k]);
+ if(key==='engagement_rate'||key==='net_follows'){
+  const keys=key==='engagement_rate'?['engagements','impressions']:['follows','unfollows'],[a,b]=keys.map(get);
+  if(a===null||b===null||key==='engagement_rate'&&b===0)return {value:null,precision:'unknown'};
+  return {value:key==='engagement_rate'?100*a/b:a-b,precision:precisionOf(keys.map(k=>precision[k]||'unknown'))};
+ }
+ return {value:get(key),precision:precision[key]||'unknown'};
+}
+export function aggregateAnalyticsMetric(rows,key) {
+ const known=rows.map(row=>({p:metricPoint(row,key),row})).filter(({p})=>p.value!==null);
+ let value=known.length?known.reduce((n,{p})=>n+p.value,0):null;
+ if(key==='engagement_rate'&&known.length)value=100*known.reduce((n,{row})=>n+row.metrics.engagements,0)/known.reduce((n,{row})=>n+row.metrics.impressions,0);
+ return {value,measured:known.length,total:rows.length,precision:known.length?precisionOf(known.map(({p})=>p.precision)):'unknown',complete:known.length>0&&known.length===rows.length};
+}
+export function previousAnalyticsInterval(report,window,key) {
+ // Compare only consecutive complete calendar days within this same export.
+ // Exclude the report's incomplete final day from the comparison.
+ if(!window.hasSeries||!window.rows.length||window.range==='all')return null;
+ const current=window.rows.filter(row=>!row.partial),n=current.length;
+ if(!n)return null;
+ const series=accountDays(report),previous=Array.from({length:n},(_,i)=>{
+  const date=shiftDay(window.start,i-n),row=date>=(dayOf(report.period?.start)||date)?series.get(date):null;
+  return {date,metrics:row?.metrics||{},metric_precision:row?.metric_precision||{}};
+ });
+ const a=aggregateAnalyticsMetric(current,key),b=aggregateAnalyticsMetric(previous,key);
+ if(!a.complete||!b.complete||a.precision!=='exact'||b.precision!=='exact')return null;
+ const delta=a.value-b.value;
+ return {days:n,delta,percent:key!=='engagement_rate'&&b.value>0?100*delta/b.value:null};
+}
+function reportMetric(report,window,key) {
+ if(window.hasSeries)return aggregateAnalyticsMetric(window.rows,key);
+ if(window.range!=='all')return {value:null,precision:'unknown',measured:0,total:window.rows.length,complete:false};
+ const values=report.account_metrics?.metrics||Object.fromEntries(array(report.metrics).filter(m=>m?.key?.startsWith('account_')).map(m=>[m.key.slice(8),m.value]));
+ const precisions=report.account_metrics?.metric_precision||Object.fromEntries(array(report.metrics).filter(m=>m?.key?.startsWith('account_')).map(m=>[m.key.slice(8),m.precision]));
+ return {...metricPoint({metrics:values,metric_precision:precisions},key),measured:null,total:null,complete:false,intervalOnly:true};
+}
+function formattedDash(value,key,precision='exact'){return formatMetric(value,key==='engagement_rate'?'percent':'count',precision)}
+function postDay(post){return validDay(post.published_date)?post.published_date:dayOf(post.published_at)}
+export function dashboardPosts(report,window){
+ const seen=new Set();
+ return array(report.posts).filter(post=>{
+  if(!post?.id||seen.has(post.id)||!['post','quote'].includes(post.kind)||post.in_window===false)return false;
+  seen.add(post.id);const date=postDay(post);
+  return window.range==='all'?true:!!date&&date>=window.start&&date<=window.end;
+ });
+}
+function featureValue(post,dimension){
+ const raw=dimension==='scope'?(post.topic_verified===true?post.scope:'unknown'):dimension==='media_type'?post.media_type:
+  dimension==='time_window'?(['second','minute'].includes(post.published_precision)&&post.published_at?post.features?.time_window:null):post.features?.[dimension];
+ return Object.hasOwn(DASH_DIMENSIONS[dimension],raw)?raw:'unknown';
+}
+function medianValue(values){
+ if(!values.length)return null;values=[...values].sort((a,b)=>a-b);const middle=Math.floor(values.length/2);
+ return values.length%2?values[middle]:(values[middle-1]+values[middle])/2;
+}
+export function dashboardGroups(posts,dimension,metric='impressions'){
+ return Object.entries(DASH_DIMENSIONS[dimension]||{}).map(([value,label])=>{
+  const selected=posts.filter(post=>featureValue(post,dimension)===value),measured=selected.filter(post=>asCount(post.metrics?.[metric])!==null);
+  return {value,label,n:selected.length,measured:measured.length,median:medianValue(measured.map(post=>post.metrics[metric])),precision:measured.length?precisionOf(measured.map(post=>post.metric_precision?.[metric]||'unknown')):'unknown'};
+ }).filter(group=>group.n);
+}
+export function compareAnalyticsReports(current,previous,range='all'){
+ const a=analyticsWindow(current,range),b=analyticsWindow(previous,range);
+ const same=!!current.account?.handle&&current.account.handle.toLowerCase()===previous.account?.handle?.toLowerCase()&&(current.account.platform||'x')===(previous.account.platform||'x');
+ const sameBasis=!!a.dateBasis&&a.dateBasis===b.dateBasis;
+ const left=a.rows.filter(r=>!r.partial),right=b.rows.filter(r=>!r.partial),map=new Map(right.map(r=>[r.date,r])),overlap=left.filter(r=>map.has(r.date));
+ let pairs=null,mode='unavailable';
+ if(same&&sameBasis&&a.hasSeries&&b.hasSeries&&overlap.length){pairs=[overlap,overlap.map(r=>map.get(r.date))];mode='overlap'}
+ else if(same&&sameBasis&&a.hasSeries&&b.hasSeries&&left.length&&left.length===right.length){pairs=[left,right];mode='disjoint'}
+ const metrics=DASH_METRICS.filter(([key])=>key!=='views').map(([key,label])=>{
+  const cur=reportMetric(current,a,key),prev=reportMetric(previous,b,key),x=pairs&&aggregateAnalyticsMetric(pairs[0],key),y=pairs&&aggregateAnalyticsMetric(pairs[1],key);
+  const delta=x?.complete&&y?.complete&&x.precision==='exact'&&y.precision==='exact'?x.value-y.value:null;
+  return {key,label,current:cur,previous:prev,delta,percent:delta!==null&&y.value>0&&key!=='engagement_rate'?100*delta/y.value:null,days:pairs?.[0].length||0};
+ });
+ return {same,sameBasis,mode,current:a,previous:b,days:pairs?.[0].length||0,metrics};
+}
+function dashboardSelect(label,items,initial,change){
+ const wrap=element('label','dash-select'),caption=element('span','',label),select=element('select');select.setAttribute('aria-label',label);
+ for(const [value,name] of items){const option=element('option','',name);option.value=value;select.append(option);if(value===initial)option.selected=true}
+ select.addEventListener('change',()=>change(select.value));wrap.append(caption,select);return wrap;
+}
+function dashBox(title,subtitle=''){
+ const box=element('section','dash-card'),head=element('header','dash-card-head');head.append(element('h3','',title));if(subtitle)head.append(element('small','',subtitle));box.append(head);return box;
+}
+function dashTable(headers){
+ const wrap=element('div','dash-table-scroll'),table=element('table','dash-table'),head=element('thead'),tr=element('tr'),body=element('tbody');
+ for(const label of headers){const th=element('th','',label);th.scope='col';tr.append(th)}
+ head.append(tr);table.append(head,body);wrap.append(table);return {wrap,body};
+}
+function svgNode(tag,attrs={},text){
+ const e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [key,value] of Object.entries(attrs))e.setAttribute(key,String(value));if(text!==undefined)e.textContent=text;return e;
+}
+function trendChart(rows,key){
+ const host=element('div','dash-chart'),points=rows.map(row=>metricPoint(row,key)),present=points.filter(p=>p.value!==null);
+ if(!present.length){host.append(element('p','dash-empty','该区间没有逐日'+DASH_LABEL[key]+'数据。'));return host}
+ const W=720,H=224,L=62,R=18,T=17,B=34,dx=(W-L-R)/Math.max(1,rows.length-1),min=Math.min(0,...present.map(p=>p.value)),max=Math.max(0,...present.map(p=>p.value)),span=max-min||1;
+ const scale=v=>T+(H-T-B)*(max===min?1:(max-v)/span),x=i=>L+dx*i,svg=svgNode('svg',{viewBox:'0 0 '+W+' '+H,role:'img','aria-label':DASH_LABEL[key]+'逐日趋势'});
+ for(let j=0;j<=4;j++){const v=min+(max-min)*j/4,y=T+(H-T-B)*(1-j/4);svg.append(svgNode('line',{x1:L,y1:y,x2:W-R,y2:y,class:'dash-gridline'}),svgNode('text',{x:L-9,y:y+4,'text-anchor':'end',class:'dash-axis'},formattedDash(v,key)))}
+ for(let i=0;i<rows.length;i++)if(i===0||i===rows.length-1||i%Math.max(1,Math.ceil(rows.length/6))===0)svg.append(svgNode('text',{x:x(i),y:H-9,'text-anchor':i===0?'start':i===rows.length-1?'end':'middle',class:'dash-axis'},rows[i].date.slice(5).replace('-','/')));
+ let segment=[];
+ function finish(){if(segment.length>1)svg.append(svgNode('polyline',{points:segment.join(' '),class:'dash-line',fill:'none'}));segment=[]}
+ for(const [i,p] of points.entries()){if(p.value===null){finish();continue}segment.push(x(i)+','+scale(p.value))}finish();
+ for(const [i,p] of points.entries()){if(p.value===null)continue;const dot=svgNode('circle',{cx:x(i),cy:scale(p.value),r:rows[i].partial?4:3,class:rows[i].partial?'dash-dot dash-partial':'dash-dot'});dot.append(svgNode('title',{},rows[i].date+' · '+formattedDash(p.value,key,p.precision)+(rows[i].partial?' · 未结束':'')));svg.append(dot)}
+ host.append(svg);const details=element('details','dash-data');details.append(element('summary','','查看逐日数据'));const table=dashTable(['日期',DASH_LABEL[key],'状态']);
+ rows.forEach((row,i)=>{const tr=element('tr');tr.append(element('td','',row.date),element('td','dash-num',formattedDash(points[i].value,key,points[i].precision)),element('td','',points[i].value===null?'未读取':row.partial?'未结束':'已记录'));table.body.append(tr)});
+ details.append(table.wrap);host.append(details);return host;
+}
+
+
+function overviewView(report,window,preferences){
+ const root=element('div','dash-overview'),note=element('div','dash-period-note');
+ note.append(element('strong','',window.start&&window.end?window.start+' — '+window.end:'报告区间'),element('span','',window.hasSeries?('逐日覆盖 '+window.observed+' / '+window.requested+' 天'+(window.partial?' · 末日未结束':'')):'仅有报告汇总 · 无逐日数据'));root.append(note);
+ let metric=Object.hasOwn(DASH_LABEL,preferences.metric)?preferences.metric:'impressions';
+ const kpis=element('div','dash-kpis'),trend=dashBox('账户趋势','X 后台逐日记录'),chart=element('div');
+ const selector=dashboardSelect('指标',DASH_METRICS,metric,changeMetric);
+ function changeMetric(value){
+  metric=value;preferences.metric=value;
+  for(const button of kpis.children)button.setAttribute('aria-pressed',String(button.dataset.metric===metric));
+  for(const option of selector.querySelectorAll('option'))option.selected=option.value===metric;
+  chart.replaceChildren(trendChart(window.rows,metric));
+ }
+ for(const [key,label] of DASH_METRICS.slice(0,8)){
+  const m=reportMetric(report,window,key),card=element('button','dash-kpi');card.type='button';card.dataset.metric=key;
+  card.setAttribute('aria-pressed',String(metric===key));
+  card.append(element('span','',label),element('strong','',formattedDash(m.value,key,m.precision)),element('small','',m.intervalOnly?'报告区间汇总':m.measured?m.measured+' / '+m.total+' 天可读':'未读取'));
+  const change=previousAnalyticsInterval(report,window,key);
+  if(change){
+   const value=key==='engagement_rate'?(change.delta>0?'+':'')+numeric.format(change.delta)+' pp':
+    change.percent===null?(change.delta>0?'+':'')+numeric.format(change.delta):(change.percent>0?'+':'')+numeric.format(change.percent)+'%';
+   const delta=element('small','dash-kpi-delta',value+' · 对比前 '+change.days+' 个完整日');
+   delta.dataset.direction=change.delta>0?'up':change.delta<0?'down':'flat';card.append(delta);
+  }
+  card.addEventListener('click',()=>changeMetric(key));kpis.append(card);
+ }
+ root.append(kpis);trend.querySelector('header').append(selector);
+ trend.append(chart,element('p','dash-note','按平台导出日期统计。缺测断线，未结束日期单独标记。互动率使用同日互动次数 / 曝光量加权；不混用单帖累计值。'));chart.append(trendChart(window.rows,metric));root.append(trend);
+ const coverage=dashBox('本轮复盘','全报告样本');coverage.append(element('p','dash-summary',report.summary));
+ const counters=element('div','dash-counters');
+ for(const [key,label] of [['confirmed_posts','确认主帖'],['matched_tool_posts','工具发布'],['mature_posts','满观察期'],['comparable_posts','可比样本']]){
+  const cell=element('div');cell.append(element('small','',label),element('strong','',formatMetric(report.coverage?.[key])));counters.append(cell);
+ }
+ coverage.append(counters);root.append(coverage);
+ const extra=dashBox('其他账户指标','同一筛选区间'),grid=element('div','dash-extra');
+ for(const [key,label] of DASH_METRICS.slice(8)){
+  const m=reportMetric(report,window,key),item=element('div');item.append(element('small','',label),element('strong','',formattedDash(m.value,key,m.precision)),element('span','',m.measured===null?'区间汇总':m.measured+' / '+m.total+' 天'));grid.append(item);
+ }
+ extra.append(grid,element('p','dash-note','净增关注 = 新增关注 − 取消关注；不是当前粉丝总数。未采集的其他平台数据不填补。'));root.append(extra);
+ return root;
+}
+export function publicationHeatmap(posts,metric='impressions') {
+ const cells=Array.from({length:7},()=>Array.from({length:4},()=>({n:0,values:[]})));
+ for(const post of posts){
+  if(!['second','minute'].includes(post.published_precision)||!post.published_at||!Number.isFinite(Date.parse(post.published_at)))continue;
+  const local=new Date(Date.parse(post.published_at)+8*3600000),day=(local.getUTCDay()+6)%7,hour=Math.floor(local.getUTCHours()/6);
+  const cell=cells[day][hour];cell.n++;
+  const value=asCount(post.metrics?.[metric]);if(value!==null)cell.values.push(value);
+ }
+ return cells.map(row=>row.map(cell=>({n:cell.n,measured:cell.values.length,median:medianValue(cell.values)})));
+}
+function timingView(posts,metric){
+ const box=dashBox('发布时段分布','北京时间 · 确切时间样本'),matrix=publicationHeatmap(posts,metric);
+ const count=matrix.flat().reduce((n,c)=>n+c.n,0),max=Math.max(1,...matrix.flat().map(c=>c.n));
+ if(!count){box.append(element('p','dash-empty','暂无确切发布时间，不能推断发布时段。'));return box;}
+ const table=dashTable(['星期','00–06','06–12','12–18','18–24']);
+ for(const [day,row] of matrix.entries()){
+  const tr=element('tr');tr.append(element('td','','一二三四五六日'[day]));
+  for(const cell of row){
+   const td=element('td','dash-heat-cell'),label=element('strong','',cell.n?String(cell.n):'—');
+   if(cell.n){td.style.setProperty('--heat',String(.12+.5*cell.n/max));td.dataset.hasPosts='true'}
+   td.append(label,element('small','',cell.measured?formattedDash(cell.median,metric)+' 中位':''));
+   td.title=cell.n+' 条帖子，'+cell.measured+' 条'+DASH_LABEL[metric]+'可读';tr.append(td);
+  }table.body.append(tr);
+ }
+ box.append(table.wrap,element('p','dash-note','覆盖 '+count+' / '+posts.length+' 条。色深表示发布数量，小字为'+DASH_LABEL[metric]+'中位数。仅观察分布，不用累计表现直接确定最佳发帖时刻。'));return box;
+}
+function contentView(report,window,preferences){
+ const root=element('div','dash-content'),posts=dashboardPosts(report,window),metricOptions=[['impressions','后台曝光'],['views','公开浏览']];
+ let metric=preferences.contentMetric||'impressions';
+ const overview=dashBox('内容表现','累计值 · 非按日新增'),grouping=element('div','dash-group-grid'),timing=element('div');
+ function renderGroups(){
+  grouping.replaceChildren();
+  for(const dimension of Object.keys(DASH_DIMENSIONS)){
+   const card=element('div','dash-group'),groups=dashboardGroups(posts,dimension,metric),max=Math.max(1,...groups.map(g=>g.n));
+   card.append(element('h4','',DIMENSION_LABELS[dimension]));
+   if(!groups.length)card.append(element('p','dash-empty','暂无样本'));
+   for(const g of groups){
+    const row=element('div','dash-group-row'),labels=element('div','dash-group-label');
+    labels.append(element('span','',g.label),element('strong','',g.n+' 条'));row.append(labels);
+    const track=element('div','dash-bar'),fill=element('span');fill.style.width=100*g.n/max+'%';track.append(fill);row.append(track);
+    row.append(element('small','',DASH_LABEL[metric]+'中位 '+formattedDash(g.median,metric,g.precision)+' · '+g.measured+' 条可读'));card.append(row);
+   }
+   grouping.append(card);
+  }
+  timing.replaceChildren(timingView(posts,metric));
+ }
+ overview.querySelector('header').append(dashboardSelect('观察口径',metricOptions,metric,value=>{metric=value;preferences.contentMetric=value;renderGroups()}));
+ overview.append(element('p','dash-note',posts.length+' 条主帖/引用帖。题材仅显示已核实分类；时间分组只使用明确发布时间。中位数描述所见累计数据，不代表最佳发布时间或因果结论。'),grouping);renderGroups();root.append(overview,timing);
+ const explorer=dashBox('帖子明细','筛选 · 排序 · 查看原帖'),tools=element('div','dash-post-tools'),search=element('input','dash-search');
+ search.type='search';search.placeholder='搜索帖子正文';search.setAttribute('aria-label','搜索复盘帖子');search.value=preferences.query||'';
+ let scope=preferences.scope||'all',media=preferences.media||'all',sort=preferences.sort||'impressions',page=0;const pageSize=15;
+ const table=dashTable(['发布 / 内容','题材 / 素材','曝光','浏览','赞','回复','转帖','收藏','后台互动率']);
+ const foot=element('footer','dash-pager'),count=element('span',''),prev=element('button','secondary','上一页'),next=element('button','secondary','下一页');prev.type=next.type='button';foot.append(count,prev,next);
+ function drawPosts(reset=false){
+  if(reset)page=0;
+  const q=search.value.trim().toLowerCase(),rows=posts.filter(p=>(scope==='all'||featureValue(p,'scope')===scope)&&(media==='all'||featureValue(p,'media_type')===media)&&(!q||String(p.text||'').toLowerCase().includes(q)));
+  const val=p=>sort==='official_engagement_rate'?(finite(p.rates?.official_engagement_rate?.value)?p.rates.official_engagement_rate.value:null):sort==='date'?(Number.isFinite(Date.parse(p.published_at||p.published_date))?Date.parse(p.published_at||p.published_date):null):asCount(p.metrics?.[sort]);
+  rows.sort((a,b)=>{const x=val(a),y=val(b);return x===null?y===null?0:1:y===null?-1:y-x});
+  const pages=Math.max(1,Math.ceil(rows.length/pageSize));page=Math.min(page,pages-1);table.body.replaceChildren();
+  for(const post of rows.slice(page*pageSize,(page+1)*pageSize)){
+   const tr=element('tr'),first=element('td','dash-post'),href=safeAnalyticsSource(post.url),title=String(post.text||'无正文帖子').replace(/\s+/g,' ').slice(0,115),label=element(href?'a':'span','',title);
+   if(href){label.href=href;label.target='_blank';label.rel='noopener noreferrer'}
+   first.append(label,element('small','',postDay(post)||'日期未记录'),element('small','',post.mature?'已满观察期':formatPostAge(post)));
+   const type=element('td','dash-type');type.append(element('span','',DASH_DIMENSIONS.scope[featureValue(post,'scope')]),element('small','',DASH_DIMENSIONS.media_type[featureValue(post,'media_type')]));
+   tr.append(first,type);
+   for(const key of ['impressions','views','likes','replies','reposts','bookmarks'])tr.append(element('td','dash-num',formatMetric(asCount(post.metrics?.[key]),'count',post.metric_precision?.[key])));
+   const rate=post.rates?.official_engagement_rate;tr.append(element('td','dash-num',formatMetric(rate?.value,'percent',rate?.precision)));table.body.append(tr);
+  }
+  if(!rows.length){const tr=element('tr'),td=element('td','dash-empty','没有符合条件的已读主帖');td.colSpan=9;tr.append(td);table.body.append(tr)}
+  count.textContent=rows.length+' 条 · '+(page+1)+' / '+pages;prev.disabled=page===0;next.disabled=page+1>=pages;
+ }
+ search.addEventListener('input',()=>{preferences.query=search.value;drawPosts(true)});
+ tools.append(search,dashboardSelect('题材',[['all','全部题材'],...Object.entries(DASH_DIMENSIONS.scope)],scope,value=>{scope=value;preferences.scope=value;drawPosts(true)}),
+  dashboardSelect('素材',[['all','全部素材'],...Object.entries(DASH_DIMENSIONS.media_type)],media,value=>{media=value;preferences.media=value;drawPosts(true)}),
+  dashboardSelect('排序',[['impressions','曝光量'],['views','浏览量'],['official_engagement_rate','后台互动率'],['likes','点赞'],['replies','回复'],['reposts','转帖'],['bookmarks','收藏'],['date','发布时间']],sort,value=>{sort=value;preferences.sort=value;drawPosts(true)}));
+ prev.addEventListener('click',()=>{if(page){page--;drawPosts()}});next.addEventListener('click',()=>{page++;drawPosts()});
+ explorer.append(tools,table.wrap,foot);drawPosts();root.append(explorer);
+ const comparison=dashBox('可比样本对照','全报告 · 原分析门槛'),comp=dashTable(['分析维度','分组 / 对照','组别中位','对照中位','平衡比值','结论']);
+ for(const row of array(report.comparisons)){
+  const tr=element('tr'),title=element('td','dash-comp-title',row.label||row.value);title.append(element('small','',DIMENSION_LABELS[row.dimension]||row.dimension));
+  const valid=row.basis&&row.basis!=='mixed',ratio=valid?row.ratio:null;
+  const verdict=!valid?'口径混合':!row.enough?'样本不足':row.direction==='increase'?'观察较高':row.direction==='decrease'?'观察较低':'继续观察';
+  tr.append(title,element('td','dash-num',formatMetric(row.group_n)+' / '+formatMetric(row.control_n)),element('td','dash-num',valid?formatMetric(row.group_median,'percent'):'—'),element('td','dash-num',valid?formatMetric(row.control_median,'percent'):'—'),element('td','dash-num',finite(ratio)?numeric.format(ratio)+'×':'—'),element('td','',verdict));comp.body.append(tr);
+ }
+ if(array(report.comparisons).length)comparison.append(comp.wrap);else comparison.append(element('p','dash-empty','尚未获得符合分析条件的对照样本。'));
+ comparison.append(element('p','dash-note','使用原报告按指标口径、帖龄与曝光量级分层的结果。不会用本页筛选结果直接改变选题权重。'));root.append(comparison);return root;
+}
+
+
+function comparisonView(report,range,items,onCompare){
+ const box=dashBox('历史报告对比','同账号 · 同口径'),area=element('div','dash-compare-area');
+ const candidates=items.filter(x=>x.id!==report.id&&validReportId(x.id));let generation=0;
+ box.append(dashboardSelect('对比报告',[['','选择历史报告'],...candidates.map(x=>[x.id,dateText(x.created_at)+' · '+(REPORT_LABELS[x.status]||'复盘')])],'',async id=>{
+  const token=++generation;area.replaceChildren(element('p','dash-empty',id?'正在读取对比报告…':'请选择一份历史报告。'));
+  if(!id||!onCompare)return;
+  try{
+   const other=await onCompare(id);if(token!==generation)return;
+   const data=compareAnalyticsReports(report,other,range),summary=element('div','dash-compare-summary');
+   for(const [label,r,w] of [['当前报告',report,data.current],['对比报告',other,data.previous]]){
+    const card=element('div');card.append(element('small','',label),element('strong','',w.start+' — '+w.end),element('span','',dateText(r.created_at)+' · '+w.observed+' / '+w.requested+' 天'));summary.append(card);
+   }
+   area.replaceChildren(summary);
+   if(!data.same){area.append(element('p','dash-empty','账号不一致，不能比较账户变化。'));return}
+   const caption=data.mode==='overlap'?'重合日期的复核差异（'+data.days+' 天），不是增长。':data.mode==='disjoint'?'同口径、等长、非重合完整日比较（'+data.days+' 天）。':'无法确认等长完整日或一致日期口径，仅展示各自汇总，不计算变化。';
+   area.append(element('p','dash-note',caption+' 末日未结束的数据不参与差值；缺测或精度不明不计算。'));
+   if(other.correction_of||report.correction_of||other.collection_at&&other.collection_at===report.collection_at)area.append(element('p','dash-note','至少一份报告为已采集数据的复核版本或共享同次采集，不能当作新一轮独立样本。'));
+   const table=dashTable(['指标','当前筛选区间','对比筛选区间','同口径差值']);
+   for(const m of data.metrics){
+    if(m.current.value===null&&m.previous.value===null)continue;
+    const row=element('tr'),fmt=v=>formattedDash(v.value,m.key,v.precision)+(v.measured===null?'（汇总）':' · '+v.measured+'/'+v.total+' 天');
+    const delta=m.delta===null?'—':(m.delta>0?'+':'')+numeric.format(m.delta)+(m.key==='engagement_rate'?' pp':'')+(m.percent===null?'':' ('+(m.percent>0?'+':'')+numeric.format(m.percent)+'%)');
+    row.append(element('td','',m.label),element('td','dash-num',fmt(m.current)),element('td','dash-num',fmt(m.previous)),element('td','dash-num',delta));table.body.append(row);
+   }
+   area.append(table.wrap);
+  }catch(error){if(token===generation)area.replaceChildren(element('p','dash-empty',error?.message||'无法读取这份报告。'))}
+ }),area);
+ area.append(element('p','dash-empty',candidates.length?'请选择一份历史报告。':'至少两份报告后可以进行对比。'));return box;
+}
+function policyOverview(report,options){
+ const block=dashBox('当前策略','自动反馈 · 有证据才调整'),active=options.activeStrategy;
+ if(active){
+  block.append(element('p','dash-summary','当前生效版本 '+String(active.revision||'').slice(0,10)+' · 来源报告 '+string(active.report_id)));
+  for(const item of array(active.entries)){
+   const row=element('div','dash-policy-row');row.append(element('strong','',item.label||[DIMENSION_LABELS[item.dimension]||item.dimension,item.value].join(' · ')),element('span','dash-num',formatMetric(item.new_weight)+'×'),element('small','',item.expires_at?'有效至 '+formatReportDate(item.expires_at):''));block.append(row);
+  }
+  if(!Array.isArray(active.entries))block.append(element('p','dash-note','详细生效权重请查看策略来源报告。'));
+  if(active.report_id!==report.id&&options.onSelect&&validReportId(active.report_id)){
+   const btn=element('button','secondary','查看生效策略来源');btn.type='button';btn.addEventListener('click',()=>options.onSelect(active.report_id));block.append(btn);
+  }
+ }else block.append(element('p','dash-summary','当前使用基线规则，没有生效的自动偏好调整。'));
+ block.append(element('p','dash-note','真实反馈已接入下一轮题材与素材的选题优先级：至少两轮独立证据，同口径组内和对照各至少 5 条新样本；单次调整 ≤0.05，范围 0.85–1.15，有效期 14 天。文案写法与发布时段保留为待验证建议，不自动改写正文或发布时间。'));
+ const history=array(options.strategyHistory);
+ if(history.length){
+  const list=element('div','dash-policy-history');list.append(element('h4','','版本记录'));
+  for(const item of history.slice(0,60)){
+   const row=element('div','dash-policy-row'),button=element('button','secondary',item.report_id||'策略报告');button.type='button';button.disabled=!validReportId(item.report_id);button.addEventListener('click',()=>options.onSelect?.(item.report_id));
+   row.append(button,element('small','',item.rolled_back?'已撤回':item.revision===active?.revision?'当前版本':'历史版本'));list.append(row);
+  }block.append(list);
+ }
+ return block;
+}
+export function renderAnalyticsWorkspace(report,options={}){
+ const article=renderAnalyticsReport(report,options),head=article.querySelector('.analytics-report-heading'),preferences=options.preferences||{};
+ const original=[...article.children].filter(node=>node!==head);
+ const nav=element('nav','dash-tabs');nav.setAttribute('aria-label','复盘分析视图');
+ const controls=element('div','dash-controls'),actions=element('div','dash-filter-bar'),body=element('div','dash-body'),views={overview:element('div'),content:element('div'),strategy:element('div'),compare:element('div'),report:element('div')};
+ for(const [key,node] of Object.entries(views)){node.dataset.dashView=key;body.append(node)}
+ const strategyTitles=new Set(['下一轮验证','AI 解读','选题策略','后续效果核验']);
+ views.strategy.append(policyOverview(report,options));
+ for(const node of original){
+  const title=node.querySelector('h3')?.textContent||'';
+  (node.classList.contains('analytics-ai')||strategyTitles.has(title)?views.strategy:views.report).append(node);
+ }
+ let range=['7','14','30','all'].includes(preferences.range)?preferences.range:'all';const tabs=[];
+ function show(key){
+  if(!Object.hasOwn(views,key))return;
+  preferences.view=key;
+  for(const [k,view] of Object.entries(views))view.hidden=k!==key;
+  for(const button of tabs)button.setAttribute('aria-pressed',String(button.dataset.dashTab===key));
+  actions.hidden=key==='strategy'||key==='report';
+ }
+ function redraw(){
+  const window=analyticsWindow(report,range);
+  views.overview.replaceChildren(overviewView(report,window,preferences));
+  views.content.replaceChildren(contentView(report,window,preferences));
+  views.compare.replaceChildren(comparisonView(report,range,array(options.reports),options.onCompare));
+ }
+ for(const [key,label] of [['overview','总览'],['content','内容分析'],['strategy','AI 与策略'],['compare','报告对比'],['report','数据报告']]){
+  const button=element('button','',label);button.type='button';button.dataset.dashTab=key;button.addEventListener('click',()=>{show(key);const reading=article.closest('.analytics-reading');if(reading)reading.scrollTop=0});tabs.push(button);nav.append(button);
+ }
+ const periods=element('div','dash-periods');periods.setAttribute('aria-label','分析周期');
+ for(const [key,label] of [['7','近 7 天'],['14','14 天'],['30','30 天'],['all','全部']]){
+  const button=element('button','',label);button.type='button';button.dataset.period=key;button.setAttribute('aria-pressed',String(key===range));
+  button.addEventListener('click',()=>{range=key;preferences.range=key;for(const child of periods.children)child.setAttribute('aria-pressed',String(child.dataset.period===range));redraw()});periods.append(button);
+ }
+ actions.append(periods,element('small','','以当前报告截止日期为准'));
+ controls.append(nav,actions);article.append(controls,body);redraw();show(Object.hasOwn(views,preferences.view)?preferences.view:'overview');return article;
+}
 export function mountAnalytics({button,inform=()=>{},href=()=>location.href,fetcher=(...args)=>fetch(...args),pollMs=4000}={}) {
   if(!button)return {open:()=>{},refresh:async()=>{},destroy:()=>{}};
   let panel,ui={},state,items=[],report,connected=false,connecting=false,open=false,destroyed=false,pending=false,settingsDirty=false,settingsPending=false;
   let actionError='',connectionError='',renderedSignature='';
+  const dashboardPreferences={view:'overview',range:'all',metric:'impressions'};
   let timer,refreshTask,requestRevision=0,reportAbort,selectedId='',followRun='',lastBusyJob='',lastAnnounced='';
   const endpoint=(route='',id='')=>analyticsEndpoint(href(),route,id);
   const aborters=new Set();
@@ -300,7 +671,7 @@ export function mountAnalytics({button,inform=()=>{},href=()=>location.href,fetc
     if(panel)return;
     panel=element('section','analytics-panel');panel.id='analytics-panel';panel.hidden=true;panel.tabIndex=-1;
     panel.setAttribute('role','dialog');panel.setAttribute('aria-label','发布效果复盘');
-    panel.innerHTML='<header class="analytics-heading"><div><h2>发布效果复盘</h2><p data-analytics-schedule></p></div><div class="analytics-heading-actions"><button type="button" class="primary" data-analytics-run>立即分析</button><button type="button" class="secondary analytics-close" data-analytics-close aria-label="关闭发布效果复盘">×</button></div></header><div class="analytics-state-row"><p data-analytics-state role="status" aria-live="polite"></p><button type="button" class="secondary" data-analytics-reconnect hidden>重新连接</button></div><details class="analytics-settings"><summary>自动复盘设置</summary><form><label class="analytics-toggle"><input type="checkbox" name="enabled">自动复盘</label><label class="analytics-interval">每 <input type="number" name="interval_days" min="1" max="30" step="1" inputmode="numeric" required> 天</label><button type="submit" class="secondary">保存</button><p data-analytics-settings-state role="status"></p></form></details><div class="analytics-main"><aside class="analytics-report-nav"><h3>分析报告 <span data-analytics-count></span></h3><div class="analytics-report-list" role="group" aria-label="历次分析报告"></div></aside><div class="analytics-reading"><p data-analytics-report-state role="status" aria-live="polite"></p><div class="analytics-report-content"></div></div></div>';
+    panel.innerHTML='<header class="analytics-heading"><div><h2>运营复盘</h2><p data-analytics-schedule></p></div><div class="analytics-heading-actions"><button type="button" class="primary" data-analytics-run>立即分析</button><button type="button" class="secondary analytics-close" data-analytics-close aria-label="关闭发布效果复盘">×</button></div></header><div class="analytics-state-row"><p data-analytics-state role="status" aria-live="polite"></p><button type="button" class="secondary" data-analytics-reconnect hidden>重新连接</button></div><details class="analytics-settings"><summary>自动复盘设置</summary><form><label class="analytics-toggle"><input type="checkbox" name="enabled">自动复盘</label><label class="analytics-interval">每 <input type="number" name="interval_days" min="1" max="30" step="1" inputmode="numeric" required> 天</label><button type="submit" class="secondary">保存</button><p data-analytics-settings-state role="status"></p></form></details><div class="analytics-main"><aside class="analytics-report-nav"><h3>分析报告 <span data-analytics-count></span></h3><div class="analytics-report-list" role="group" aria-label="历次分析报告"></div></aside><div class="analytics-reading"><p data-analytics-report-state role="status" aria-live="polite"></p><div class="analytics-report-content"></div></div></div>';
     document.body.append(panel);
     for(const name of ['schedule','run','close','state','reconnect','settings-state','count','report-state'])
       ui[name]=panel.querySelector('[data-analytics-'+name+']');
@@ -363,11 +734,13 @@ export function mountAnalytics({button,inform=()=>{},href=()=>location.href,fetc
   }
   function drawReport(){
     if(!report)return showEmpty();
-    const signature=report.id+'|'+(state?.active_strategy?.revision||'');
+    const signature=report.id+'|'+JSON.stringify([state?.active_strategy||null,state?.strategy_history||[],items.map(i=>i.id)]);
     if(renderedSignature===signature)return;
     renderedSignature=signature;
     const url=endpoint('report',report.id);url.searchParams.set('format','md');
-    ui.content.replaceChildren(renderAnalyticsReport(report,{downloadURL:url.href,activeStrategy:state?.active_strategy,onRollback:rollback}));
+    ui.content.replaceChildren(renderAnalyticsWorkspace(report,{downloadURL:url.href,activeStrategy:state?.active_strategy,
+      strategyHistory:state?.strategy_history,onRollback:rollback,reports:items,preferences:dashboardPreferences,
+      onCompare:async id=>normalizeAnalyticsReport(await request('report',{id}),id),onSelect:id=>selectReport(id)}));
   }
   async function selectReport(id,{quiet=false,force=false}={}){
     if(!validReportId(id)||destroyed)return false;
@@ -379,7 +752,7 @@ export function mountAnalytics({button,inform=()=>{},href=()=>location.href,fetc
       const value=await response.json();if(!response.ok)throw new Error(value.message||'暂时无法读取报告。');
       const next=normalizeAnalyticsReport(value,id);
       if(destroyed||revision!==requestRevision)return false;
-      report=next;selectedId=id;ui['report-state'].textContent='';drawList();drawReport();if(!quiet)ui.reading.scrollTop=0;return true;
+      report=next;selectedId=id;renderedSignature='';ui['report-state'].textContent='';drawList();drawReport();if(!quiet)ui.reading.scrollTop=0;return true;
     }catch(error){
       if(!destroyed&&revision===requestRevision){ui['report-state'].textContent=error.message||'暂时无法读取报告。';if(!report)showEmpty()}
       return false;

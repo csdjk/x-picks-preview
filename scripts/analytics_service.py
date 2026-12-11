@@ -160,8 +160,15 @@ class Analytics:
             public_settings["next_run_at"] = None
         return {"version": 1, "settings": public_settings,
                 "job": self.public_job(job), "latest_report_id": latest,
-                "active_strategy": {"revision": policy["revision"], "report_id": policy["report_id"]}
-                if policy["entries"] and policy.get("report_id") else None}
+                "active_strategy": {"revision": policy["revision"], "report_id": policy["report_id"],
+                                    "entries": [{key: entry[key] for key in ("dimension", "value", "label", "previous_weight",
+                                                                             "new_weight", "expires_at", "report_id") if key in entry}
+                                                for entry in policy["entries"]]}
+                if policy["entries"] and policy.get("report_id") else None,
+                "strategy_history": [{"revision": item.get("revision"), "report_id": item.get("report_id"), "rolled_back": False}
+                                     for item in reversed(policy.get("history", [])[-30:])]
+                                    + [{"report_id": ident, "rolled_back": True}
+                                       for ident in reversed(policy.get("rolled_back_reports", [])[-30:])]}
 
     def policy(self):
         with self.transaction() as db:

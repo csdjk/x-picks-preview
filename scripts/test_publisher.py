@@ -1315,7 +1315,7 @@ class PlatformCopyTest(unittest.TestCase):
         for key, part in result.items():
             self.assertNotIn("https://x.com/", part["body"], key)
             self.assertIn("120 位动画师", part["body"])
-            self.assertIn("@artist", part["body"])
+            self.assertNotIn("原作者：@artist", part["body"])
         self.assertEqual(entry, before)
         self.assertEqual(source_credit(entry)["source_url"], url)
         submitted = copy.deepcopy(result)
@@ -1352,7 +1352,7 @@ class PlatformCopyTest(unittest.TestCase):
         result = default_copy(entry, PLATFORM_ORDER)
         self.assertEqual(validate_copy(result, PLATFORM_ORDER), result)
         for platform in PLATFORM_ORDER[2:]:
-            self.assertIn("原作者：@artist", result[platform]["body"])
+            self.assertNotIn("原作者：@artist", result[platform]["body"])
             self.assertIn("素材来源：https://example.org/demo", result[platform]["body"])
             self.assertTrue(result[platform]["body"].endswith("\n\n" + REPOSITORY))
             self.assertLessEqual(length(result[platform]["title"]), PLATFORM_LIMITS[platform]["title"])

@@ -3,7 +3,7 @@ import test from 'node:test';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import {analyticsEndpoint, safeAnalyticsSource, formatMetric, normalizeAnalyticsStatus,
-  normalizeReportList, renderAnalyticsReport, mountAnalytics, formatReportDate, formatPostAge} from '../site/analytics.js';
+  normalizeReportList, renderAnalyticsReport, mountAnalytics, formatReportDate, formatPostAge, analyticsWindow, aggregateAnalyticsMetric, dashboardPosts, dashboardGroups, compareAnalyticsReports, renderAnalyticsWorkspace, previousAnalyticsInterval, publicationHeatmap} from '../site/analytics.js';
 
 const require=createRequire(import.meta.url);
 const {parseHTML}=require(process.env.X_PICKS_DOM_TEST_MODULE ||
@@ -345,4 +345,103 @@ test('a partially verified AI report shows what was omitted while keeping useful
   assert.match(node.querySelector('.analytics-ai').textContent,/这条观察已通过引用核验/);
   assert.equal(node.querySelector('.analytics-copy'),null);
   assert.ok(node.querySelector('.analytics-metric'));
+});
+
+
+function dashboardReport(id='dash-1', extra={}){
+ const rows=[
+  {date:'2026-12-01',metrics:{impressions:100,engagements:20,follows:0,unfollows:2},metric_precision:{impressions:'exact',engagements:'exact',follows:'exact',unfollows:'exact'}},
+  {date:'2026-12-03',metrics:{impressions:900,engagements:30,follows:5,unfollows:1},metric_precision:{impressions:'exact',engagements:'exact',follows:'exact',unfollows:'exact'}},
+  {date:'2026-12-04',metrics:{impressions:0,engagements:0},metric_precision:{impressions:'exact',engagements:'exact'}},
+ ];
+ const post=(n,fields={})=>({id:String(100+n),kind:'post',in_window:true,topic_verified:true,scope:'game',media_type:'video',published_date:'2026-12-03',published_precision:'day',text:'动画渲染示例 '+n,metrics:{impressions:n,views:null,likes:0},metric_precision:{impressions:'exact',likes:'exact'},features:{copy_length:'short',time_window:'morning'},url:'https://x.com/fixture_author/status/'+(100+n),...fields});
+ return report(id,{period:{start:'2026-12-01',end:'2026-12-04',precision:'day',date_basis:'platform_export_day',includes_partial_day:true},account_series:rows,posts:[
+  post(1),post(2,{topic_verified:false,scope:'ai'}),post(3,{kind:'reply'}),post(4,{in_window:false}),post(1),post(5,{published_date:'2026-11-01',published_precision:'second',published_at:'2026-11-01T09:00:00+08:00'}),post(6,{published_date:'2026-12-03',published_precision:'second',published_at:'2026-12-03T09:00:00+08:00'})
+ ],...extra});
+}
+test('dashboard date windows keep gaps, literal zeros, signed follows and weighted engagement rates',()=>{
+ const r=dashboardReport(),w=analyticsWindow(r,'all');
+ assert.deepEqual(w.rows.map(x=>x.date),['2026-12-01','2026-12-02','2026-12-03','2026-12-04']);
+ assert.equal(w.observed,3);assert.equal(w.rows.at(-1).partial,true);
+ const impressions=aggregateAnalyticsMetric(w.rows,'impressions');
+ assert.equal(impressions.value,1000);assert.equal(impressions.measured,3);assert.equal(impressions.complete,false);
+ assert.equal(aggregateAnalyticsMetric(w.rows,'engagement_rate').value,5);
+ assert.equal(aggregateAnalyticsMetric(w.rows,'net_follows').value,2);
+ assert.equal(aggregateAnalyticsMetric(w.rows,'views').value,null);
+ assert.equal(aggregateAnalyticsMetric([w.rows.at(-1)],'impressions').value,0);
+ const seven=analyticsWindow(r,'7');assert.equal(seven.start,'2026-11-28');assert.equal(seven.requested,7);assert.equal(seven.observed,3);
+ const thirty=analyticsWindow(r,'30');assert.equal(thirty.requested,30);assert.equal(thirty.observed,3);
+ assert.equal(aggregateAnalyticsMetric(thirty.rows,'impressions').value,1000);
+});
+test('dashboard cohorts dedupe, exclude replies and unknown classifications and do not invent posting times',()=>{
+ const r=dashboardReport(),posts=dashboardPosts(r,analyticsWindow(r,'7'));
+ assert.deepEqual(posts.map(x=>x.id),['101','102','106']);
+ const topics=dashboardGroups(posts,'scope');
+ assert.equal(topics.find(x=>x.value==='game').n,2);assert.equal(topics.find(x=>x.value==='unknown').n,1);
+ assert.equal(topics.find(x=>x.value==='game').median,3.5);
+ const times=dashboardGroups(posts,'time_window');
+ assert.equal(times.find(x=>x.value==='morning').n,1);assert.equal(times.find(x=>x.value==='unknown').n,2);
+ assert.equal(dashboardGroups(posts,'scope','views').every(x=>x.median===null),true);
+});
+test('report comparison never treats overlapping observations as growth or fills absent measures',()=>{
+ const r=dashboardReport(),same=compareAnalyticsReports(r,dashboardReport('dash-2'));
+ assert.equal(same.mode,'overlap');assert.equal(same.days,3);
+ assert.equal(same.metrics.find(x=>x.key==='impressions').delta,null);
+ const clean=dashboardReport('full',{period:{start:'2026-12-03',end:'2026-12-03',date_basis:'platform_export_day'},account_series:[r.account_series[1]]});
+ const older=dashboardReport('older',{period:{start:'2026-12-01',end:'2026-12-01',date_basis:'platform_export_day'},account_series:[r.account_series[0]]});
+ const compare=compareAnalyticsReports(clean,older);
+ assert.equal(compare.mode,'disjoint');assert.equal(compare.metrics.find(x=>x.key==='impressions').delta,800);
+ const changed=compareAnalyticsReports(clean,{...older,account:{handle:'other',platform:'x'}});
+ assert.equal(changed.same,false);assert.equal(changed.metrics.find(x=>x.key==='impressions').delta,null);
+ const basis=compareAnalyticsReports(clean,{...older,period:{...older.period,date_basis:'local_day'}});
+ assert.equal(basis.mode,'unavailable');
+});
+test('dashboard uses real chart data, interactive filters, AI and report tabs without mutating the saved report',t=>{
+ environment(t);const r=dashboardReport(),before=structuredClone(r),prefs={};
+ const node=renderAnalyticsWorkspace(r,{preferences:prefs});document.body.append(node);
+ assert.equal(node.querySelector('[data-dash-tab=overview]').getAttribute('aria-pressed'),'true');
+ assert.equal(node.querySelector('[data-metric=impressions] strong').textContent,'1,000');
+ assert.equal(node.querySelectorAll('.dash-chart svg circle').length,3);
+ assert.equal(node.querySelectorAll('.dash-chart svg polyline').length,1); // one contiguous segment, no line over gap
+ node.querySelector('[data-metric=net_follows]').click();assert.equal(prefs.metric,'net_follows');
+ assert.equal(node.querySelectorAll('.dash-chart svg circle').length,2);
+ node.querySelector('[data-period="7"]').click();assert.equal(prefs.range,'7');
+ assert.match(node.querySelector('.dash-period-note').textContent,/3 \/ 7 天/);
+ node.querySelector('[data-dash-tab=content]').click();
+ const rows=()=>node.querySelectorAll('[data-dash-view=content] .dash-post').length;
+ assert.equal(rows(),3);
+ const search=node.querySelector('.dash-search');search.value='示例 6';search.dispatchEvent(new Event('input',{bubbles:true}));
+ assert.equal(rows(),1);
+ node.querySelector('[data-dash-tab=strategy]').click();assert.equal(node.querySelector('[data-dash-view=strategy]').hidden,false);
+ node.querySelector('[data-dash-tab=report]').click();assert.equal(node.querySelector('[data-dash-view=report]').hidden,false);
+ assert.deepEqual(r,before);
+});
+test('dashboard comparison reads the chosen saved report only on request',async t=>{
+ environment(t);const current=dashboardReport(),old=dashboardReport('old',{correction_of:'old-source'});let calls=[];
+ const node=renderAnalyticsWorkspace(current,{reports:[{id:'old',created_at:stamp,status:'complete'}],onCompare:async id=>{calls.push(id);return old}});
+ document.body.append(node);node.querySelector('[data-dash-tab=compare]').click();
+ assert.deepEqual(calls,[]);
+ const select=node.querySelector('[aria-label="对比报告"]');select.querySelector('option[value=old]').selected=true;
+ select.dispatchEvent(new Event('change',{bubbles:true}));await tick();
+ assert.deepEqual(calls,['old']);assert.match(node.querySelector('.dash-compare-area').textContent,/不是增长/);
+ assert.match(node.querySelector('.dash-compare-area').textContent,/不能当作新一轮独立样本/);
+});
+
+test('period changes use equal complete days from one export and never manufacture comparison values',()=>{
+ const r=dashboardReport('interval',{period:{start:'2026-11-22',end:'2026-12-04',date_basis:'platform_export_day',includes_partial_day:true},
+   account_series:Array.from({length:13},(_,i)=>({date:new Date(Date.UTC(2026,10,22+i)).toISOString().slice(0,10),metrics:{impressions:i<6?100:200},metric_precision:{impressions:'exact'}}))});
+ const w=analyticsWindow(r,'7'),delta=previousAnalyticsInterval(r,w,'impressions');
+ assert.equal(delta.days,6);assert.equal(delta.delta,600);assert.equal(delta.percent,100);
+ assert.equal(previousAnalyticsInterval(r,w,'views'),null);
+ assert.equal(previousAnalyticsInterval(r,analyticsWindow(r,'30'),'impressions'),null);
+ assert.equal(previousAnalyticsInterval(r,analyticsWindow(r,'all'),'impressions'),null);
+ assert.equal(previousAnalyticsInterval({...r,period:{...r.period,start:'2026-12-01'}},w,'impressions'),null);
+});
+test('posting heatmap uses exact timestamps in Beijing time, not date-only platform export dates',()=>{
+ const rows=[{published_at:'2026-12-06T17:30:00Z',published_precision:'second',metrics:{impressions:100}},
+  {published_at:'2026-12-07T01:00:00+08:00',published_precision:'minute',metrics:{impressions:300}},
+  {published_date:'2026-12-07',published_precision:'day',metrics:{impressions:9999}}];
+ const map=publicationHeatmap(rows);
+ assert.equal(map[0][0].n,2);assert.equal(map[0][0].median,200);
+ assert.equal(map.flat().reduce((n,c)=>n+c.n,0),2);
 });

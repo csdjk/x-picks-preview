@@ -307,7 +307,7 @@ test('synchronized body reaches all editable platforms, including unselected one
   const body='两项核心事实：120 位动画师，3 万张手绘帧。\n\n原作者：@riotgames\n\nhttps://x.com/riotgames/status/2130724162570523110';
   p.changeCopy(model,'xhs','body',body);
   for(const value of Object.values(model.copy)){
-    assert.equal(value.body,'两项核心事实：120 位动画师，3 万张手绘帧。\n\n原作者：@riotgames');
+    assert.equal(value.body,'两项核心事实：120 位动画师，3 万张手绘帧。');
   }
   p.changeCopy(model,'bilibili','title','一个很长的标题，这里包含标点和足够多的字供各个平台适配。');
   assert.ok(model.copy.xhs.title.length<=20);
@@ -344,7 +344,7 @@ test('sync respects immutable history, unresolved submissions, and switch off', 
 test('link cleanup keeps verified prompts, author names, GitHub and lookalike hosts intact',async t=>{
   const {publisher:p}=await harness(t);
   const text='原文正文\n素材来源：https://twitter.com/a/status/12?s=20\n原作者：@a\n\nhttps://github.com/a/project';
-  assert.equal(p.withoutSourceLinks(text), '原文正文\n原作者：@a\n\nhttps://github.com/a/project');
+  assert.equal(p.withoutSourceLinks(text), '原文正文\n\nhttps://github.com/a/project');
   assert.equal(p.withoutSourceLinks('作品 https://x.com.evil.test/path'),'作品 https://x.com.evil.test/path');
   const literal='  原始提示词  https://x.com/a/status/1\n  preserve  ';
   assert.equal(p.withoutSourceLinks('介绍\n\n'+literal+'\n\nhttps://x.com/a/status/2',{generation_prompt:{text:literal}}),'介绍\n\n'+literal);
