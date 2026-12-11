@@ -17,6 +17,8 @@ from zipfile import BadZipFile, ZipFile
 
 from batch import EVENT, MANIFEST, MAX_MANIFEST_BYTES, MAX_SITE_BYTES, digest, require, timestamp, validate_manifest
 
+from copy_policy import without_x_hashtags
+
 PROJECT = Path(__file__).resolve().parents[1]
 SCHEME = "xpicks-draft"
 APP_NAME = "X 选题草稿"
@@ -60,7 +62,12 @@ def open_asset(archive, name):
                 yield stream
 
 
-def find_entry(directory, day, event, edition):
+def find_entry(directory, day, event, edition, *, include_favorites=True):
+    if include_favorites and day == edition[:10]:
+        from favorites import saved_entry
+        saved = saved_entry(directory, event, edition)
+        if saved:
+            return saved
     from x_imports import imported_entry
     if day == edition[:10]:
         imported = imported_entry(directory, event, edition)
@@ -95,7 +102,8 @@ def prepare_request(link, directory, cache):
     day, event, edition, source = parse_link(link)
     path, entry, attachments = find_entry(directory, day, event, edition)
     media = entry["media"]
-    result = {"text": entry["body"], "media_file": None, "mime": None, "source_nonce": source}
+    body = without_x_hashtags(entry["body"], (entry.get("generation_prompt") or {}).get("text"))
+    result = {"text": body, "media_file": None, "mime": None, "source_nonce": source}
     if not media:
         return result
     name = media.get("preview_video") or media["path"]

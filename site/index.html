@@ -6,12 +6,12 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=28">
+  <link rel="stylesheet" href="style.css?v=34">
   <link rel="stylesheet" href="analytics.css?v=3">
-  <link rel="stylesheet" href="comments.css?v=3">
+  <link rel="stylesheet" href="comments.css?v=5">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=37"></script>
-  <script type="module" src="regenerate.js?v=2"></script>
+  <script type="module" src="app.js?v=45"></script>
+  <script type="module" src="regenerate.js?v=3"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
@@ -30,18 +30,41 @@
   <header class="masthead">
     <div class="wrap masthead-inner">
       <a class="brand" href="./" aria-label="X 每日选题首页"><span class="brand-mark" aria-hidden="true">𝕏</span>每日选题</a>
+      <nav class="top-actions" aria-label="选题操作">
+        <div class="global-actions"><button type="button" class="regenerate" id="regenerate" title="生成新一批选题" hidden>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 8a8.5 8.5 0 0 0-15-2L3 9m0-5v5h5M4 16a8.5 8.5 0 0 0 15 2l2-3m0 5v-5h-5"/></svg>
+            <span class="regenerate-label">换一批</span>
+          </button>
+          <button type="button" class="regenerate" id="x-import-open" title="导入 X 链接" aria-haspopup="dialog" aria-controls="x-import-dialog">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m9 15 6-6M11 7l2-2a4.3 4.3 0 0 1 6 6l-2 2M7 11l-2 2a4.3 4.3 0 0 0 6 6l2-2"/></svg>
+            <span>导入</span>
+          </button></div>
+      </nav>
       <div class="masthead-actions">
-        <span class="edition-wrap"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-calendar"></use></svg><time id="edition-date" class="edition" aria-label="本期日期"></time></span>
         <a class="feedback-access" href="https://github.com/csdjk/x-picks-feedback/issues" target="_blank" rel="noopener noreferrer"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-feedback"></use></svg> 我的反馈 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
       </div>
     </div>
   </header>
   <nav class="workbench-nav" id="workbench-float" aria-label="运营工作台">
     <button class="workbench-grip" type="button" aria-label="移动运营工具栏，方向键移动，Home 恢复默认位置" title="拖拽移动 · 双击复位"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.55"/><circle cx="16" cy="6" r="1.55"/><circle cx="8" cy="12" r="1.55"/><circle cx="16" cy="12" r="1.55"/><circle cx="8" cy="18" r="1.55"/><circle cx="16" cy="18" r="1.55"/></svg></button>
-        <button id="comments-open" type="button" class="workbench-entry workbench-entry-comments" aria-haspopup="dialog"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-comments"></use></svg><span>评论</span></button>
-        <button id="analytics-open" type="button" class="workbench-entry workbench-entry-analytics" aria-haspopup="dialog"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-analytics"></use></svg><span>复盘</span></button>
+    <button id="comments-open" type="button" class="workbench-entry workbench-entry-comments" aria-haspopup="dialog"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-comments"></use></svg><span>评论</span></button>
+    <button id="analytics-open" type="button" class="workbench-entry workbench-entry-analytics" aria-haspopup="dialog"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-analytics"></use></svg><span>复盘</span></button>
     <button id="batch-history-open" type="button" class="workbench-entry workbench-entry-history" aria-label="历史选题" title="历史选题" aria-haspopup="dialog" aria-expanded="false" aria-controls="batch-history-panel"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-calendar"></use></svg><span>历史</span></button>
+    <button id="favorites-open" type="button" class="workbench-entry workbench-entry-favorites" title="收藏夹" aria-label="收藏夹" aria-haspopup="dialog" aria-expanded="false" aria-controls="favorites-panel"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3Z"/></svg><span>收藏</span></button>
   </nav>
+  <section id="favorites-panel" class="favorites-panel" role="dialog" aria-label="收藏夹" hidden>
+    <header class="favorites-heading"><h2>收藏夹 <span data-favorites-count>0</span></h2><button type="button" class="secondary" data-favorites-close aria-label="关闭收藏夹">×</button></header>
+    <div class="favorites-tools">
+      <input type="search" data-favorites-query placeholder="搜索标题、正文、来源" aria-label="搜索收藏">
+      <div class="favorites-filters">
+        <select data-favorites-scope aria-label="收藏题材"><option value="all">全部题材</option><option value="game">游戏与开发</option><option value="ai">AI</option><option value="github">GitHub</option></select>
+        <select data-favorites-state aria-label="收藏发布状态"><option value="all">全部状态</option><option value="unposted">未发布</option><option value="partial">部分发布</option><option value="posted">已发布</option></select>
+        <select data-favorites-sort aria-label="收藏排序"><option value="newest">最近收藏</option><option value="oldest">最早收藏</option><option value="title">标题排序</option></select>
+      </div>
+    </div>
+    <div class="favorites-list"></div>
+    <footer class="favorites-footer"><p data-favorites-status role="status"></p><button class="secondary" type="button" data-favorites-migrate hidden>迁移旧收藏</button><button class="secondary" type="button" data-favorites-refresh>刷新</button><button class="secondary" type="button" data-favorites-all>浏览全部</button></footer>
+  </section>
   <section id="batch-history-panel" class="batch-history-panel" role="dialog" aria-label="最近 5 天的选题历史" hidden>
     <div class="batch-history-heading"><h2>选题历史 <span>最近 5 天</span></h2><button id="batch-history-close" class="secondary" type="button" aria-label="收起选题历史">×</button></div>
     <a id="batch-history-latest" class="batch-history-latest" href="./" hidden>返回最新一批 ↗</a>
@@ -49,24 +72,28 @@
     <div class="batch-history-footer"><p id="batch-history-status" role="status" aria-live="polite"></p><button type="button" class="secondary" data-history-retry aria-label="刷新选题历史">刷新</button></div>
   </section>
   <main class="wrap" id="workspace">
-    <div class="desk-heading">
+    <div class="workspace workbench" id="workbench">
+      <aside class="queue results" aria-labelledby="result-label">
+        <div class="sidebar-controls">
       <div class="intro heading">
         <div class="edition-title">
-          <h1 id="title">今日精选</h1>
-          <button type="button" class="regenerate" id="regenerate" hidden>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 8a8.5 8.5 0 0 0-15-2L3 9m0-5v5h5M4 16a8.5 8.5 0 0 0 15 2l2-3m0 5v-5h-5"/></svg>
-            <span class="regenerate-label">换一批</span>
-          </button>
-          <button type="button" class="regenerate" id="x-import-open" aria-haspopup="dialog" aria-controls="x-import-dialog">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m9 15 6-6M11 7l2-2a4.3 4.3 0 0 1 6 6l-2 2M7 11l-2 2a4.3 4.3 0 0 0 6 6l2-2"/></svg>
-            <span>导入 X 链接</span>
-          </button>
+          <h1 id="title">今日精选</h1><span class="edition-wrap"><svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-calendar"></use></svg><time id="edition-date" class="edition" aria-label="本期日期"></time></span>
+
         </div>
-        <p id="update" aria-live="polite">正在读取选题…</p>
-        <a id="return-latest" class="return-latest" href="./" hidden>返回最新一批 ↗</a>
+        <div class="batch-meta"><p id="update" aria-live="polite">正在读取选题…</p><a id="return-latest" class="return-latest" href="./" hidden>返回最新 ↗</a></div>
         <p class="regenerate-status"><span id="regenerate-status" role="status" aria-live="polite" aria-atomic="true"></span> <a id="regenerate-local" href="http://127.0.0.1:18741/#regenerate" hidden>打开本机预览</a></p>
       </div>
-      <section class="toolbar filters" hidden aria-label="筛选选题">
+
+          <div class="collection-row">
+            <h2 id="result-label" class="sr-only">选题列表</h2>
+          <div id="collections" class="collection-switch" role="group" aria-label="选题列表">
+            <button type="button" data-collection="pending" aria-pressed="true"><span id="pending-label">待发送</span></button>
+            <button type="button" data-collection="imports" aria-pressed="false">已导入</button>
+            <button type="button" data-collection="sent" aria-pressed="false">已发送<span id="sent-count"></span></button>
+            <button type="button" data-collection="favorites" aria-pressed="false">收藏<span id="favorite-count"></span></button>
+          </div>
+          </div>
+      <section class="toolbar filters sidebar-filters" hidden aria-label="筛选选题">
         <div class="tabs" id="scopes" role="group" aria-label="选题频道">
           <span class="scope-indicator" aria-hidden="true"></span>
           <button type="button" data-scope="all" aria-pressed="true">全部</button>
@@ -87,17 +114,9 @@
           </select>
         </div>
       </section>
-    </div>
-    <div class="workspace workbench" id="workbench">
-      <aside class="queue results" aria-labelledby="result-label">
-        <div class="queue-head list-head">
-          <h2 id="result-label" class="sr-only">选题列表</h2>
-          <div id="collections" class="collection-switch" role="group" aria-label="选题列表">
-            <button type="button" data-collection="pending" aria-pressed="true"><span id="pending-label">待发送</span></button>
-            <button type="button" data-collection="imports" aria-pressed="false">已导入</button>
-            <button type="button" data-collection="sent" aria-pressed="false">已发送<span id="sent-count"></span></button>
-          </div>
+          <div class="queue-head list-head">
           <div class="queue-tools"><span id="count" aria-live="polite"></span><button id="clear-filters" type="button" hidden>清除筛选</button></div>
+          </div>
         </div>
         <p id="history-status" class="history-status" role="status" hidden><span></span><button type="button" id="history-retry">重试</button></p>
         <div id="list" aria-busy="true"></div>
@@ -132,6 +151,7 @@
           <span class="card-state"></span>
         </span>
       </button>
+      <button class="card-star" type="button" title="收藏选题" aria-label="收藏选题" aria-pressed="false">☆</button>
     </article>
   </template>
   <template id="detail-template">
@@ -202,27 +222,40 @@
           </aside>
         </div>
       </div>
-      <section class="publish-panel" hidden aria-label="发布到平台">
-        <div class="publish-heading"><h3>发布管理</h3><span class="publish-media"></span><button class="publish-close secondary" type="button" aria-label="收起发布面板" title="收起">×</button></div>
-        <p class="publish-history-note" hidden></p>
-        <div class="publish-selection" role="group" aria-label="选择发布平台"></div>
-        <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案"></div><div class="publish-edit-tools"><label class="publish-sync" title="同步编辑其他未发布平台的对应字段"><input type="checkbox" checked aria-label="同步编辑"><span>同步编辑</span></label><button class="publish-copy secondary" type="button">复制</button></div></div>
-        <div class="publish-editors"></div>
-        <p class="publish-notice" role="status" aria-live="polite" hidden></p>
-        <div class="publish-results" aria-label="各平台发布状态" aria-live="polite" hidden></div>
+      <section class="publish-panel publish-window" hidden role="dialog" aria-modal="false" aria-label="发布管理" tabindex="-1">
+        <header class="publish-heading">
+          <button class="publish-drag-grip" type="button" aria-label="移动发布窗口，方向键移动，Home 恢复默认" title="拖动标题栏 · 双击复位"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button>
+          <h3>发布管理</h3><span class="publish-media"></span><span class="publish-window-title"></span>
+          <button class="publish-reset secondary" type="button" aria-label="恢复默认窗口位置和大小" title="恢复默认位置和大小"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5m0 8v5h-5M3 16v5h5"/><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
+          <button class="publish-close secondary" type="button" aria-label="关闭发布窗口" title="关闭">×</button>
+        </header>
+        <div class="publish-window-body">
+          <div class="publish-window-editor">
+            <p class="publish-history-note" hidden></p>
+            <div class="publish-selection" role="group" aria-label="选择发布平台"></div>
+            <div class="publish-edit-head"><div class="publish-tabs" role="tablist" aria-label="编辑平台文案"></div><div class="publish-edit-tools"><label class="publish-sync" title="同步编辑其他未发布平台的对应字段"><input type="checkbox" checked aria-label="同步编辑"><span>同步编辑</span></label><button class="publish-copy secondary" type="button">复制</button></div></div>
+            <div class="publish-editors"></div>
+            <p class="publish-notice" role="status" aria-live="polite" hidden></p>
+            <div class="publish-legacy" hidden>
+              <a class="compose secondary" target="_blank" rel="noopener noreferrer"><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+            <button class="share-file secondary" type="button" hidden><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></button>
+            <button class="cancel-share secondary" type="button" hidden>取消准备</button>
+            <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
+              <p class="handoff" role="status"></p>
+            </div>
+          </div>
+          <section class="publish-window-status" aria-label="发布记录">
+            <h4>平台状态</h4>
+            <p class="publish-empty-results">尚无发布记录</p>
+            <div class="publish-results" aria-label="各平台发布状态" aria-live="polite" hidden></div>
+          </section>
+        </div>
         <div class="publish-footer">
           <button class="publish-submit primary" type="button">发布到 X 和小红书</button>
           <button class="publish-prepare secondary" type="button">仅备稿</button>
           <button class="publish-cancel secondary" type="button" hidden>取消剩余任务</button>
           <button class="publish-check secondary" type="button" hidden>检查进度</button>
           <a class="publish-local" hidden>打开本机版 ↗</a>
-        </div>
-        <div class="publish-legacy" hidden>
-          <a class="compose secondary" target="_blank" rel="noopener noreferrer"><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
-        <button class="share-file secondary" type="button" hidden><span class="compose-label">打开 X 草稿</span> <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></button>
-        <button class="cancel-share secondary" type="button" hidden>取消准备</button>
-        <a class="compose-web secondary" target="_blank" rel="noopener noreferrer" hidden>X 网页版 <svg class="ui-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="#i-external"></use></svg></a>
-          <p class="handoff" role="status"></p>
         </div>
       </section>
     </article>

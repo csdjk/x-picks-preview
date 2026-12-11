@@ -1,3 +1,4 @@
+import {motionEnter,syncTabMotion} from './floating-window.js?v=2';
 const BUSY = new Set(['queued', 'running']);
 const JOB_LABELS = {queued:'等待分析', running:'分析中', ready:'复盘完成', failed:'本次未完成', blocked:'需要处理'};
 const REPORT_LABELS = {complete:'已分析', baseline:'建立基线', partial:'部分数据', blocked:'数据待补充', failed:'未完成'};
@@ -622,10 +623,12 @@ export function renderAnalyticsWorkspace(report,options={}){
  let range=['7','14','30','all'].includes(preferences.range)?preferences.range:'all';const tabs=[];
  function show(key){
   if(!Object.hasOwn(views,key))return;
+  const changed=preferences.view!==key;
   preferences.view=key;
   for(const [k,view] of Object.entries(views))view.hidden=k!==key;
   for(const button of tabs)button.setAttribute('aria-pressed',String(button.dataset.dashTab===key));
   actions.hidden=key==='strategy'||key==='report';
+  syncTabMotion(nav);if(changed)motionEnter(views[key],6,'view');
  }
  function redraw(){
   const window=analyticsWindow(report,range);
@@ -639,10 +642,10 @@ export function renderAnalyticsWorkspace(report,options={}){
  const periods=element('div','dash-periods');periods.setAttribute('aria-label','分析周期');
  for(const [key,label] of [['7','近 7 天'],['14','14 天'],['30','30 天'],['all','全部']]){
   const button=element('button','',label);button.type='button';button.dataset.period=key;button.setAttribute('aria-pressed',String(key===range));
-  button.addEventListener('click',()=>{range=key;preferences.range=key;for(const child of periods.children)child.setAttribute('aria-pressed',String(child.dataset.period===range));redraw()});periods.append(button);
+  button.addEventListener('click',()=>{range=key;preferences.range=key;for(const child of periods.children)child.setAttribute('aria-pressed',String(child.dataset.period===range));syncTabMotion(periods);redraw();motionEnter(views[preferences.view],4,'fast')});periods.append(button);
  }
  actions.append(periods,element('small','','以当前报告截止日期为准'));
- controls.append(nav,actions);article.append(controls,body);redraw();show(Object.hasOwn(views,preferences.view)?preferences.view:'overview');return article;
+ controls.append(nav,actions);article.append(controls,body);syncTabMotion(periods);redraw();show(Object.hasOwn(views,preferences.view)?preferences.view:'overview');return article;
 }
 export function mountAnalytics({button,inform=()=>{},href=()=>location.href,fetcher=(...args)=>fetch(...args),pollMs=4000}={}) {
   if(!button)return {open:()=>{},refresh:async()=>{},destroy:()=>{}};

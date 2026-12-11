@@ -555,7 +555,7 @@ async function put(ctx,selector,value,kind) {
   ctx.draft.channels.pending_copy={kind,value};await checkpoint(ctx);
   if(!unchanged(await inspectChannels(ctx.page),ctx.draft))return false;
   try {
-    if(kind==='text'){await ctx.page.focus(selector);await ctx.page.keyboard.paste({text:value});}
+    if(kind==='text'){await ctx.page.focus(selector);await ctx.page.keyboard.insertText(value);}
     else await ctx.page.fill(selector,value);
   }catch(error) {
     // Ego explicitly reports that native paste succeeded but restoring the

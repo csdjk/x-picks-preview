@@ -225,7 +225,7 @@ class Comments:
                  ("id", "platform", "source_id", "source_url", "author", "author_handle", "text", "context",
                   "metrics", "media", "title", "draft", "revision", "state", "account", "reason",
                   "quality", "created_at", "updated_at", "observed_at", "published_at", "freshness_evidence",
-                  "manual_only", "manual_reported_at") if key in item}
+                  "manual_only", "manual_reported_at", "review_staged") if key in item}
         if item.get("job_id"):
             value["job"] = self.public_job(self.get(db, item["job_id"], "jobs"))
         if value.get("state") in {"preparing", "submitting"}:
@@ -251,6 +251,20 @@ class Comments:
                 "items": [self.public_job(j) for j in manual if j["state"] in QUEUE_STATES]
                          + [self.public_job(j) for j in legacy]}
 
+    @staticmethod
+    def collection_stats(value):
+        if not isinstance(value, dict):
+            return {}
+        result = {k: value[k] for k in ("collected", "eligible", "included", "drafted")
+                  if type(value.get(k)) is int and 0 <= value[k] <= 1000}
+        for key in ("filtered", "rejected"):
+            raw = value.get(key)
+            if isinstance(raw, dict):
+                result[key] = {k: n for k, n in list(raw.items())[:30]
+                               if isinstance(k, str) and re.fullmatch(r"[a-z_]{1,60}", k)
+                               and type(n) is int and 0 <= n <= 1000}
+        return result
+
     def status(self):
         with self.transaction() as db:
             items = self.rows(db, "items")
@@ -263,13 +277,28 @@ class Comments:
             manual_queue = self.manual_status(db, jobs)
             collection = self.get(db, self.get(db, "latest_collection"), "collections")
             collection = {k: v for k, v in (collection or {"state": "idle"}).items()
-                          if k in {"id", "state", "phase", "message", "updated_at", "count", "warnings", "coverage", "platform", "limit", "target_limit"}}
+                          if k in {"id", "state", "phase", "message", "updated_at", "count", "warnings", "coverage", "platform", "limit", "target_limit", "stats"}}
+            # Legacy completed collections already contain the actual funnel
+            # in their private draft snapshot; expose counts only.
+            if not collection.get("stats") and collection.get("state") == "ready":
+                ident = collection.get("id", "")
+                if isinstance(ident, str) and ID.fullmatch(ident):
+                    path = self.root / "collections" / ident / "drafts.json"
+                    try:
+                        if path.is_file() and not path.is_symlink() and path.stat().st_size <= 16 * 1024 * 1024:
+                            data = json.loads(path.read_text(encoding="utf-8-sig"))
+                            collection["stats"] = self.collection_stats(data.get("stats"))
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        pass
             counts_by_platform = {
                 platform: {"pending": sum(i["platform"] == platform and i["state"] in EDITABLE for i in items),
                            "queued": sum(j.get("approval", {}).get("platform") == platform and j["state"] in QUEUE_STATES for j in jobs),
                            "sent": sum(i["platform"] == platform and i["state"] == "sent" for i in items)}
                 for platform in COMMENT_LIMITS}
-            return {"version": 1, "settings": self.get(db, "settings"), "accounts": self.get(db, "accounts"),
+            return {"version": 1, "review_queue_supported": True,
+                    "review_count": sum(i["platform"] == "x" and i["state"] in EDITABLE
+                                        and i.get("review_staged") is True for i in items),
+                    "settings": self.get(db, "settings"), "accounts": self.get(db, "accounts"),
                     "collection": collection, "queue": q, "manual_queue": manual_queue, "counts_by_platform": counts_by_platform,
                     "counts": {"pending": sum(i["state"] in EDITABLE for i in items),
                                "queued": sum(j["state"] in QUEUE_STATES for j in jobs),
@@ -427,7 +456,7 @@ class Comments:
             if cleanup_only:
                 task.update(workspace_cleanup_pending=True, cleanup_only=True, workspace_closed=False,
                             count=current.get("count", 0), warnings=current.get("warnings", []),
-                            coverage=current.get("coverage", []))
+                            coverage=current.get("coverage", []), stats=current.get("stats", {}))
             self.put(db, ident, task, "collections")
             self.put(db, "latest_collection", ident)
             settings["next_run_at"] = next_slot(self.clock())
@@ -547,6 +576,7 @@ class Comments:
                             message="草稿已保存，正在关闭工作区…" if workspace_pending
                                     else (f"新增 {accepted} 条评论草稿" if accepted else "暂时没有新的合适帖子"),
                             count=accepted, warnings=warnings[:20], coverage=result.get("coverage", []),
+                            stats=self.collection_stats(result.get("stats")),
                             updated_at=self.clock().isoformat())
                 if workspace_pending:
                     task["workspace_cleanup_pending"] = True
@@ -706,6 +736,33 @@ class Comments:
             raise RuntimeError("这条评论已变化，请刷新后查看")
         return item
 
+    def stage_review(self, references, staged):
+        """Organize saved X drafts only; never authorize submission."""
+        if type(staged) is not bool or not isinstance(references, list) or not 1 <= len(references) <= 100:
+            raise ValueError("请选择 1 至 100 条待审核评论")
+        with self.transaction() as db:
+            selected = []
+            seen = set()
+            for ref in references:
+                if not isinstance(ref, dict) or set(ref) != {"id", "revision"}:
+                    raise ValueError("待确认评论版本无效")
+                item = self._editable(db, ref["id"], ref["revision"])
+                if item["platform"] != "x" or item["id"] in seen:
+                    raise ValueError("仅可整理不重复的 X 草稿")
+                seen.add(item["id"])
+                selected.append(item)
+            # Validate all rows first; no jobs, approval records, launch or scheduler.
+            for item in selected:
+                if staged:
+                    item["review_staged"] = True
+                else:
+                    item.pop("review_staged", None)
+                self.put(db, item["id"], item, "items")
+            return {"ok": True, "count": len(selected),
+                    "review_count": sum(item["platform"] == "x" and item["state"] in EDITABLE
+                                        and item.get("review_staged") is True for item in self.rows(db, "items")),
+                    "items": [self.public_item(db, item) for item in selected]}
+
     def save(self, ident, revision, draft):
         with self.transaction() as db:
             item = self._editable(db, ident, revision)
@@ -717,6 +774,7 @@ class Comments:
     def skip(self, ident, revision):
         with self.transaction() as db:
             item = self._editable(db, ident, revision)
+            item.pop("review_staged", None)
             item.update(state="skipped", revision=revision+1, updated_at=self.clock().isoformat())
             self.put(db, ident, item, "items")
             return {"ok": True, "item": self.public_item(db, item)}
@@ -752,6 +810,7 @@ class Comments:
                    "approved_at": stamp, "updated_at": stamp, "message": "已加入队列", "token": uuid.uuid4().hex,
                    "resume_user_confirmed": True,
                    "submission_marker": str(self.root / "jobs" / job_id / "submission.json")}
+            item.pop("review_staged", None)
             item.update(draft=text, revision=revision+1, state="queued", job_id=job_id, updated_at=stamp)
             self.put(db, job_id, job, "jobs")
             self.put(db, ident, item, "items")

@@ -1,9 +1,11 @@
-import {mountComments} from "./comments.js?v=5";
-import {mountAnalytics} from "./analytics.js?v=4";
+import {motionEnter,motionPulse,motionShift,motionText,cancelMotion,cancelAllMotion,syncTabMotion} from './floating-window.js?v=2';
+import {mountFavorites} from "./favorites.js?v=2";
+import {mountComments} from "./comments.js?v=8";
+import {mountAnalytics} from "./analytics.js?v=5";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
-import {mountPublisher, withoutSourceLinks} from "./publisher.js?v=8";
+import {mountPublisher, withoutSourceLinks, withoutXHashtags} from "./publisher.js?v=12";
 import {mountXImport, mountAttachments} from "./x-import.js?v=2";
-import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=2";
+import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=4";
 import {mountGenerationPrompt} from "./generation-prompt.js?v=1";
 import {publications, publicationFor, refreshPublications, subscribePublications,
   rememberManualPublication, forgetManualPublication, historyEntry, historyConnection} from "./publication-history.js?v=2";
@@ -25,6 +27,7 @@ let collection = 'pending';
 let linkedImport = '';
 let retainedEntry;
 let shownEntry;
+let publisherView;
 let refreshingHistory = false;
 let selectedId;
 let visible = [];
@@ -57,7 +60,6 @@ const searchIndex = new Map();
 const cards = new Map();
 const cardEntries = new Map();
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-const motionByNode = new Map();
 const onScreenCards = new Set();
 const cardVisibility = new IntersectionObserver(records => {
   for (const record of records) {
@@ -68,22 +70,10 @@ const cardVisibility = new IntersectionObserver(records => {
 const mediaSizes = JSON.parse(document.getElementById('media-sizes')?.textContent || '{}');
 
 function reveal(node, offset = 0, speed = 'fast', axis = 'Y') {
-  if (!node?.animate || reducedMotion.matches) return;
-  motionByNode.get(node)?.cancel();
-  const style = getComputedStyle(document.documentElement);
-  const duration = parseFloat(style.getPropertyValue('--motion-' + speed));
-  if (!duration) return;
-  const effect = node.animate([
-    {opacity: offset ? .82 : .65, transform: 'translate' + axis + '(' + offset + 'px)'},
-    {opacity: 1, transform: 'none'}
-  ], {duration, easing: style.getPropertyValue('--ease-out').trim() || 'ease-out'});
-  motionByNode.set(node, effect);
-  function release() { if (motionByNode.get(node) === effect) motionByNode.delete(node); }
-  effect.onfinish = release;
-  effect.oncancel = release;
+  return motionEnter(node, offset, speed, axis);
 }
 reducedMotion.addEventListener('change', () => {
-  if (reducedMotion.matches) for (const effect of motionByNode.values()) effect.cancel();
+  if (reducedMotion.matches) cancelAllMotion();
   for (const entry of entries) {
     if (entry.media?.type !== 'gif') continue;
     if (cards.has(entry.id)) setThumbnail(cards.get(entry.id), entry);
@@ -256,6 +246,8 @@ function pendingEntries() {
 }
 
 function contextFor(entry) {
+  const saved = favorites.record(entry);
+  if (saved) return {edition:saved.edition,date:saved.edition.slice(0,10),favorite:true};
   const job = xImports.jobFor(entry);
   if (job) return {edition: job.edition, date:job.edition.slice(0,10), imported:true};
   if (entries.includes(entry)) return {edition: batchEdition, date: batchDate, selectionHistory: Boolean(batchId)};
@@ -265,17 +257,18 @@ function contextFor(entry) {
 
 function matchesState(entry, value) {
   if (value === 'all') return true;
-  if (value === 'saved') return Boolean(flagFor(entry.id).saved);
+  if (value === 'saved') return favorites.has(entry.id);
   const status = statusFor(entry.id);
   if (value === 'todo') return !status;
   return status === value;
 }
 
 function changeCollection(next) {
-  if (!['pending', 'sent', 'imports'].includes(next) || next === collection) return;
+  if (!['pending', 'sent', 'imports','favorites'].includes(next) || next === collection) return;
   navigationRevision++;
   linkedImport = '';
   if (next === 'imports') void xImports.refresh();
+  if (next === 'favorites') void favorites.refresh();
   retainedEntry = undefined;
   collection = next;
   selectedId = undefined;
@@ -286,7 +279,7 @@ function changeCollection(next) {
 }
 
 function postingBody(entry) {
-  return withoutSourceLinks(entry.body, entry);
+  return withoutXHashtags(withoutSourceLinks(entry.body, entry), entry);
 }
 function shortBody(entry) {
   const body = postingBody(entry), url = entry.publish_url ?? entry.url;
@@ -375,6 +368,7 @@ function card(entry) {
   opener.setAttribute('aria-description', formatLabel(entry.media));
   node.querySelector('.card-title').textContent = entry.title;
   opener.addEventListener('click', () => openEntry(entry.id));
+  node.querySelector('.card-star').addEventListener('click',()=>toggleFavorite(entry));
   return node;
 }
 
@@ -385,12 +379,19 @@ function updateCard(node, id) {
   const sent = record?.has_success
     ? Object.keys(record.platforms || {}).filter(key => record.platforms[key].state === 'published').map(key => platformNames[key]).filter(Boolean).join('、')
     : record?.manual ? '手动标记' : '';
-  const text = [labels.saved ? '已收藏' : '', status === 'partial' ? '部分发送' : collection === 'sent' ? sent : stateLabels[status] || ''].filter(Boolean).join(' · ');
+  const text = [favorites.has(id) ? '已收藏' : '', status === 'partial' ? '部分发送' : collection === 'sent' ? sent : stateLabels[status] || ''].filter(Boolean).join(' · ');
   const state = node.querySelector('.card-state');
   if (state.textContent !== text) {
     state.textContent = text;
     if (text && node.isConnected) reveal(state);
   }
+  const star=node.querySelector('.card-star');
+  const saved=favorites.has(id);
+  if(star.textContent!==(saved?'★':'☆')){star.textContent=saved?'★':'☆';if(node.isConnected)motionPulse(star)}
+  star.title=saved?'取消收藏':'收藏选题';
+  star.setAttribute('aria-label',star.title);
+  star.setAttribute('aria-pressed',String(saved));
+  star.disabled=favorites.busy;
   const opener = node.querySelector('.card-open');
   const current = String(id === selectedId);
   if (opener.getAttribute('aria-current') !== current) opener.setAttribute('aria-current', current);
@@ -403,6 +404,7 @@ function renderList(previous) {
     const hasFilters = get('query').value.trim() || scope !== 'all' || get('media-filter').value !== 'all' || get('state-filter').value !== 'all';
     const connection = historyConnection();
     const msg = hasFilters ? '没有符合当前筛选的选题。'
+      : collection === 'favorites' ? favorites.connected?'还没有收藏选题。':'连接本机服务后可读取收藏夹。'
       : collection === 'imports' ? xImports.emptyMessage()
       : collection === 'sent' ? (connection.loading && !connection.loaded ? '正在读取发送记录…' : '还没有发送记录。')
       : entries.length ? '待发送已清空。' : '这期暂时没有选题。';
@@ -429,6 +431,8 @@ function renderList(previous) {
         if (node.parentNode === list) positions.set(node, node.getBoundingClientRect().top);
       }
     }
+    const previousIds=new Set(previous.map(item=>item.id));
+    const arrivals=[];
     const keep = new Set(visible.map(item => item.id));
     for (const node of [...list.children]) {
       if (!keep.has(node.dataset.entry)) {
@@ -456,17 +460,19 @@ function renderList(previous) {
       if (node !== cursor) {
         list.insertBefore(node, cursor);
         cardVisibility.observe(node);
+        if(!previousIds.has(entry.id)&&arrivals.length<12)arrivals.push(node);
       }
       cursor = node.nextElementSibling;
     }
     // Read only cards actually in view. Animate the displacement, never their layout boxes.
-    for (const node of positions.keys()) motionByNode.get(node)?.cancel();
+    for (const node of positions.keys()) cancelMotion(node);
     const moves = [];
     for (const [node, oldTop] of positions) {
       if (node.isConnected) moves.push([node, oldTop - node.getBoundingClientRect().top]);
     }
+    for(const [i,node] of arrivals.entries()) if(node.getBoundingClientRect().top<list.getBoundingClientRect().bottom) reveal(node,5+Math.min(i,4)*2,'fast');
     for (const [node, distance] of moves) {
-      if (Math.abs(distance) > 2) reveal(node, Math.max(-20, Math.min(20, distance)));
+      if (Math.abs(distance) > 1) motionShift(node,0,distance);
     }
   }
   for (const entry of visible) updateCard(cards.get(entry.id), entry.id);
@@ -493,6 +499,7 @@ function readRoute() {
   const params = new URLSearchParams(location.search);
   linkedImport = /^[1-9]\d{0,19}$/.test(params.get('import')) ? params.get('import') : '';
   collection = linkedImport || params.get('view') === 'imports' ? 'imports'
+    : params.get('view') === 'favorites' ? 'favorites'
     : params.get('view') === 'sent' || params.get('state') === 'posted' ? 'sent' : 'pending';
   retainedEntry = undefined;
   scope = Object.hasOwn(scopeLabels, params.get('scope')) ? params.get('scope') : 'all';
@@ -577,6 +584,8 @@ function showPreview(direction = 0) {
   if (mobile.matches && !detailRequested) {
     shareRequest?.abort();
     releaseVideo();
+    publisherView?.dispose();
+    publisherView = undefined;
     get('preview').replaceChildren();
     shownId = undefined;
     return;
@@ -853,6 +862,8 @@ function configureCompose(detail, entry, attachment, context) {
 function renderPreview(entry, direction = 0) {
   const area = get('preview');
   if (!entry) {
+    publisherView?.dispose();
+    publisherView = undefined;
     shareRequest?.abort();
     releaseVideo();
     area.scrollTop = 0;
@@ -869,6 +880,12 @@ function renderPreview(entry, direction = 0) {
   // Passive refreshes of the same entry keep its reading position.
   // A new selection always starts at the beginning of the detail pane.
   const priorScroll = shownId === entry.id ? area.scrollTop : 0;
+  // Same-edition rerenders may preserve an open window; a different selection
+  // must never retain a floating publisher associated with the former post.
+  const reopenPublisher = publisherView?.open && shownId === entry.id
+    && publisherView.edition === contextFor(entry).edition;
+  publisherView?.dispose();
+  publisherView = undefined;
   shareRequest?.abort();
   releaseVideo();
   shownId = entry.id;
@@ -935,7 +952,7 @@ function renderPreview(entry, direction = 0) {
   mountGenerationPrompt(query('.generation-prompt'), entry, {copy: copyBody, inform});
   const postFile = postAttachment(entry);
   configureCompose(detail, entry, postFile, context);
-  mountPublisher(detail, entry, {...context, markSource: markDraftSource, inform, copyBody});
+  publisherView = mountPublisher(detail, entry, {...context, markSource: markDraftSource, inform, copyBody});
   query('.owner-tools').hidden = collection === 'sent' || !entries.includes(entry);
   if (context.imported) {
     query('.votes').hidden = true;
@@ -1085,10 +1102,7 @@ function renderPreview(entry, direction = 0) {
       inform('无法访问剪贴板，请在此页选择并复制文案。');
     }
   });
-  query('.star').addEventListener('click', () => {
-    const saved = !flagFor(entry.id).saved;
-    changeFlag(entry.id, 'saved', saved, saved ? '已收藏' : '已取消收藏', '.star');
-  });
+  query('.star').addEventListener('click', () => toggleFavorite(entry));
   for (const [selector, value, text] of [['.skip', 'skipped', '已跳过'], ['.post-state', 'posted', '已标记为已发']]) {
     query(selector).addEventListener('click', () => {
       if (value === 'posted' && publicationFor(entry.id)?.has_success) return;
@@ -1099,6 +1113,7 @@ function renderPreview(entry, direction = 0) {
   updateActions(detail, entry);
   area.replaceChildren(detail);
   area.scrollTop = priorScroll;
+  if (reopenPublisher) publisherView.show(false);
   reveal(detail, direction ? direction * 8 : 3, 'view', direction ? 'X' : 'Y');
 }
 
@@ -1163,18 +1178,19 @@ function updateActions(root, entry) {
   root.querySelector('.neighbors').hidden = index < 0 ? !visible.length : visible.length < 2;
   root.querySelector('.previous').disabled = index <= 0;
   root.querySelector('.next').disabled = index >= visible.length - 1;
-  const {saved} = flagFor(entry.id);
+  const saved = favorites.has(entry.id);
   const status = statusFor(entry.id);
   const record = publicationFor(entry.id);
   const star = root.querySelector('.star');
   star.title = saved ? '取消收藏' : '收藏选题';
+  star.disabled=favorites.busy;
   const glyph = star.querySelector('.star-glyph');
   const toggled = star.getAttribute('aria-pressed') !== String(Boolean(saved));
   if (toggled) {
     glyph.textContent = saved ? '★' : '☆';
     star.querySelector('.star-label').textContent = saved ? '已收藏' : '收藏';
     star.setAttribute('aria-pressed', String(Boolean(saved)));
-    if (star.isConnected) reveal(glyph, -2, 'press');
+    if (star.isConnected) motionPulse(glyph);
   }
   const skip = root.querySelector('.skip');
   skip.hidden = collection === 'sent' || completed(entry);
@@ -1198,7 +1214,7 @@ function updateStateCounts() {
   const counts = {todo: 0, saved: 0, skipped: 0, partial: 0};
   for (const entry of stateCandidates) {
     const flag = flagFor(entry.id);
-    if (flag.saved) counts.saved++;
+    if (favorites.has(entry.id)) counts.saved++;
     const status = statusFor(entry.id);
     if (Object.hasOwn(counts, status)) counts[status]++;
     else if (!status) counts.todo++;
@@ -1217,10 +1233,10 @@ function render({passive = false} = {}) {
   const previous = visible;
   const previousId = selectedId;
   const mobileDetail = mobile.matches && detailRequested && get('workbench').classList.contains('show-detail');
-  const focusInDetail = get('preview').contains(document.activeElement);
+  const focusInDetail = get('preview').contains(document.activeElement) || publisherView?.contains(document.activeElement);
   const sent = sentEntries();
   const pending = pendingEntries();
-  const pool = collection === 'imports' ? xImports.entries() : collection === 'sent' ? sent : pending;
+  const pool = collection === 'favorites' ? favorites.entries() : collection === 'imports' ? xImports.entries() : collection === 'sent' ? sent : pending;
   for (const entry of pool) if (!searchIndex.has(entry.id) || cardEntries.get(entry.id) !== entry) searchIndex.set(entry.id, searchableText(entry));
   const candidates = pool.filter(entry =>
     (scope === 'all' || entry.scope === scope || entry.repository?.domain === scope || (scope === 'github' && entry.repository))
@@ -1248,13 +1264,15 @@ function render({passive = false} = {}) {
     if (!selectedId || oldIndex < 0) detailRequested = false;
   }
   const filtered = Boolean(terms.length || scope !== 'all' || media !== 'all' || state !== 'all');
-  get('clear-filters').hidden = !filtered || !visible.length;
+  get('clear-filters').hidden = !filtered;
   get('workspace').dataset.collection = collection;
   get('pending-label').textContent = batchId ? '本批选题' : '待发送';
   for (const button of get('collections').querySelectorAll('button')) button.setAttribute('aria-pressed', String(button.dataset.collection === collection));
-  get('sent-count').textContent = sent.length || '';
+  motionText(get('sent-count'),sent.length||'');
+  motionText(get('favorite-count'),favorites.entries().length||'');
+  syncTabMotion(get('collections'));
   get('state-filter').hidden = collection === 'sent';
-  get('query').placeholder = collection === 'imports' ? '搜索导入记录' : collection === 'sent' ? '搜索发送记录' : '搜索选题';
+  get('query').placeholder = collection === 'favorites' ? '搜索收藏选题' : collection === 'imports' ? '搜索导入记录' : collection === 'sent' ? '搜索发送记录' : '搜索选题';
   const connection = historyConnection();
   const historyStatus = get('history-status');
   historyStatus.hidden = collection !== 'sent' || !connection.disconnected;
@@ -1263,8 +1281,7 @@ function render({passive = false} = {}) {
   get('list').toggleAttribute('data-long', pool.length > 40);
   const count = (filtered ? visible.length + ' / ' + pool.length : pool.length) + ' 条';
   if (get('count').textContent !== count) {
-    get('count').textContent = count;
-    if (previous.length) reveal(get('count'));
+    if(previous.length)motionText(get('count'),count);else get('count').textContent=count;
   }
   if (get('scopes').dataset.active !== scope) {
     get('scopes').dataset.active = scope;
@@ -1358,6 +1375,7 @@ async function load(refresh = false, automatic = false, targetId = new URLSearch
     searchIndex.clear();
     for (const entry of entries) searchIndex.set(entry.id, searchableText(entry));
     if (!batchLoaded || batchId !== targetId) {
+      if (new URLSearchParams(location.search).get('view')==='favorites') await favorites.refresh();
       retainedEntry = undefined;
       readRoute();
     }
@@ -1453,6 +1471,34 @@ const xImports = mountXImport({
   }
 });
 
+async function toggleFavorite(entry) {
+  const result=await favorites.toggle(entry,contextFor(entry).edition);
+  if(typeof result==='boolean')saveFlag(entry.id,{saved:result});
+}
+const favorites=mountFavorites({
+  button:get('favorites-open'),panel:get('favorites-panel'),inform,statusFor,
+  changed(){if(batchLoaded&&!loading)render({passive:true});},
+  legacyCandidates(known){
+    const map=new Map();
+    for(const entry of [...entries,...xImports.entries(),...sentEntries()]){
+      if(flagFor(entry.id).saved&&!known.has(entry.id)&&!map.has(entry.id)){
+        const record=publicationFor(entry.id),job=xImports.jobFor(entry);
+        const edition=job?.edition||(entries.includes(entry)?batchEdition:record?.edition);
+        if(edition)map.set(entry.id,{entry,edition});
+      }
+    }
+    return [...map.values()];
+  },
+  select(record){
+    navigationRevision++;
+    collection='favorites';scope='all';retainedEntry=undefined;
+    get('query').value='';get('media-filter').value=get('state-filter').value='all';
+    selectedId=record?.id;detailRequested=!!record;
+    render();keepSelectedVisible();
+    get('preview').querySelector('.detail-title')?.focus({preventScroll:true});
+  }
+});
+window.addEventListener('focus',()=>void favorites.refresh());
 const batchHistory = mountBatchHistory({
   href: batchHref,
   button:get('batch-history-open'), panel:get('batch-history-panel'),
@@ -1514,7 +1560,7 @@ get('history-retry').addEventListener('click', () => refreshPublications());
 subscribePublications(() => {
   if (refreshingHistory) return;
   refreshingHistory = true;
-  try { render({passive: true}); } finally { refreshingHistory = false; }
+  try { render({passive: true}); favorites.draw(); } finally { refreshingHistory = false; }
 });
 function setScrollPolicy() {
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
@@ -1549,80 +1595,92 @@ window.addEventListener('storage', event => {
   try { syncFlags(); } catch { return; }
   render();
 });
+
+// The operational rail is independent of both content panes. Restore the
+// previous desktop position; phone positions are saved independently.
 function mountFloatingWorkbench() {
-  const bar = get('workbench-float'), grip = bar?.querySelector('.workbench-grip');
-  if (!bar || !grip) return;
-  const key = 'x-picks-workbench-position-v1';
-  let saved = null, drag = null;
-  try {
-    const value = JSON.parse(localStorage.getItem(key));
-    if (value && Number.isFinite(value.x) && Number.isFinite(value.y)) {
-      saved = {x: Math.max(0, Math.min(1, value.x)), y: Math.max(0, Math.min(1, value.y))};
+  const bar=get('workbench-float'),grip=bar?.querySelector('.workbench-grip');
+  if(!bar||!grip)return;
+  const narrow=matchMedia('(max-width: 530px)');
+  const key=()=>narrow.matches?'x-picks-workbench-phone-position-v1':'x-picks-workbench-position-v1';
+  let saved=null,drag=null;
+  const inset=6,clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
+  function restore(){
+    saved=null;
+    try{
+      const v=JSON.parse(localStorage.getItem(key()));
+      if(v&&Number.isFinite(v.x)&&Number.isFinite(v.y))saved={x:clamp(v.x,0,1),y:clamp(v.y,0,1)};
+    }catch{}
+  }
+  function viewport(){
+    return {width:document.documentElement.clientWidth||window.innerWidth,height:document.documentElement.clientHeight||window.innerHeight};
+  }
+  function range(){
+    const v=viewport();
+    return {x:Math.max(0,v.width-bar.offsetWidth-inset*2),y:Math.max(0,v.height-bar.offsetHeight-inset*2)};
+  }
+  function position(x,y){
+    if(!Number.isFinite(x)||!Number.isFinite(y))return;
+    const r=range();
+    bar.style.left=clamp(x,inset,inset+r.x)+'px';
+    bar.style.top=clamp(y,inset,inset+r.y)+'px';
+    bar.style.right='auto';bar.style.bottom='auto';
+  }
+  function remember(){
+    const r=range(),rect=bar.getBoundingClientRect();
+    saved={x:r.x?clamp((rect.left-inset)/r.x,0,1):0,y:r.y?clamp((rect.top-inset)/r.y,0,1):0};
+    try{localStorage.setItem(key(),JSON.stringify(saved))}catch{}
+  }
+  function layout(){
+    if(drag)return;
+    const r=range(),v=viewport();
+    if(saved){position(inset+r.x*saved.x,inset+r.y*saved.y);return}
+    if(narrow.matches){
+      position((v.width-bar.offsetWidth)/2,v.height-bar.offsetHeight-8);
+    }else{
+      const main=get('workspace')?.getBoundingClientRect();
+      const right=main?.width?main.right+7:inset+r.x;
+      position(right,(v.height-bar.offsetHeight)/2);
     }
-  } catch {}
-  const inset = 5;
-  function range() {
-    return {x: Math.max(0, document.documentElement.clientWidth - bar.offsetWidth - 2 * inset),
-      y: Math.max(0, window.innerHeight - bar.offsetHeight - 2 * inset)};
   }
-  function position(x, y) {
-    const r = range();
-    x = Math.min(inset + r.x, Math.max(inset, x));
-    y = Math.min(inset + r.y, Math.max(inset, y));
-    bar.style.left = x + 'px'; bar.style.top = y + 'px'; bar.style.right = 'auto';
+  function reset(){
+    saved=null;try{localStorage.removeItem(key())}catch{}layout();
   }
-  function remember() {
-    const r = range(), rect = bar.getBoundingClientRect();
-    saved = {x: r.x ? Math.max(0, Math.min(1, (rect.left - inset) / r.x)) : 0,
-      y: r.y ? Math.max(0, Math.min(1, (rect.top - inset) / r.y)) : 0};
-    try { localStorage.setItem(key, JSON.stringify(saved)); } catch {}
-  }
-  function layout() {
-    if (drag) return;
-    const r = range();
-    if (saved) { position(inset + saved.x * r.x, inset + saved.y * r.y); return; }
-    const desktop = window.innerWidth > 800, main = get('workspace')?.getBoundingClientRect();
-    const x = desktop && main ? Math.min(inset + r.x, main.right + 7) : inset + r.x;
-    position(x, Math.max(65, window.innerHeight * (desktop ? .31 : .58)));
-  }
-  function reset() {
-    saved = null;
-    try { localStorage.removeItem(key); } catch {}
-    layout();
-  }
-  grip.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || drag) return;
-    const rect = bar.getBoundingClientRect();
-    drag = {id: event.pointerId, dx: event.clientX - rect.left, dy: event.clientY - rect.top, moved: false, x:event.clientX, y:event.clientY};
-    grip.setPointerCapture(event.pointerId);
+  grip.addEventListener('pointerdown',event=>{
+    if(event.button!==0||drag)return;
+    event.preventDefault();
+    const rect=bar.getBoundingClientRect();
+    drag={id:event.pointerId,dx:event.clientX-rect.left,dy:event.clientY-rect.top,x:event.clientX,y:event.clientY,moved:false};
+    try{grip.setPointerCapture(event.pointerId)}catch{}
     bar.setAttribute('data-dragging','');
   });
-  grip.addEventListener('pointermove', event => {
-    if (!drag || event.pointerId !== drag.id) return;
-    if (Math.hypot(event.clientX-drag.x, event.clientY-drag.y) > 3) drag.moved = true;
-    if (drag.moved) position(event.clientX-drag.dx,event.clientY-drag.dy);
+  grip.addEventListener('pointermove',event=>{
+    if(!drag||drag.id!==event.pointerId)return;
+    if(Math.hypot(event.clientX-drag.x,event.clientY-drag.y)>3)drag.moved=true;
+    if(drag.moved)position(event.clientX-drag.dx,event.clientY-drag.dy);
   });
-  const finish = event => {
-    if (!drag || event.pointerId !== drag.id) return;
-    const moved = drag.moved;
-    drag = null; bar.removeAttribute('data-dragging');
-    if (moved) remember();
-  };
-  for (const name of ['pointerup','pointercancel','lostpointercapture']) grip.addEventListener(name, finish);
-  grip.addEventListener('dblclick', reset);
-  grip.addEventListener('keydown', event => {
-    const offsets = {ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
-    if (event.key === 'Home') { event.preventDefault(); reset(); return; }
-    if (!offsets[event.key]) return;
+  function finish(event){
+    if(!drag||drag.id!==event.pointerId)return;
+    const moved=drag.moved;drag=null;bar.removeAttribute('data-dragging');
+    if(moved)remember();
+  }
+  for(const event of ['pointerup','pointercancel','lostpointercapture'])grip.addEventListener(event,finish);
+  grip.addEventListener('dblclick',reset);
+  grip.addEventListener('keydown',event=>{
+    if(event.key==='Home'){event.preventDefault();reset();return}
+    const offsets={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
+    if(!offsets[event.key])return;
     event.preventDefault();
-    const [x,y]=offsets[event.key], rect=bar.getBoundingClientRect(), step=event.shiftKey?40:10;
-    position(rect.left+x*step,rect.top+y*step);remember();
+    const [x,y]=offsets[event.key],r=bar.getBoundingClientRect(),step=event.shiftKey?40:10;
+    position(r.left+x*step,r.top+y*step);remember();
   });
-  window.addEventListener('resize', layout);
-  layout();
+  narrow.addEventListener('change',()=>{restore();layout()});
+  window.addEventListener('resize',layout);
+  restore();layout();
 }
 mountFloatingWorkbench();
 mountAnalytics({button: get("analytics-open"), inform});
 mountComments({button: get("comments-open"), inform});
 refreshPublications();
+void favorites.refresh();
 load();

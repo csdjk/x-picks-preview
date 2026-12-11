@@ -131,3 +131,57 @@
   .comments-platform-switch button { min-width:55px; padding:6px 10px; }
   .comments-note-form,.comments-pagination { margin-inline:14px; }
 }
+
+/* Floating dimensions follow the window, not the browser viewport. */
+.comments-panel.floating-window { animation:none; border-radius:13px; overflow:visible; }
+.comments-panel .comments-heading {
+  flex:none; gap:7px; padding:11px 13px; background:#19181e; border-bottom:1px solid var(--line);
+  border-radius:12px 12px 0 0;
+}
+.comments-heading > div:not(.comments-heading-actions) { flex:1; min-width:0; }
+.comments-heading h2 { font-size:15px; }
+.comments-heading p { margin-top:3px; font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:none; }
+.comments-panel .comments-heading-actions { gap:5px; }
+.comments-panel .comments-heading-actions .secondary { min-height:29px; padding:4px 9px; font-size:11px; }
+.comments-panel .comments-close { min-width:28px; width:28px; font-size:20px !important; padding:0 !important; }
+.comments-panel .comments-heading-actions .floating-reset { padding:0; }
+.comments-window-body {
+  flex:1 1 0; min-height:0; min-width:0; display:flex; flex-direction:column;
+  overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; padding-top:12px;
+}
+.comments-window-body .comments-list { flex:1 0 100px; min-height:100px; }
+.comments-panel .comments-footer { border-radius:0 0 12px 12px; padding:10px 14px; }
+@container (max-width:620px) {
+ .comments-panel .comments-heading { padding:9px 10px; gap:5px; }
+ .comments-platform-row { flex-wrap:wrap; padding-inline:12px; gap:7px; }
+ .comments-platform-switch button { min-width:55px; padding:6px 9px; }
+ .comments-tools { flex-wrap:wrap; padding:0 12px 10px; gap:6px; }
+ .comments-tabs { min-width:0; max-width:100%; overflow-x:auto; scrollbar-width:thin; gap:1px; }
+ .comments-tabs button { flex:none; padding:5px 8px; }
+ .comments-state-row,.comments-list { padding-inline:12px; }
+ .comments-queue-bar,.comments-note-form,.comments-coverage,.comments-undo,.comments-pagination { margin-inline:12px; }
+}
+@container (max-width:410px) {
+ .comments-panel .comments-heading-actions { gap:3px; flex-wrap:wrap; justify-content:flex-end; max-width:65%; }
+ .comments-panel .comments-heading-actions .secondary { padding-inline:6px; }
+ .comments-panel .comments-heading p { display:none; }
+ .comments-panel .comments-footer { gap:8px; padding:8px 10px; }
+ .comments-panel .comments-footer p { text-align:right; }
+ .comments-platform-switch button { min-width:46px; padding-inline:7px; }
+ .comments-tabs button { padding-inline:6px; font-size:11px; }
+ .comments-limit { gap:4px; font-size:11px; }
+ .comments-limit input { width:48px; }
+}
+
+/* X-only workbench: actual inventory, collection funnel and review staging. */
+.comments-inventory { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
+.comments-funnel { flex:none; margin:0 24px 10px; padding:9px 11px; border:1px solid var(--line); border-radius:7px; background:#111116; color:var(--muted); font-size:11px; line-height:1.7; font-variant-numeric:tabular-nums; }
+.comments-batch { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 24px 10px; font-size:12px; color:var(--muted); }
+.comments-batch label { display:flex; align-items:center; gap:6px; }
+.comments-batch input,.comment-select { accent-color:#b5a6ff; width:15px; height:15px; margin:0; flex:none; }
+.comments-batch .secondary { margin-left:auto; padding:5px 9px; min-height:29px; font-size:11px; }
+.comments-batch[hidden],.comments-funnel[hidden],.comment-select[hidden] { display:none !important; }
+@container (max-width:620px) {
+ .comments-funnel,.comments-batch { margin-inline:12px; }
+ .comments-inventory { font-size:11px; }
+}

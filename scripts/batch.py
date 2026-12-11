@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
-from platform_copy import validate_xhs
+from platform_copy import validate_xhs, enrich_platform_tags
 from copy_policy import (project_resource, with_project_link, validate_publish_body, editorial_text,
                          validate_core_facts)
 from generation_prompt import AI_ART_KIND, validate_prompt
@@ -586,7 +586,7 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None, *,
                 raise ValueError(f"{event} 的小红书正文末行须使用同一已核实的主链接")
             xhs["body"] = with_project_link(xhs["body"], publish_url,
                                             known=known_links, literal=literal)
-            entry["xhs"] = validate_xhs(xhs)
+            entry["xhs"] = validate_xhs(enrich_platform_tags(entry, xhs, "xhs"))
             review = source.get("copy_review")
             if require_copy_review or review is not None:
                 require(isinstance(review, dict) and set(review) == {"source_url", "source_text", "anchors"},

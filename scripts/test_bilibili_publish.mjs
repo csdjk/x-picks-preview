@@ -19,7 +19,7 @@ class FakePage {
    mediaSignature:'empty',coverSignature:'',coverReady:false,coverOpen:false,cropOpen:false,userCoverSelected:false,
    settingsSignature:'default',settingsEmpty:true,safeInitialSettings:true,receiptTitle:'',receiptSignature:'',submitEnabled:true,errors:[],...overrides};
   this.actions=[];this.pending='';
-  this.keyboard={paste:async({text})=>{this.actions.push('paste');this.state.text=text;}};
+  this.keyboard={insertText:async(text)=>{this.actions.push('paste');this.state.text=text;}};
  }
  async evaluate(fn,arg) {
   const src=String(fn);
@@ -522,7 +522,7 @@ test('adding derived cover can only upgrade an exact owned unmodified pre-cover 
 test('completed paste with clipboard-restoration failure is acknowledged without a second paste',async()=>{
  const page=new NativePage(),evaluate=page.evaluate.bind(page);
  page.evaluate=async(fn,arg)=>String(fn).includes("tagName==='TEXTAREA'")?false:evaluate(fn,arg);
- page.keyboard.paste=async({text})=>{page.actions.push('paste');page.state.text=text;
+ page.keyboard.insertText=async(text)=>{page.actions.push('paste');page.state.text=text;
   throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');};
  const {ctx}=context(page),input=nativeData();
  assert.equal((await prepareBilibili(input,ctx)).state,'ready');

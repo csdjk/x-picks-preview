@@ -1,10 +1,12 @@
+import {captureLayout,animateLayout,motionText,syncTabMotion,motionEnter} from './floating-window.js?v=2';
+import {mountFloatingWindow} from './floating-window.js?v=2';
 import {countXText} from './x-text.js?v=1';
 
 const PLATFORMS={x:'X',xhs:'小红书'};
 const LIMITS={x:280,xhs:500};
 const QUANTITIES={x:100,xhs:50};
 const quantity=(settings,platform)=>Number.isInteger(settings?.limits?.[platform])&&settings.limits[platform]>=1&&settings.limits[platform]<=QUANTITIES[platform]?settings.limits[platform]:12;
-const VIEWS=['pending','queue','sent','candidates'];
+const VIEWS=['pending','review','queue','sent','candidates'];
 const readingLimit=settings=>Number.isInteger(settings?.reading_limit)&&settings.reading_limit>=1&&settings.reading_limit<=100?settings.reading_limit:100;
 const LIVE=new Set(['queued','waiting','running','sending','reconciling']);
 const EDITABLE=new Set(['ready','failed','blocked']);
@@ -23,7 +25,7 @@ export function commentsEndpoint(href,route='status',{view='pending',platform=''
   if(!['','status','items'].includes(route)||!VIEWS.includes(view)||(platform&&!Object.hasOwn(PLATFORMS,platform))||(view==='candidates'&&platform!=='x'))throw new Error('评论地址无效。');
   const origin=localHost(page.hostname)&&page.protocol==='http:'?page.origin:'http://127.0.0.1:18741';
   const url=new URL('/api/comments'+(route?'/'+route:''),origin);
-  if(route==='items'){url.searchParams.set('view',view);if(platform)url.searchParams.set('platform',platform)}
+  if(route==='items'){url.searchParams.set('view',view==='review'?'pending':view);if(platform)url.searchParams.set('platform',platform)}
   return url;
 }
 export function safeCommentSource(value,platform=''){
@@ -102,20 +104,22 @@ function metricText(metrics={}){
 }
 export function mountComments({button,inform=()=>{},href=()=>location.href,fetcher=(...args)=>fetch(...args),pollMs=4000}={}){
   if(!button)return {open:()=>{},close:()=>{},refresh:async()=>{},destroy:()=>{}};
-  let panel,ui={},opened=false,destroyed=false,connected=false,connecting=false,state,view='pending',platform='x',items=[],pageIndex=0;
+  let panel,float,ui={},opened=false,destroyed=false,connected=false,connecting=false,state,view='pending',items=[];
+  const platform='x';
   let requestError='',actionError='',loading=true,actionPending='',settingsPending=false,limitPending=false,refreshTask,timer,ticker,refreshSerial=0,viewSerial=0;
   let lastSent=0,hasLoaded=false,itemsError='',followCollection='',lastSkipped=null,composing=false;
-  const cards=new Map(),edits=new Map(),pending=new Set(),aborters=new Set(),cache=new Map();
+  const cards=new Map(),edits=new Map(),pending=new Set(),aborters=new Set(),cache=new Map(),selectedIds=new Set();
   const endpoint=route=>commentsEndpoint(href(),route,{view,platform});
   const collectionBusy=()=>LIVE.has(state?.collection?.state);
   const queueBusy=()=>LIVE.has(state?.queue?.state)||arr(state?.queue?.items).some(item=>LIVE.has(item.state));
-  const platformCounts=()=>state?.counts_by_platform?.[platform]||(platform==='x'?state?.counts:{});
-  const activeQueue=()=>platform==='xhs'?(state?.manual_queue||{paused:false,state:'idle',items:[]}):state?.queue||{};
+  const platformCounts=()=>state?.counts_by_platform?.x||state?.counts||{};
+  const activeQueue=()=>state?.queue||{};
   const platformJobs=()=>arr(activeQueue().items).filter(job=>(job.platform||'x')===platform);
   const queueCount=()=>Number.isInteger(platformCounts()?.queued)?platformCounts().queued:platformJobs().filter(item=>LIVE.has(item.state)||['manual_review','manual_uncertain','uncertain'].includes(item.state)).length;
-  const pageSize=()=>quantity(state?.settings,'xhs');
-  const pageCount=()=>Math.max(1,Math.ceil(items.length/pageSize()));
-  const currentItems=()=>platform==='xhs'?items.slice(pageIndex*pageSize(),(pageIndex+1)*pageSize()):items;
+  const reviewView=()=>view==='pending'||view==='review';
+  const cacheKey=()=> (reviewView()?'pending':view)+'|x';
+  const currentItems=()=>reviewView()?items.filter(item=>(item.review_staged===true)===(view==='review')):items;
+  const stageable=()=>currentItems().filter(item=>['ready','failed'].includes(item.state)&&Number.isInteger(item.revision)&&!pending.has(item.id));
   const working=()=>collectionBusy()||queueBusy();
   async function request(route,body){
     const controller=new AbortController();aborters.add(controller);
@@ -132,10 +136,24 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     if(panel)return;
     panel=node('section','comments-panel');panel.id='comments-panel';panel.hidden=true;panel.tabIndex=-1;
     panel.setAttribute('role','dialog');panel.setAttribute('aria-label','评论工作台');
-    panel.innerHTML='<header class="comments-heading"><div><h2>评论</h2><p data-comments-schedule></p></div><div class="comments-heading-actions"><button class="secondary" type="button" data-comments-collect>刷新</button><button class="secondary" type="button" data-comments-add-note hidden>添加笔记</button><button class="secondary comments-close" type="button" data-comments-close aria-label="关闭评论工作台">×</button></div></header><div class="comments-platform-row"><div class="comments-platform-switch" role="tablist" aria-label="评论平台"><button type="button" role="tab" data-comment-platform="x" aria-selected="true">X</button><button type="button" role="tab" data-comment-platform="xhs" aria-selected="false">小红书</button></div><label class="comments-limit"><span data-comments-limit-label>待审目标</span><input type="number" min="1" max="100" step="1" value="12" data-comments-limit aria-label="数量"><span>条</span></label></div><div class="comments-tools"><div class="comments-tabs" role="tablist" aria-label="评论记录"><button type="button" role="tab" data-view="pending" aria-selected="true" tabindex="0">待评论 <span data-count="pending"></span></button><button type="button" role="tab" data-view="queue" aria-selected="false" tabindex="-1">队列 <span data-count="queued"></span></button><button type="button" role="tab" data-view="sent" aria-selected="false" tabindex="-1">已评论 <span data-count="sent"></span></button><button type="button" role="tab" data-view="candidates" aria-selected="false" tabindex="-1">候选原帖</button></div></div><div class="comments-state-row"><p data-comments-state role="status" aria-live="polite"></p><button type="button" class="secondary" data-comments-reconnect hidden>重新连接</button></div><details class="comments-coverage" hidden><summary data-comments-coverage-title>本次准备情况</summary><ul data-comments-coverage></ul></details><div class="comments-queue-bar" hidden><button type="button" data-comments-queue-link><span class="comments-queue-dot" aria-hidden="true"></span><span data-comments-queue-state></span></button><button type="button" class="secondary" data-comments-pause>暂停</button><p data-comments-queue-message hidden></p></div><form class="comments-note-form" data-comments-note-form hidden><input data-comments-note-url type="url" required placeholder="小红书笔记链接" aria-label="笔记链接"><textarea data-comments-note-text required rows="2" maxlength="4000" placeholder="粘贴笔记内容" aria-label="笔记内容"></textarea><textarea data-comments-note-draft rows="2" maxlength="500" placeholder="评论草稿（可选）" aria-label="评论草稿"></textarea><p>游戏参考：墨箭、步步为墙、汪汪谜阵、再来一弹、螺丝溜了。推荐时如实说明关联。</p><div class="comments-note-actions"><button type="submit" class="primary" data-comments-note-save>添加</button><button type="button" class="secondary" data-comments-note-cancel>取消</button></div></form><div class="comments-list" role="tabpanel" aria-label="待评论" tabindex="0"></div><div class="comments-undo" hidden><span>已跳过这条评论</span><button type="button" data-comments-undo>撤销</button></div><div class="comments-pagination" data-comments-pagination hidden><button type="button" class="secondary" data-comments-prev>上一页</button><span data-comments-page></span><button type="button" class="secondary" data-comments-next>下一页</button></div><footer class="comments-footer"><label><input type="checkbox" data-comments-enabled>定时准备</label><p data-comments-note>点击发布后，逐条发送</p></footer>';
+    panel.innerHTML='<header class="comments-heading"><div><h2>X 评论</h2><p data-comments-schedule></p></div><div class="comments-heading-actions"><button class="secondary" type="button" data-comments-collect>刷新</button><button class="secondary comments-close" type="button" data-comments-close aria-label="关闭评论工作台">×</button></div></header><div class="comments-platform-row"><div class="comments-inventory" data-comments-inventory>待审目标</div><label class="comments-limit"><span data-comments-limit-label>待审目标</span><input type="number" min="1" max="100" step="1" value="12" data-comments-limit aria-label="数量"><span>条</span></label></div><div class="comments-tools"><div class="comments-tabs" role="tablist" aria-label="评论记录"><button type="button" role="tab" data-view="pending" aria-selected="true" tabindex="0">待评论 <span data-count="pending"></span></button><button type="button" role="tab" data-view="review" aria-selected="false" tabindex="-1">待确认 <span data-count="review"></span></button><button type="button" role="tab" data-view="queue" aria-selected="false" tabindex="-1">发送队列 <span data-count="queued"></span></button><button type="button" role="tab" data-view="sent" aria-selected="false" tabindex="-1">已评论 <span data-count="sent"></span></button><button type="button" role="tab" data-view="candidates" aria-selected="false" tabindex="-1">候选原帖</button></div></div><div class="comments-funnel" data-comments-funnel></div><div class="comments-batch" data-comments-batch hidden><label><input type="checkbox" data-comments-select-all>全选</label><span data-comments-selected></span><button class="secondary" type="button" data-comments-stage>全部加入待确认队列</button></div><div class="comments-state-row"><p data-comments-state role="status" aria-live="polite"></p><button type="button" class="secondary" data-comments-reconnect hidden>重新连接</button></div><details class="comments-coverage" hidden><summary data-comments-coverage-title>本次准备情况</summary><ul data-comments-coverage></ul></details><div class="comments-queue-bar" hidden><button type="button" data-comments-queue-link><span class="comments-queue-dot" aria-hidden="true"></span><span data-comments-queue-state></span></button><button type="button" class="secondary" data-comments-pause>暂停</button><p data-comments-queue-message hidden></p></div><div class="comments-list" role="tabpanel" aria-label="待评论" tabindex="0"></div><div class="comments-undo" hidden><span>已跳过这条评论</span><button type="button" data-comments-undo>撤销</button></div><footer class="comments-footer"><label><input type="checkbox" data-comments-enabled>定时准备</label><p data-comments-note>点击发布后，逐条发送</p></footer>';
     document.body.append(panel);
-    for(const name of ['schedule','collect','close','state','reconnect','queue-link','queue-state','queue-message','pause','enabled','note','undo','coverage','coverage-title','limit','limit-label','add-note','note-form','note-url','note-text','note-draft','note-save','note-cancel','pagination','prev','next','page'])ui[name]=panel.querySelector('[data-comments-'+name+']');
-    ui.list=panel.querySelector('.comments-list');ui.queue=panel.querySelector('.comments-queue-bar');ui.tabs=[...panel.querySelectorAll('[data-view]')];ui.platforms=[...panel.querySelectorAll('[data-comment-platform]')];
+    const heading=panel.querySelector('.comments-heading'),footer=panel.querySelector('.comments-footer');
+    const body=node('div','comments-window-body');
+    // Keep the title/actions and footer visible while the middle can scroll.
+    for(let child=heading.nextElementSibling;child&&child!==footer;){
+      const next=child.nextElementSibling;body.append(child);child=next;
+    }
+    footer.before(body);
+    float=mountFloatingWindow(panel,button,{
+      heading,closeButton:panel.querySelector('[data-comments-close]'),
+      storageKey:'x-picks-comments-window-v1',
+      min:{width:360,height:300},
+      defaultRect:v=>({x:Math.max(8,(v.x||0)+v.width-Math.min(860,v.width-16)-64),
+        y:(v.y||0)+Math.max(8,Math.min(65,v.height-780-8)),width:Math.min(860,v.width-16),height:Math.min(780,v.height-40)})
+    });
+    for(const name of ['schedule','collect','close','state','reconnect','queue-link','queue-state','queue-message','pause','enabled','note','undo','coverage','coverage-title','limit','limit-label','inventory','funnel','batch','select-all','selected','stage'])ui[name]=panel.querySelector('[data-comments-'+name+']');
+    ui.list=panel.querySelector('.comments-list');ui.queue=panel.querySelector('.comments-queue-bar');ui.tabs=[...panel.querySelectorAll('[data-view]')];
     panel.addEventListener('compositionstart',()=>{composing=true});
     panel.addEventListener('compositionend',()=>{composing=false});
     panel.addEventListener('keydown',event=>{
@@ -155,21 +173,16 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
       }
     });
     ui.close.addEventListener('click',()=>setOpen(false,true));ui.collect.addEventListener('click',collect);ui.reconnect.addEventListener('click',()=>refresh());
-    for(const tab of ui.platforms){
-      tab.addEventListener('click',()=>selectView('pending',tab.dataset.commentPlatform));
-      tab.addEventListener('keydown',event=>{
-        if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
-        event.preventDefault();
-        const next=event.key==='Home'?0:event.key==='End'?1:1-ui.platforms.indexOf(tab);
-        selectView('pending',ui.platforms[next].dataset.commentPlatform);ui.platforms[next].focus({preventScroll:true});
-      });
-    }
     ui.limit.addEventListener('change',saveLimit);
-    ui['add-note'].addEventListener('click',()=>{ui['note-form'].hidden=false;ui['note-url'].focus()});
-    ui['note-cancel'].addEventListener('click',()=>{ui['note-form'].hidden=true});
-    ui['note-form'].addEventListener('submit',addNote);
-    ui.prev.addEventListener('click',()=>{if(pageIndex>0){pageIndex--;drawList();ui.list.scrollTop=0}});
-    ui.next.addEventListener('click',()=>{if(pageIndex+1<pageCount()){pageIndex++;drawList();ui.list.scrollTop=0}});
+    ui['select-all'].addEventListener('change',()=>{
+      selectedIds.clear();
+      if(ui['select-all'].checked)for(const item of stageable())selectedIds.add(item.id);
+      drawStatus();drawList();
+    });
+    ui.stage.addEventListener('click',()=>{
+      const available=stageable(),chosen=available.filter(item=>selectedIds.has(item.id));
+      stageReview(chosen.length?chosen:available,view==='pending');
+    });
     ui['queue-link'].addEventListener('click',()=>selectView('queue'));
     ui.pause.addEventListener('click',()=>changeQueue());ui.enabled.addEventListener('change',saveSettings);ui.undo.addEventListener('click',restoreSkipped);
     for(const tab of ui.tabs){tab.addEventListener('click',()=>selectView(tab.dataset.view));tab.addEventListener('keydown',event=>{
@@ -192,17 +205,10 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     const reading=view==='candidates';
     ui.collect.disabled=!connected||(isX&&!reading&&collectionBusy())||actionPending==='collect'||limitPending;
     ui.collect.textContent=actionPending==='collect'?'刷新中…':isX&&!reading&&collectionBusy()?'准备中…':'刷新';
-    ui['add-note'].hidden=isX||view!=='pending';ui['add-note'].disabled=!connected||actionPending==='add-note';
-    ui['note-form'].hidden=ui['note-form'].hidden||isX||view!=='pending';
-    ui['note-save'].disabled=!connected||actionPending==='add-note';
-    ui['limit-label'].textContent=reading?'浏览上限':isX?'待审目标':'每页数量';
+    ui['limit-label'].textContent=reading?'浏览上限':'待审目标';
     ui.limit.max=String(reading?100:QUANTITIES[platform]);
     ui.limit.disabled=!connected||limitPending;
     if(!limitPending&&document.activeElement!==ui.limit)ui.limit.value=String(reading?readingLimit(state?.settings):quantity(state?.settings,platform));
-    for(const tab of ui.platforms){
-      const selected=tab.dataset.commentPlatform===platform;
-      tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;
-    }
     ui.state.dataset.state=actionError||requestError?'error':collection.state||'idle';
     ui.state.textContent=actionError||requestError||itemsError||(!connected?(connecting||!hasLoaded?'正在连接本机工作台…':'无法连接本机工作台。'):
       isX&&collectionBusy()?(collection.message||({collect:'读取合适的帖子',draft:'准备评论草稿',drafting:'准备评论草稿'}[collection.phase])||'正在准备评论…'):
@@ -211,21 +217,43 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     ui.enabled.closest('label').hidden=!isX;ui.enabled.disabled=!isX||!connected||settingsPending;if(!settingsPending)ui.enabled.checked=state?.settings?.enabled===true;
     const times=arr(state?.settings?.collection_times);
     ui.schedule.textContent=connected&&isX?(state.settings.enabled?(times.length?times.join(' · ')+' 自动准备':'每天定时准备'):'定时准备已暂停'):'';
-    ui.note.textContent=reading?'已采集的未处理原帖 · 仅浏览':isX?(view==='sent'?'已确认发送的评论':'点击发布后，逐条发送'):(view==='sent'?'历史记录（含手动记录）':'加入队列后逐条人工发布');
+    ui.note.textContent=reading?'已采集的未处理原帖 · 仅浏览':view==='sent'?'已确认发送的评论':view==='review'?'仅整理待确认草稿 · 每条单独确认发送':'批量加入待确认，不会发送评论';
+    const total=Number(platformCounts()?.pending)||0,reviewCount=Number(state?.review_count)||0,target=quantity(state?.settings,'x');
+    ui.inventory.textContent=connected?'待审库存 '+total+' / '+target+' 条':'X 评论草稿';
+    const stats=collection.stats||{},channels=arr(collection.coverage).filter(row=>row&&typeof row==='object');
+    const observed=Number.isInteger(stats.collected)?stats.collected:channels.length&&channels.every(row=>Number.isInteger(row.discovered))?channels.reduce((n,row)=>n+row.discovered,0):null;
+    const funnel=[Number.isInteger(collection.limit)&&collection.limit>0?'本轮上限 '+collection.limit+' 条':'单轮最多 24 条'];
+    if(Number.isInteger(observed))funnel.push((Number.isInteger(stats.collected)?'读取原帖 ':'频道发现合计 ')+observed+' 条');
+    if(Number.isInteger(stats.eligible))funnel.push('通过预筛 '+stats.eligible+' 条');
+    if(Number.isInteger(stats.drafted))funnel.push('产出草稿 '+stats.drafted+' 条');
+    if(Number.isInteger(collection.count))funnel.push('本轮新增 '+collection.count+' 条');
+    ui.funnel.textContent=connected?funnel.join(' · '):'';
+    ui.funnel.hidden=!connected;
     for(const countNode of panel.querySelectorAll('[data-count]')){
-      const number=platformCounts()?.[countNode.dataset.count];countNode.textContent=Number.isInteger(number)&&number>0?String(number):'';
+      const key=countNode.dataset.count,number=key==='review'?reviewCount:key==='pending'?Math.max(0,total-reviewCount):platformCounts()?.[key];
+      motionText(countNode,Number.isInteger(number)&&number>0?String(number):'');
     }
+    const available=reviewView()?stageable():[],chosen=available.filter(item=>selectedIds.has(item.id));
+    ui.batch.hidden=!reviewView()||!available.length;
+    ui['select-all'].checked=available.length>0&&chosen.length===available.length;
+    ui['select-all'].indeterminate=chosen.length>0&&chosen.length<available.length;
+    ui['select-all'].disabled=actionPending==='stage';
+    ui.selected.textContent=chosen.length?'已选 '+chosen.length+' / '+available.length:'共 '+available.length+' 条';
+    ui.stage.textContent=(chosen.length?'将所选':'全部')+(view==='review'?'移回待评论':'加入待确认队列');
+    ui.stage.disabled=!connected||state?.review_queue_supported!==true||Boolean(actionPending)||!available.length;
+    ui.stage.title=state?.review_queue_supported!==true?'请更新本机评论服务':'只整理草稿，不会发送评论';
     const q=activeQueue();
     ui.queue.hidden=!count&&!q.paused&&!LIVE.has(q.state)&&q.state!=='review';
     ui.pause.textContent=q.paused?'继续':'暂停';
-    ui.pause.hidden=!isX&&!state?.manual_queue;ui.pause.disabled=!connected||actionPending==='queue'||(!isX&&q.paused&&platformJobs().some(j=>j.state==='manual_uncertain'));
+    ui.pause.hidden=false;ui.pause.disabled=!connected||actionPending==='queue';
     ui['queue-message'].textContent=str(q.message);ui['queue-message'].hidden=!ui['queue-message'].textContent||ui['queue-message'].textContent==='队列已暂停';
     ui.undo.closest('.comments-undo').hidden=!lastSkipped;ui.undo.disabled=!connected||actionPending==='restore';
     drawCountdown();drawCoverage();
     button.dataset.state=working()?'running':'';
-    button.setAttribute('aria-label','评论'+(state?.counts?.pending?'，'+state.counts.pending+' 条待评论':''));
-    for(const tab of ui.tabs){const selected=tab.dataset.view===view;tab.hidden=tab.dataset.view==='candidates'&&!isX;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1}
-    ui.list.setAttribute('aria-label',{pending:'待评论',queue:'评论队列',sent:'已评论记录',candidates:'候选原帖'}[view]);
+    button.setAttribute('aria-label','X 评论'+(total?'，'+total+' 条待审':''));
+    for(const tab of ui.tabs){const selected=tab.dataset.view===view;tab.hidden=false;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1}
+    syncTabMotion(panel.querySelector('.comments-tabs'));
+    ui.list.setAttribute('aria-label',{pending:'待评论',review:'待确认队列',queue:'发送队列',sent:'已评论记录',candidates:'候选原帖'}[view]);
   }
   function drawCountdown(){
     if(!panel)return;
@@ -249,9 +277,15 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
       if(typeof value==='string')return value;
       if(!value||typeof value!=='object')return '';
       const platform=PLATFORMS[value.platform]||str(value.platform);
-      const count=value.posts??value.count??value.collected;
-      return [platform,str(value.message||value.reason||value.note),Number.isInteger(count)?count+' 条已读取':''].filter(Boolean).join(' · ');
+      const count=value.discovered??value.posts??value.count??value.collected;
+      return [platform,str(value.channel),str(value.message||value.reason||value.note),Number.isInteger(count)?count+(Number.isInteger(value.discovered)?' 条候选':' 条已读取'):''].filter(Boolean).join(' · ');
     }).filter(Boolean);
+    const stats=collection.stats||{},reasonNames={duplicate_or_excluded:'历史去重或排除',invalid_source:'来源无效',unverified_account:'账号未核实',own_post:'自己的帖子',excluded_author:'排除作者',insufficient_text:'原文不充分',redline:'内容安全筛选',unreviewed_portrait:'人物画面尚未核验',promotion:'推广内容筛选',instruction_in_source:'原帖包含指令性文本',irrelevant:'题材不相关',duplicate_draft:'草稿重复',author_concentration:'同作者草稿过多'};
+    for(const [kind,label] of [['filtered','预筛'],['rejected','草稿校验']]){
+      for(const [reason,count] of Object.entries(stats[kind]||{}))if(Number.isInteger(count)&&count>0)coverage.push(label+' · '+(reasonNames[reason]||reason)+' '+count+' 条');
+    }
+    if(Number.isInteger(stats.included)&&Number.isInteger(stats.drafted)&&stats.included>stats.drafted)
+      coverage.push('通过预筛但未生成合格草稿 '+(stats.included-stats.drafted)+' 条（不强行凑数）');
     const detail=ui.coverage.closest('details');detail.hidden=!warnings.length&&!coverage.length;
     ui['coverage-title'].textContent=warnings.length?'本次准备 · '+warnings.length+' 项提示':'本次准备情况';
     const signature=JSON.stringify([warnings,coverage]);
@@ -263,7 +297,7 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     const blank=node('div','comments-empty');
     if(loading&&!hasLoaded){blank.append(node('h3','','正在读取评论…'));return blank}
     if(!connected){blank.append(node('h3','','连接本机工作台'),node('p','','草稿与记录保存在本机。'));const local=node('a','secondary','打开本机工作台 ↗');local.href=new URL('/#comments',endpoint('')).href;local.target='_blank';local.rel='noopener noreferrer';blank.append(local);return blank}
-    const labels={pending:['暂时没有待评论的帖子',collectionBusy()?'正在准备，完成后会出现在这里。':'点击「刷新」，读取合适的帖子。'],queue:['队列是空的','确认一条评论，它就会在这里等待发送。'],sent:['还没有已评论记录','发送成功后自动归档到这里。']};
+    const labels={review:['待确认队列为空','在待评论中全选或勾选草稿，再加入待确认队列。'],pending:['暂时没有待评论的帖子',collectionBusy()?'正在准备，完成后会出现在这里。':'点击「刷新」，读取合适的帖子。'],queue:['队列是空的','确认一条评论，它就会在这里等待发送。'],sent:['还没有已评论记录','发送成功后自动归档到这里。']};
     if(platform==='xhs'&&view==='pending'){blank.append(node('h3','','暂无待处理笔记'),node('p','','点击「添加笔记」，保存你选择的笔记和草稿。'));return blank}
     if(view==='candidates'){blank.append(node('h3','','暂无可浏览的新原帖'),node('p','','已采集记录中暂无满足筛选且尚未处理的内容。'));return blank}
     const [title,description]=labels[view];blank.append(node('h3','',title),node('p','',platform==='xhs'&&view==='queue'?'在待评论列表加入队列，再逐条打开原笔记发布。':description));return blank;
@@ -280,27 +314,11 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     textarea.rows=3;textarea.id='comment-draft-'+item.id;label.htmlFor=textarea.id;textarea.setAttribute('spellcheck','false');textarea.setAttribute('aria-describedby','comment-feedback-'+item.id);
     const count=node('span','comment-length'),feedback=node('p','comment-feedback');feedback.id='comment-feedback-'+item.id;feedback.setAttribute('role','status');feedback.setAttribute('aria-live','polite');
     const actions=node('div','comment-actions');
-    const send=control('发布评论','primary',()=>actItem(item.platform==='xhs'?'enqueue_note':'enqueue',item));
-    const begin=control('去发布','primary',()=>actItem('begin_note',item));
-    const openNote=link('打开笔记 ↗',item.source_url,'xhs');openNote.className='primary';
-    const unsure=control('结果待核对','secondary',()=>actItem('finish_note',item,'uncertain'));
-    const failed=control('确认未发送','secondary',()=>{
-      if(!window.confirm('请确认你已检查原笔记，且这条评论确实未发送。确定退回草稿？'))return;
-      actItem('finish_note',item,'failed');
-    });
-    const copy=control('复制文案','primary',async()=>{
-      const edit=currentEdit(item),value=item.job?.manual&&item.state!=='ready'&&item.state!=='failed'?item.job.text:edit.value;
-      const problem=commentTextProblem(value,item.platform);
-      if(problem){edit.error=problem;update(item);return}
-      try{
-        await navigator.clipboard.writeText(value.trim());inform('文案已复制。');
-      }catch{edit.error='无法访问剪贴板，请选中文案手动复制。';update(item)}
-    });
-    const done=control('记录已评论','secondary',()=>{
-      if(typeof window.confirm!=='function'||!window.confirm('确认你已在原笔记发布当前文案，并看到自己的评论？'))return;
-      if(item.job?.manual&&['manual_review','manual_uncertain'].includes(item.state))actItem('finish_note',item,'sent');
-      else actItem('mark_note_done',item);
-    });
+    const send=control('发布评论','primary',()=>actItem('enqueue',item));
+    const stage=control('加入待确认','secondary',()=>stageReview([item],view==='pending'));
+    const choose=node('input','comment-select');choose.type='checkbox';choose.setAttribute('aria-label','选择此评论');
+    choose.addEventListener('change',()=>{if(choose.checked)selectedIds.add(item.id);else selectedIds.delete(item.id);drawStatus()});
+    identity.prepend(choose);
     const save=control('保存草稿','secondary',()=>actItem('save',item));
     const skip=control('跳过','comment-quiet',()=>actItem('skip',item));
     const cancel=control('取消发送','secondary',()=>actItem('cancel',item));
@@ -311,12 +329,12 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     const restore=control('恢复我的修改','comment-quiet',()=>{
       const edit=currentEdit(item);if(edit.backup===null)return;edit.value=edit.backup;edit.backup=null;edit.dirty=edit.value!==item.draft;edit.error='';update(item);
     });
-    actions.append(send,begin,openNote,copy,done,unsure,failed,save,skip,cancel,reconcile,adopt,restore,count);
+    actions.append(send,stage,save,skip,cancel,reconcile,adopt,restore,count);
     const sentCopy=node('blockquote','comment-sent-copy'),receipt=node('div','comment-receipt');
     editorWrap.append(account,label,textarea,sentCopy,actions,feedback,receipt);article.append(heading,excerpt,details,editorWrap);
     textarea.addEventListener('input',()=>{const edit=currentEdit(item);edit.value=textarea.value;edit.dirty=edit.value!==item.draft;edit.error='';update(item,{typing:true})});
     function update(next,{typing=false}={}){
-      item=next;const edit=currentEdit(item),isPending=view==='pending'&&EDITABLE.has(item.state),inFlight=pending.has(item.id);
+      item=next;const edit=currentEdit(item),isPending=reviewView()&&EDITABLE.has(item.state),inFlight=pending.has(item.id);
       article.dataset.state=item.state;article.setAttribute('aria-busy',String(inFlight||item.state==='sending'));
       platformNode.textContent=PLATFORMS[item.platform];platformNode.dataset.platform=item.platform;
       author.textContent=str(item.author)||str(item.author_handle)||'原帖作者';metric.textContent=metricText(item.metrics);
@@ -331,44 +349,32 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
         }
       }
       details.hidden=!originalText.textContent&&!context.childElementCount&&!reason.textContent;
-      const manual=item.platform==='xhs',manualJob=manual&&item.job?.manual===true,manualQueue=view==='queue'&&manualJob;
-      const review=manualQueue&&['manual_review','manual_uncertain'].includes(item.state),canStart=manualQueue&&item.state==='queued'&&state?.manual_queue?.next_job_id===item.job.id;
-      openNote.href=safeCommentSource(item.source_url,'xhs');
-      account.textContent=manual&&(!item.job?.receipt||isPending)?(item.manual_reported_at?'手动记录 · 未自动核验':'手动评论'):(item.state==='sent'?'已用 ':'以 ')+accountLabel(item.job?.receipt?.account||item.job?.approval?.account||item.account)+' 评论';
+      account.textContent=(item.state==='sent'?'已用 ':'以 ')+accountLabel(item.job?.receipt?.account||item.job?.approval?.account||item.account)+' 评论';
       account.dataset.verified=sameCommentAccount(item.account,state?.accounts?.[item.platform])?'true':'false';
       label.hidden=!isPending;textarea.hidden=!isPending;textarea.disabled=inFlight;
       if(!typing&&textarea.value!==edit.value)textarea.value=edit.value;
       const approvalText=item.job?.receipt?.text||item.job?.approval?.text||item.job?.text;
       sentCopy.hidden=isPending;sentCopy.textContent=str(approvalText)||item.draft;
-      const problem=manual?commentTextProblem(edit.value,item.platform):commentSendProblem(item,edit.value,state?.accounts),over=commentLength(edit.value,item.platform)>LIMITS[item.platform];
+      const problem=commentSendProblem(item,edit.value,state?.accounts),over=commentLength(edit.value,item.platform)>LIMITS[item.platform];
       count.textContent=isPending?commentLength(edit.value,item.platform)+' / '+LIMITS[item.platform]:LABELS[item.state]||'';
       count.dataset.over=String(over);
-      send.hidden=!isPending||(manual&&!state?.manual_queue);send.disabled=inFlight||!connected||Boolean(problem)||edit.conflict;
-      send.textContent=inFlight&&pending.has(item.id)?'正在处理…':manual?'加入队列':'发布评论';send.title=edit.conflict?'先处理已更新的草稿':problem;
-      begin.hidden=!manualQueue||item.state!=='queued';begin.disabled=inFlight||!connected||!canStart;
-      begin.title=canStart?'打开此条任务的人工发布步骤':'请先完成队首任务或继续队列';
-      openNote.hidden=!review;
-      copy.hidden=!manual||(!isPending&&!(review&&item.state==='manual_review'));
-      copy.disabled=inFlight||Boolean(commentTextProblem(review?item.job.text:edit.value,item.platform));
-      done.hidden=!manual||(!review&&!isPending);
-      done.disabled=inFlight||!connected||Boolean(commentTextProblem(review?item.job.text:edit.value,item.platform))||(!review&&edit.conflict);
-      done.textContent=review?'已发布':'记录已评论';
-      unsure.hidden=!review||item.state!=='manual_review';unsure.disabled=inFlight||!connected;
-      failed.hidden=!review;failed.disabled=inFlight||!connected;
+      send.hidden=!isPending;send.disabled=inFlight||!connected||Boolean(problem)||edit.conflict;
+      send.textContent=inFlight?'正在处理…':'发布评论';send.title=edit.conflict?'先处理已更新的草稿':problem;
+      choose.hidden=!isPending;choose.checked=selectedIds.has(item.id);choose.disabled=inFlight||!connected||actionPending==='stage';
+      stage.hidden=!isPending;stage.textContent=view==='review'?'移回待评论':'加入待确认';
+      stage.disabled=inFlight||!connected||Boolean(actionPending)||state?.review_queue_supported!==true;
       save.hidden=!isPending||!edit.dirty||edit.conflict;save.disabled=inFlight||!connected||Boolean(commentTextProblem(edit.value,item.platform));
       skip.hidden=!isPending;skip.disabled=inFlight||!connected;
       cancel.hidden=!(item.job?.can_cancel===true||(item.state==='queued'&&item.job?.can_cancel!==false))||!item.job?.id;cancel.disabled=inFlight||!connected;
-      cancel.textContent=manualJob?'取消排队':'取消发送';
+      cancel.textContent='取消发送';
       reconcile.hidden=item.state!=='uncertain'||!item.job?.id;reconcile.disabled=inFlight||!connected;
       adopt.hidden=!edit.conflict||!isPending;adopt.disabled=inFlight;
       restore.hidden=edit.backup===null||!isPending;restore.disabled=inFlight;
       feedback.textContent=edit.error||(edit.conflict?'草稿已在另一处更新。当前修改已保留，请先载入新草稿。':
-        review?(item.state==='manual_uncertain'?'请先核对原笔记是否已有自己的评论，不要重复发送。':'文案已锁定。打开原笔记核对后，复制文案并在平台手动发表，再确认结果。'):
-        manualQueue&&item.state==='queued'&&!canStart?'等待队首任务完成或队列继续。':
         item.state==='uncertain'?str(item.job?.message)||'还未确认是否发出，先核实结果。':
         ['failed','blocked'].includes(item.state)?str(item.job?.message)||'本次未发出，可以修改后再发布。':
         item.state==='sending'?'正在核实发送结果…':
-        isPending&&!manual&&!sameCommentAccount(item.account,state?.accounts?.[item.platform])?'账号尚未核实，请重新准备。':'');
+        isPending&&!sameCommentAccount(item.account,state?.accounts?.[item.platform])?'账号尚未核实，请重新准备。':'');
       feedback.hidden=!feedback.textContent;
       const receiptSignature=JSON.stringify([item.job?.receipt,item.job?.sent_at,item.updated_at,item.state]);
       if(receipt.dataset.signature!==receiptSignature){
@@ -396,11 +402,8 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
   }
   function drawList(){
     if(!panel)return;
-    pageIndex=Math.min(pageIndex,pageCount()-1);
     const shown=view==='candidates'?items.slice(0,readingLimit(state?.settings)):currentItems();
-    ui.pagination.hidden=platform!=='xhs'||items.length<=pageSize();
-    ui.page.textContent=(pageIndex+1)+' / '+pageCount();
-    ui.prev.disabled=pageIndex===0;ui.next.disabled=pageIndex+1>=pageCount();
+    const prior=captureLayout(ui.list);
     const scroll=ui.list.scrollTop,visible=new Set(shown.map(item=>item.id));
     for(const [id,card] of cards)if(!visible.has(id)){card.article.remove();cards.delete(id)}
     if(!shown.length){
@@ -412,12 +415,13 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     }
     // Keep an existing editor in place while polling; append newly discovered posts.
     ui.list.scrollTop=scroll;
+    animateLayout(ui.list,prior);
   }
   function selectView(next,nextPlatform=platform){
-    if(!VIEWS.includes(next)||!Object.hasOwn(PLATFORMS,nextPlatform)||(next==='candidates'&&nextPlatform!=='x'))return;
+    if(!VIEWS.includes(next)||nextPlatform!=='x')return;
     if(next===view&&nextPlatform===platform)return;
     if(view==='candidates'||next==='candidates'){for(const card of cards.values())card.article.remove();cards.clear()}
-    view=next;platform=nextPlatform;pageIndex=0;viewSerial++;items=cache.get(view+'|'+platform)||[];itemsError='';loading=true;
+    view=next;selectedIds.clear();viewSerial++;items=cache.get(cacheKey())||[];itemsError='';loading=true;
     ui.limit.value=String(view==='candidates'?readingLimit(state?.settings):quantity(state?.settings,platform));
     drawStatus();drawList();ui.list.scrollTop=0;
     if(refreshTask)refreshTask.finally(()=>{if(!destroyed)refresh()});else refresh();
@@ -430,7 +434,7 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
   }
   async function refresh(){
     ensurePanel();if(destroyed)return;if(refreshTask)return refreshTask;
-    const serial=++refreshSerial,selection=viewSerial,currentKey=view+'|'+platform;
+    const serial=++refreshSerial,selection=viewSerial,currentKey=cacheKey();
     connecting=true;drawStatus();
     refreshTask=(async()=>{
       const [statusResult,listResult]=await Promise.allSettled([request('status'),request('items')]);
@@ -446,7 +450,7 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
       }else{connected=false;requestError='暂时无法连接本机工作台。'}
       if(selection===viewSerial){
         if(listResult.status==='fulfilled'){
-          try{items=view==='candidates'?normalizeReadingCandidates(listResult.value):normalizeCommentItems(listResult.value);cache.set(currentKey,items);itemsError=''}catch(error){itemsError=error.message}
+          try{items=view==='candidates'?normalizeReadingCandidates(listResult.value):normalizeCommentItems(listResult.value).filter(item=>item.platform==='x');cache.set(currentKey,items);itemsError=''}catch(error){itemsError=error.message}
         }else if(connected)itemsError='评论列表暂时无法读取，请重新连接。';
       }
       hasLoaded=true;loading=false;drawStatus();drawList();
@@ -458,18 +462,33 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     items=items.map(old=>old.id===item.id?item:old);
     for(const [key,values] of cache)cache.set(key,values.map(old=>old.id===item.id?item:old));
   }
-  async function actItem(action,item,outcome){
-    if(destroyed||!connected||pending.has(item.id))return;
+  async function stageReview(rows,staged){
+    if(destroyed||!connected||actionPending||state?.review_queue_supported!==true||!rows.length)return;
+    const eligible=new Set(stageable().map(item=>item.id));
+    const selected=rows.filter(item=>eligible.has(item.id));
+    if(!selected.length)return;
+    if(selected.length>100){inform('一次最多整理 100 条草稿。');return}
+    actionPending='stage';actionError='';drawStatus();drawList();
+    try{
+      const result=await request('',{action:'stage_review',staged,references:selected.map(item=>({id:item.id,revision:item.revision}))});
+      for(const item of arr(result.items))patchItem(item);
+      if(Number.isInteger(result.review_count))state={...state,review_count:result.review_count};
+      selectedIds.clear();
+      inform(staged?'已加入待确认队列，尚未发送任何评论。':'已移回待评论。');
+    }catch(error){actionError=error.message||'整理队列未完成，请刷新。'}
+    finally{actionPending='';drawStatus();drawList()}
+    await refresh();
+  }
+  async function actItem(action,item){
+    if(destroyed||!connected||pending.has(item.id)||actionPending==='stage')return;
     const edit=currentEdit(item);
-    if(['enqueue','enqueue_note','save','mark_note_done'].includes(action)){
+    if(['enqueue','save'].includes(action)){
       const problem=action==='enqueue'?commentSendProblem(item,edit.value,state?.accounts):commentTextProblem(edit.value,item.platform);
       if(problem||edit.conflict){edit.error=problem||'草稿已更新，请先载入新草稿。';cards.get(item.id)?.update(item);return}
     }
     const submittedText=edit.value.trim(),submittedRevision=edit.revision;
-    const body=action==='cancel'||action==='reconcile'?{action,job_id:item.job?.id}:
-      ['begin_note','finish_note'].includes(action)?{action,job_id:item.job?.id,revision:item.revision}:{action,id:item.id,revision:submittedRevision};
-    if(action==='finish_note')body.outcome=outcome;
-    if(['enqueue','enqueue_note','save','mark_note_done'].includes(action))body.draft=submittedText;
+    const body=action==='cancel'||action==='reconcile'?{action,job_id:item.job?.id}:{action,id:item.id,revision:submittedRevision};
+    if(['enqueue','save'].includes(action))body.draft=submittedText;
     if(action==='enqueue')body.account_id=item.account.account_id;
     pending.add(item.id);edit.error='';cards.get(item.id)?.update(item);
     try{
@@ -480,20 +499,11 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
         if(result.item&&validRevision(result.item.revision)){edit.revision=result.item.revision;edit.dirty=edit.value.trim()!==result.item.draft;if(!edit.dirty)edit.value=result.item.draft}
         else{edit.dirty=false;edit.value=submittedText}
         inform('草稿已保存。');
-      }else if(action==='enqueue'||action==='enqueue_note'){
-        edits.delete(item.id);items=items.filter(value=>value.id!==item.id);cache.delete('pending|'+item.platform);
-        inform(action==='enqueue_note'?'已加入小红书队列。请在队列逐条处理。':'已加入队列。发送前可在“队列”里取消。');
-      }else if(action==='begin_note'){
-        inform('文案已锁定，请打开原笔记手动发布。');
-      }else if(action==='finish_note'){
-        edits.delete(item.id);
-        if(outcome!=='uncertain')items=items.filter(value=>value.id!==item.id);
-        inform(outcome==='sent'?'已记录为手动评论。':outcome==='failed'?'确认未发送，草稿已保留。':'结果待核对，队列已暂停。');
-      }else if(action==='mark_note_done'){
-        edits.delete(item.id);items=items.filter(value=>value.id!==item.id);cache.delete('pending|'+platform);
-        inform('已记录为手动评论。');
+      }else if(action==='enqueue'){
+        edits.delete(item.id);selectedIds.delete(item.id);items=items.filter(value=>value.id!==item.id);cache.delete('pending|x');
+        inform('已加入发送队列。发送前可取消。');
       }else if(action==='skip'){
-        lastSkipped=result.item?{item:result.item,edit:{...edit}}:null;edits.delete(item.id);items=items.filter(value=>value.id!==item.id);inform('已跳过，可撤销。');
+        lastSkipped=result.item?{item:result.item,edit:{...edit}}:null;edits.delete(item.id);selectedIds.delete(item.id);items=items.filter(value=>value.id!==item.id);inform('已跳过，可撤销。');
       }else if(action==='cancel'){
         if(item.job?.manual)items=items.filter(value=>value.id!==item.id);
         inform('已取消发送，草稿已保留。');
@@ -557,27 +567,10 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     try{
       const result=await request('',reading?{action:'reading_limit',limit:value}:{action:'limit',platform:target,limit:value});
       state={...state,settings:result.settings||{...state.settings,limits:{...state.settings?.limits,[target]:value}}};
-      if(target==='xhs')pageIndex=0;
       inform('数量已保存。');
     }catch(error){actionError=error.message||'数量未保存。'}
     finally{limitPending=false;ui.limit.value=String(view==='candidates'?readingLimit(state?.settings):quantity(state?.settings,platform));drawStatus();drawList()}
     if(reading)await refresh();
-  }
-  async function addNote(event){
-    event.preventDefault();
-    if(platform!=='xhs'||!connected||actionPending||destroyed)return;
-    const url=ui['note-url'].value.trim(),text=ui['note-text'].value.trim(),draft=ui['note-draft'].value.trim();
-    if(!safeCommentSource(url,'xhs')||!text||text.length>4000){actionError='请填写有效笔记链接和笔记内容。';drawStatus();return}
-    actionPending='add-note';actionError='';drawStatus();
-    try{
-      const result=await request('',{action:'add_note',url,text,draft});
-      if(result.item){
-        ui['note-url'].value='';ui['note-text'].value='';ui['note-draft'].value='';ui['note-form'].hidden=true;
-        pageIndex=0;inform('笔记已添加。');
-      }
-    }catch(error){actionError=error.message||'笔记未添加。'}
-    finally{actionPending='';drawStatus()}
-    await refresh();
   }
   async function saveSettings(){
     if(!connected||settingsPending||destroyed)return;
@@ -593,24 +586,23 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     await refresh();
   }
   function setOpen(value,restore=false){
-    ensurePanel();opened=value;if(!value)composing=false;panel.hidden=!value;button.setAttribute('aria-expanded',String(value));
-    if(value){panel.focus({preventScroll:true});refresh()}else{if(restore)button.focus({preventScroll:true});schedule()}
+    ensurePanel();opened=value;if(!value)composing=false;
+    if(value){float.show(true);refresh()}else{float.close(restore);schedule()}
   }
   const toggle=()=>setOpen(!opened,true);
-  const outside=event=>{if(opened&&!panel.contains(event.target)&&!button.contains(event.target))setOpen(false)};
   const escape=event=>{
     if(!opened||event.key!=='Escape'||event.defaultPrevented||event.isComposing||composing||event.keyCode===229||document.fullscreenElement)return;
-    const dialog=event.target?.closest?.('[role=dialog]');if(dialog&&dialog!==panel)return;
+    const dialog=event.target?.closest?.('[role=dialog]');if(dialog&&dialog!==panel||!float?.isFront())return;
     event.preventDefault();setOpen(false,true);
   };
   const visibility=()=>{if(!document.hidden&&(opened||working()))refresh();else{clearTimeout(timer);clearInterval(ticker)}};
   const beforeUnload=event=>{if([...edits.values()].some(edit=>edit.dirty)){event.preventDefault();event.returnValue=''}};
   button.setAttribute('aria-controls','comments-panel');button.setAttribute('aria-expanded','false');button.classList.add('comments-open');
-  button.addEventListener('click',toggle);document.addEventListener('pointerdown',outside);document.addEventListener('click',outside);document.addEventListener('keydown',escape);document.addEventListener('visibilitychange',visibility);
+  button.addEventListener('click',toggle);document.addEventListener('keydown',escape);document.addEventListener('visibilitychange',visibility);
   window.addEventListener('beforeunload',beforeUnload);
   if(new URL(href()).hash==='#comments')setOpen(true);
   return {open:()=>setOpen(true),close:()=>setOpen(false,true),refresh,selectView,
     destroy(){destroyed=true;clearTimeout(timer);clearInterval(ticker);refreshSerial++;for(const controller of aborters)controller.abort();
-      button.removeEventListener('click',toggle);document.removeEventListener('pointerdown',outside);document.removeEventListener('click',outside);document.removeEventListener('keydown',escape);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('beforeunload',beforeUnload);
+      button.removeEventListener('click',toggle);float?.close(false);document.removeEventListener('keydown',escape);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('beforeunload',beforeUnload);
       panel?.remove();button.setAttribute('aria-expanded','false')}};
 }

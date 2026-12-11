@@ -879,7 +879,7 @@ export function videoAdapter(config, operations = {}) {
         if (!unchanged(await inspectVideo(page, config), draft, config)) return changed(config.name);
         await beginPending(ctx,config,'body',input.text);
         await page.focus(config.selectors.editor);
-        try { await page.keyboard.paste({text: input.text}); }
+        try { await page.keyboard.insertText(input.text); }
         catch (error) {
           if (!completedPasteWarning(error)) throw error;
           // The browser explicitly reports that input succeeded. Never paste again:

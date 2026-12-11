@@ -1,3 +1,4 @@
+import {motionText,motionPulse} from './floating-window.js?v=2';
 const isLocal = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) && /^https?:$/.test(location.protocol);
 const isProject = location.origin === 'https://csdjk.github.io'
   && /^\/x-picks-preview(?:\/index\.html|\/)?$/.test(location.pathname);
@@ -48,12 +49,13 @@ function remember(item) {
 
 function render(next, message = '', showLocal = false) {
   mode = next;
-  if (label.textContent !== labels[next]) label.textContent = labels[next];
+  if(next!=='running'){delete button.dataset.motionProgress;button.style.removeProperty('--motion-progress')}
+  motionText(label,labels[next]);
   const icon = next === 'ready' || next === 'checkingEdition' ? 'm4 12 5 5L20 6' : refreshIcon;
-  if (iconPath.getAttribute('d') !== icon) iconPath.setAttribute('d', icon);
+  if (iconPath.getAttribute('d') !== icon) {iconPath.setAttribute('d',icon);motionPulse(iconPath.ownerSVGElement)}
   button.dataset.state = next;
   button.setAttribute('aria-disabled', String(['starting', 'running', 'checking', 'checkingEdition'].includes(next)));
-  if (status.textContent !== message) status.textContent = message;
+  motionText(status,message);
   status.parentElement.toggleAttribute('data-error', next === 'failed' || next === 'reconnect');
   localLink.hidden = !showLocal || isLocal;
 }
@@ -76,6 +78,8 @@ function withProgress(report, message) {
 function applyReport(report, submitted) {
   const active = report.state === 'queued' || report.state === 'running';
   if (active) {
+    const total=Number.isSafeInteger(report.target)&&report.target>0?report.target:50;
+    if(Number.isSafeInteger(report.completed)&&report.completed>0){button.dataset.motionProgress='true';button.style.setProperty('--motion-progress',String(Math.min(1,report.completed/total)))}
     remember({base_edition: report.base_edition || edition, job_id: report.job_id,
       ...(report.source === 'scheduled' && report.slot ? {source:'scheduled',slot:report.slot} : {})});
     const phases = {

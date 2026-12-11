@@ -782,7 +782,7 @@ export async function prepareBilibili(data,ctx) {
       if(!await mutate(ctx,async()=>{
         const isTextarea=await page.evaluate(selector=>document.querySelector(selector)?.tagName==='TEXTAREA',BILIBILI_SELECTORS.editor);
         if(isTextarea)await page.fill(BILIBILI_SELECTORS.editor,input.text);
-        else {await page.focus(BILIBILI_SELECTORS.editor);await page.keyboard.paste({text:input.text});}
+        else {await page.focus(BILIBILI_SELECTORS.editor);await page.keyboard.insertText(input.text);}
       },['text'],s=>s.text===input.text,{key:'body',expected:{text:input.text},complete:{body_done:true}}))return editing();
       draft.bilibili.body_done=true;await checkpoint(ctx);
     }

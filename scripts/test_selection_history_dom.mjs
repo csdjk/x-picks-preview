@@ -48,7 +48,7 @@ test('actual DOM shows literal original text and copies its unmodified string', 
   assert.equal(container.hidden,true);
 });
 test('history DOM renders published batch immediately while local connection is pending',async t=>{
-  dom(t,'<html><body><button id="open"></button><section id="panel" hidden><button id="close"></button><a id="latest"></a><div id="list"></div><p id="status"></p><button data-history-retry></button></section></body></html>');
+  dom(t,'<html><body><button id="open"></button><section id="panel" hidden><header class="batch-history-heading"><h2>选题历史</h2><button id="close"></button></header><a id="latest"></a><div id="list"></div><p id="status"></p><button data-history-retry></button></section></body></html>');
   let resolveLocal;
   const waiting=new Promise(resolve=>{resolveLocal=resolve});
   const byId=id=>document.getElementById(id);

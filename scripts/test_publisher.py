@@ -1293,11 +1293,13 @@ class PlatformCopyTest(unittest.TestCase):
         self.assertIn("开源项目", result["xhs"]["tags"])
         self.assertEqual(result, validate_copy(result, ["x", "xhs"]))
 
-    def test_editorial_xiaohongshu_copy_is_preserved(self):
+    def test_editorial_xiaohongshu_body_and_title_are_preserved_while_default_tags_enriched(self):
         entry = copy.deepcopy(ENTRY)
         entry["xhs"] = copy.deepcopy(COPY["xhs"])
         result = default_copy(entry)
-        self.assertEqual(result["xhs"], COPY["xhs"])
+        self.assertEqual(result["xhs"]["title"], COPY["xhs"]["title"])
+        self.assertEqual(result["xhs"]["body"], COPY["xhs"]["body"])
+        self.assertTrue(set(COPY["xhs"]["tags"]) <= set(result["xhs"]["tags"]))
         result["xhs"]["tags"].append("不应影响源稿")
         self.assertEqual(entry["xhs"]["tags"], COPY["xhs"]["tags"])
 
@@ -1406,7 +1408,8 @@ class PlatformCopyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_video_copy({"title": "标题", "body": "正文", "tags": []}, "bilibili")
         entry["xhs"]["tags"] = []
-        self.assertEqual(default_copy(entry, ("bilibili",))["bilibili"]["tags"], ["游戏开发"])
+        self.assertIn("游戏开发", default_copy(entry, ("bilibili",))["bilibili"]["tags"])
+        self.assertIn("开源项目", default_copy(entry, ("bilibili",))["bilibili"]["tags"])
         for platform in PLATFORM_ORDER[2:]:
             with self.assertRaises(ValueError):
                 validate_video_copy({"title": "符合规范的作品标题", "body": "正文", "tags": ["𝔄" * 11]}, platform)

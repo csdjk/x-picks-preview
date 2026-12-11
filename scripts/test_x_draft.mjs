@@ -62,7 +62,7 @@ function installBrowser(t) {
             mediaSignature: this.video ? JSON.stringify(['mock.mp4']) : null };
         }
       };
-      page.keyboard = { async paste({text}) { page.body = options.afterPaste?.(text) ?? text; } };
+      page.keyboard = { async insertText(text) { page.body = options.afterPaste?.(text) ?? text; } };
       space.pages.push(page);
       return page;
     }
@@ -443,7 +443,7 @@ function adapterHarness(overrides = {}) {
       this.href = 'https://x.com/home';
     }
   };
-  page.keyboard = {paste: async ({text}) => { page.pastes++; page.body = text; }};
+  page.keyboard = {insertText:async(text) => { page.pastes++; page.body = text; }};
   Object.assign(page, overrides);
   const saveDraft = async () => { events.push(draft.submission_started ? 'saved-started' : 'saved'); };
   const context = {page, draft, saveDraft};

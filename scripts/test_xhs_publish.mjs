@@ -22,7 +22,7 @@ class FakePage {
     };
     this.actions = [];
     this.keyboard = {
-      paste: async ({text}) => { this.actions.push('paste'); this.state.text = text.trim(); },
+      insertText:async(text) => { this.actions.push('paste'); this.state.text = text.trim(); },
       type: async text => { this.actions.push('type'); this.state.text += text; },
       press: async () => {},
     };

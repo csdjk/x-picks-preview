@@ -62,6 +62,8 @@ def post(handler):
             result = service.begin_note(payload["job_id"], payload["revision"])
         elif action == "finish_note" and keys == {"action", "job_id", "revision", "outcome"}:
             result = service.finish_note(payload["job_id"], payload["revision"], payload["outcome"])
+        elif action == "stage_review" and keys == {"action", "references", "staged"}:
+            result = service.stage_review(payload["references"], payload["staged"])
         elif action == "save" and keys == {"action", "id", "revision", "draft"}:
             result = service.save(payload["id"], payload["revision"], payload["draft"])
         elif action == "enqueue" and keys == {"action", "id", "revision", "draft", "account_id"}:

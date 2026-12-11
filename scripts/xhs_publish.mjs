@@ -376,7 +376,7 @@ export async function prepareXhs(data, ctx) {
     if (!draft.xhs.body_done) {
       if (state.text) return editing();
       await page.focus(XHS_SELECTORS.editor);
-      await page.keyboard.paste({text: input.text});
+      await page.keyboard.insertText(input.text);
       state = await inspectXhs(page);
       if (state.text !== input.text) return answer('error', '小红书正文未完整填入，请查看草稿。');
       draft.xhs.body_done = true; await checkpoint(ctx, state);

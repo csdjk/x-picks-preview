@@ -325,6 +325,7 @@ class ResearchToolsTests(unittest.TestCase):
 
             with patch.object(r, "WORKSPACE", workspace), patch.object(r, "SKILL", skill), \
                  patch("selection_python.research_python", return_value=Path(sys.executable)), \
+                 patch("host_research.acquire_host_evidence"), \
                  patch.object(r, "run_codex", side_effect=deliver):
                 r.research(work, job, {("event", "old-work")}, {})
             brief = prompts[0]

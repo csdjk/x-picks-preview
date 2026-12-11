@@ -86,7 +86,10 @@ class PlatformBatchTests(unittest.TestCase):
         self.assertEqual(document["version"], 7)
         self.assertEqual(entry["url"], REPOSITORY)
         self.assertTrue(entry["body"].endswith("\n\n" + REPOSITORY))
-        self.assertEqual(entry["xhs"], XHS)
+        self.assertEqual(entry["xhs"]["title"], XHS["title"])
+        self.assertEqual(entry["xhs"]["body"], XHS["body"])
+        self.assertIn("开源项目", entry["xhs"]["tags"])
+        self.assertIn("AI", entry["xhs"]["tags"])
         self.assertNotEqual(entry["xhs"]["body"], entry["body"])
         self.assertEqual(entry["sources"][0]["url"], REPOSITORY)
         self.assertIn(WORK, [source["url"] for source in entry["sources"]])
@@ -190,7 +193,9 @@ class PlatformBatchTests(unittest.TestCase):
             source["xhs"] = {**XHS, "title": "这几根手指，省了好多操作！"}
             rebuilt = self.build(source, {"hand-demo": previous})[0]["items"][0]
             self.assertEqual(rebuilt["showcase"], original["showcase"])
-            self.assertEqual(rebuilt["xhs"], source["xhs"])
+            self.assertEqual(rebuilt["xhs"]["title"], source["xhs"]["title"])
+            self.assertEqual(rebuilt["xhs"]["body"], source["xhs"]["body"])
+            self.assertEqual(rebuilt["xhs"]["tags"], original["xhs"]["tags"])
             self.assertIs(rebuilt["media"]["ai_generated"], False)
             self.assertEqual(previous, untouched)
 

@@ -23,6 +23,7 @@ async function harness(t) {
   });
   const source = (await readFile(new URL('../site/publisher.js', import.meta.url), 'utf8'))
     .replace(/from '\.\/publication-history\.js\?v=\d+'/, 'from ' + JSON.stringify(historyURL))
+    .replace(/from '\.\/floating-window\.js\?v=\d+'/g, 'from ' + JSON.stringify(new URL('../site/floating-window.js', import.meta.url).href))
     + '\nexport {makeModel, selectedWork, platformReport, workspaceNotice, active, applyReport, draw, submit, platformAction, beginSelection, choosePlatforms, firstTab, changeCopy, invalidCopy, synchronizeField};\n';
   const publisher = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
   return {history, publisher};
@@ -363,4 +364,52 @@ test('compact publication label counts distinct targeted and recorded platforms'
   assert.equal(p.publicationSummaryLabel({publish_targets:['x']},{x:{state:'published'}}),'已发送 · 1/1');
   assert.equal(p.publicationSummaryLabel({manual:true}), '手动标记已发');
   assert.equal(p.publicationSummaryLabel(null),'发布');
+});
+
+
+test('floating publisher geometry preserves opposite edges, minimum sizes and viewport bounds',async t=>{
+  const {publisher:p}=await harness(t);
+  const v={width:1440,height:900},rect={x:220,y:120,width:900,height:640};
+  const bounded=p.constrainPublisherRect({x:-100,y:2000,width:3000,height:2000},v);
+  assert.deepEqual(bounded,{x:8,y:8,width:1424,height:884});
+  assert.deepEqual(p.resizePublisherRect(rect,'move',-500,2000,v),{...rect,x:8,y:252});
+  for(const direction of ['n','s','e','w','ne','nw','se','sw']){
+    const next=p.resizePublisherRect(rect,direction,70,50,v);
+    assert(next.x>=8&&next.y>=8&&next.x+next.width<=1432&&next.y+next.height<=892);
+    assert.equal(next.x+(direction.includes('w')?next.width:0),direction.includes('w')?rect.x+rect.width:rect.x);
+    assert.equal(next.y+(direction.includes('n')?next.height:0),direction.includes('n')?rect.y+rect.height:rect.y);
+    assert.equal(next.width,rect.width+(direction.includes('e')?70:direction.includes('w')?-70:0));
+    assert.equal(next.height,rect.height+(direction.includes('s')?50:direction.includes('n')?-50:0));
+  }
+  const minimum=p.resizePublisherRect(rect,'se',-3000,-3000,v);
+  assert.equal(minimum.width,340);assert.equal(minimum.height,320);
+  assert.deepEqual(p.constrainPublisherRect(rect,{width:320,height:260}),{x:8,y:8,width:304,height:244});
+  const zoom={x:90,y:65,width:500,height:360};
+  const fit=p.constrainPublisherRect(rect,zoom);
+  assert(fit.x>=98&&fit.y>=73&&fit.x+fit.width<=582&&fit.y+fit.height<=417);
+  const initial=p.defaultPublisherRect(v);assert(initial.width<=920&&initial.height<=700);
+});
+
+
+test('topic recommendations cover real names and protect edited and locked defaults', async t => {
+  const {publisher:p} = await harness(t);
+  const entry={id:'topic-tags-test',scope:'game',title:'GPT 制作 GTA 游戏',topic:'AI编程与游戏开发',body:'GPT 制作 GTA 风格开放世界游戏'};
+  const sample={title:'GPT 与 GTA',body:entry.body,tags:['明星','gpt','AI']};
+  const tags=p.recommendedTags(entry,sample,'bilibili');
+  for(const tag of ['AI','游戏','GPT','GTA'])assert.ok(tags.includes(tag),tag);
+  assert.ok(!tags.includes('明星'));
+  assert.ok(!tags.includes('Unity'));
+  const model=p.makeModel(entry,'topic-test');
+  const copy={x:{body:'GPT 开发游戏\n\n#GPT #游戏'},xhs:structuredClone(sample),bilibili:structuredClone(sample)};
+  p.applyReport(model,{copy,job:null,available_platforms:['x','xhs','bilibili']});
+  assert.equal(model.copy.x.body,'GPT 开发游戏');
+  assert.ok(model.copy.xhs.tags.includes('GTA'));
+  model.copy.xhs.tags=['我自定义'];
+  model.edited=true;
+  p.applyReport(model,{copy,job:null});
+  assert.deepEqual(model.copy.xhs.tags,['我自定义']);
+  const locked=p.makeModel({...entry,id:'locked-topic'},'topic-test');
+  const job={id:'topic-job',event:'locked-topic',edition:'topic-test',state:'ready',platforms:{xhs:{state:'ready'}}};
+  p.applyReport(locked,{copy,job});
+  assert.deepEqual(locked.copy.xhs.tags,sample.tags);
 });

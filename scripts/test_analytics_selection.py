@@ -127,6 +127,8 @@ class AnalyticsSelectionTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch("analytics_service.selection_context", return_value=copy.deepcopy(self.context)))
             stack.enter_context(patch("selection_python.research_python", return_value=Path(sys.executable)))
+            # The analytics fixture must not start the real host browser collector.
+            stack.enter_context(patch("host_research.acquire_host_evidence", return_value=None))
             stack.enter_context(patch.object(regenerate, "WORKSPACE", workspace))
             stack.enter_context(patch.object(regenerate, "SKILL", skill))
             stack.enter_context(patch("regenerate.shutil.which", return_value=None))

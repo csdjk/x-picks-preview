@@ -47,6 +47,43 @@ class CommentServiceTests(unittest.TestCase):
         item = item or self.add()
         return self.service.enqueue(item["id"],item["revision"],item["draft"],item["account"]["account_id"])
 
+    def test_bulk_review_staging_is_atomic_and_never_creates_send_jobs(self):
+        rows = [self.add(str(123456700 + i)) for i in range(100)]
+        refs = [{"id": row["id"], "revision": row["revision"]} for row in rows]
+        result = self.service.stage_review(refs, True)
+        self.assertEqual(result["review_count"], 100)
+        self.assertEqual(self.service.status()["counts_by_platform"]["x"]["pending"], 100)
+        self.assertEqual(self.service.status()["counts_by_platform"]["x"]["queued"], 0)
+        self.assertEqual(self.launches, [])
+        with self.service.transaction() as db:
+            self.assertEqual(self.service.rows(db, "jobs"), [])
+        self.assertTrue(all(row["review_staged"] for row in self.service.items("pending", "x")["items"]))
+        self.assertEqual(self.service.stage_review(refs, True)["review_count"], 100)
+        wrong = [refs[0], {**refs[1], "revision": 999}]
+        with self.assertRaises(RuntimeError):
+            self.service.stage_review(wrong, False)
+        self.assertEqual(self.service.status()["review_count"], 100)
+        self.assertEqual(self.service.stage_review(refs[:2], False)["review_count"], 98)
+        self.assertEqual(self.service.item(refs[0]["id"])["draft"], rows[0]["draft"])
+        with self.assertRaises(ValueError):
+            self.service.stage_review([refs[0], refs[0]], True)
+        self.assertEqual(self.launches, [])
+
+    def test_collection_funnel_exposes_only_measured_counts(self):
+        stats = {"collected": 17, "eligible": 14, "included": 14, "drafted": 4,
+                 "filtered": {"promotion": 1, "instruction_in_source": 1, "unreviewed_portrait": 1},
+                 "rejected": {}, "private_text": "not exposed"}
+        task = self.service.collect()["collection"]
+        self.service.claim_collection(task["id"])
+        self.service.import_drafts({"accounts": {"x": self.owner}, "items": [self.candidate()],
+                                   "stats": stats}, collection_id=task["id"])
+        actual = self.service.status()["collection"]
+        self.assertEqual(actual["stats"]["collected"], 17)
+        self.assertEqual(actual["stats"]["eligible"], 14)
+        self.assertEqual(actual["stats"]["drafted"], 4)
+        self.assertEqual(actual["count"], 1)
+        self.assertNotIn("private_text", actual["stats"])
+
     def preparing(self):
         value = self.enqueue()
         with self.service.transaction() as db:

@@ -47,7 +47,7 @@ class PreviewSite:
         stage = Path(tempfile.mkdtemp(prefix="edition-", dir=self.root))
         try:
             batch = validate_archive(archive, stage)
-            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "x-import.js", "publication-history.js", "selection-history.js", "generation-prompt.js", "analytics.js", "analytics.css", "comments.js", "comments.css", "x-text.js"):
+            for asset in ("index.html", "style.css", "app.js", "feedback.js", "regenerate.js", "publisher.js", "x-import.js", "publication-history.js", "selection-history.js", "generation-prompt.js", "analytics.js", "analytics.css", "comments.js", "comments.css", "x-text.js", "floating-window.js", "favorites.js"):
                 shutil.copyfile(PROJECT / "site" / asset, stage / asset)
             embed_media_sizes(stage, validate_manifest(batch))
             # Media names contain their SHA-256, so editions can safely share them.
@@ -83,10 +83,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
     def _api(self):
         path = urlsplit(self.path).path
         return (path in {"/api/x-import", "/api/regenerate", "/api/publish", "/api/publish/history",
-                        "/api/selection/history", "/api/selection/batch",
+                        "/api/selection/history", "/api/selection/batch", "/api/favorites",
                         "/api/analytics", "/api/analytics/status", "/api/analytics/reports", "/api/analytics/report",
                         "/api/comments", "/api/comments/status", "/api/comments/items"}
-                or path.startswith(("/api/publish/media/", "/api/selection/media/", "/api/x-import/media/")))
+                or path.startswith(("/api/publish/media/", "/api/selection/media/", "/api/x-import/media/", "/api/favorites/media/")))
 
     def _authorize(self, write=False):
         # Check Host as well as Origin before touching the local worker.
@@ -151,6 +151,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
                 from analytics_api import get
                 get(self)
                 return
+            if path == "/api/favorites" or path.startswith("/api/favorites/media/"):
+                from favorites_api import get
+                get(self)
+                return
             if path == "/api/selection/history":
                 self._selection_history_get()
                 return
@@ -197,6 +201,13 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if path.startswith("/api/analytics"):
             from analytics_api import post
             post(self)
+            return
+        if path == "/api/favorites":
+            from favorites_api import post
+            post(self)
+            return
+        if path.startswith("/api/favorites/media/"):
+            self._json(405, {"message": "收藏素材只供读取。"})
             return
         if path.startswith("/api/selection/"):
             self._json(405, {"message": "选题历史只供查看。"})
@@ -250,6 +261,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             return
         if urlsplit(self.path).path.startswith(("/api/selection/media/", "/api/x-import/media/")):
             self._selection_media_get(head_only=True)
+            return
+        if urlsplit(self.path).path.startswith("/api/favorites/media/"):
+            from favorites_api import get
+            get(self, head_only=True)
             return
         if urlsplit(self.path).path.startswith("/api/publish/media/"):
             self._publish_media_get(head_only=True)
@@ -515,6 +530,8 @@ def main():
             with ThreadingHTTPServer(("127.0.0.1", args.port), PreviewHandler) as server:
                 server.preview_site = site
                 server.selection_history = history
+                from favorites import Favorites
+                server.favorites = Favorites(PROJECT.parent / "Temp")
                 server.regenerator = Regenerator(PROJECT.parent / "Temp" / "x-picks-regeneration", site.activate)
                 server.publisher = Publisher(PROJECT.parent / "Temp" / "x-picks-publications")
                 print(f"{batch['date']} · {len(batch['items'])} 条 · {archive.name}", flush=True)

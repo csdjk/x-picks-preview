@@ -207,7 +207,7 @@ export async function prepareX(data, { page, draft, saveDraft, legacyResume = fa
     if (!plainText(current.text || '')) {
       stage = '填写正文';
       await page.focus(editorSelector);
-      await page.keyboard.paste({text: data.text});
+      await page.keyboard.insertText(data.text);
       current = await inspect();
     }
     if (current.token !== draft.token || plainText(current.text || '') !== expected) {

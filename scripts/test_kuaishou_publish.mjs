@@ -24,7 +24,7 @@ class Page {
       submitEnabled: true, settingsSafe: true, errors: [], uploadAvailable: true, receipt: null, ...extra};
     this.actions = [];
     this.keyboard = {
-      paste: async ({text}) => {this.actions.push('paste'); this.state.text = text;if(this.afterPaste)this.afterPaste();},
+      insertText:async(text) => {this.actions.push('paste'); this.state.text = text;if(this.afterPaste)this.afterPaste();},
       press: async key => {if (key === 'Enter') this.state.text += '\n';},
       type: async text => {this.actions.push('type'); this.state.text += text;},
     };
@@ -546,7 +546,7 @@ test('native date reset is explained and user clearing it permits the same resum
 test('native async paste is observed before strict verification without a second paste', async () => {
   const {ctx}=context();
   let deferred='';
-  ctx.page.keyboard.paste=async ({text})=>{ctx.page.actions.push('paste');deferred=text;};
+  ctx.page.keyboard.insertText=async(text)=>{ctx.page.actions.push('paste');deferred=text;};
   ctx.page.onWait=async args=>{
     if(args?.waitFor?.kind==='field'&&args.waitFor.field==='text') {
       assert.equal(ctx.draft[config.key].operation_pending,'body');
@@ -712,7 +712,7 @@ test('a native cover that never stabilizes cannot pass just because its last ima
 
 test('explicit completed-paste clipboard warning is reconciled in the same attempt without another paste', async () => {
   const {ctx}=context();let deferred='';
-  ctx.page.keyboard.paste=async ({text})=>{
+  ctx.page.keyboard.insertText=async(text)=>{
     ctx.page.actions.push('paste');deferred=text;
     throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');
   };
@@ -728,7 +728,7 @@ test('explicit completed-paste clipboard warning is reconciled in the same attem
 test('completed-paste warning still preserves any unrelated user edit instead of accepting it', async () => {
   for(const edit of [{settingsSignature:'private'},{coverSignature:'["blob:user-cover"]'},{text:'different text'}]) {
     const {ctx}=context();
-    ctx.page.keyboard.paste=async ({text})=>{
+    ctx.page.keyboard.insertText=async(text)=>{
       ctx.page.actions.push('paste');ctx.page.state.text=text;Object.assign(ctx.page.state,edit);
       throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');
     };
@@ -741,7 +741,7 @@ test('completed-paste warning still preserves any unrelated user edit instead of
 
 test('an unknown paste error is not inferred to be a successful paste', async () => {
   const {ctx}=context();
-  ctx.page.keyboard.paste=async ({text})=>{
+  ctx.page.keyboard.insertText=async(text)=>{
     ctx.page.actions.push('paste');ctx.page.state.text=text;
     throw new Error('Clipboard service unavailable');
   };

@@ -1,3 +1,4 @@
+import {mountFloatingWindow, defaultWindowRect} from './floating-window.js?v=2';
 const localHost = host => /^(127\.0\.0\.1|localhost|\[::1\])$/.test(host);
 const states = {ready: '已生成', queued: '等待中', running: '生成中', failed: '未完成', cancelled: '已取消', completed: '已完成'};
 const sourceNames = {scheduled: '定时', manual: '手动', imported: '历史'};
@@ -84,6 +85,12 @@ export function historicalBatch(batch, record, removed = []) {
 }
 export function mountBatchHistory({button, panel, list, status, latest, close, select, inform,
     href = () => location.href, fetcher = (...args) => fetch(...args)}) {
+  const min={width:280,height:220};
+  const float=mountFloatingWindow(panel,button,{
+    heading:panel.querySelector('.batch-history-heading'),closeButton:close,
+    storageKey:'x-picks-history-window-v1',min,
+    defaultRect:v=>defaultWindowRect(v,{width:420,height:600,placement:'right',min})
+  });
   let data = {version:1, entries:[]};
   let current = '';
   let currentEdition = '';
@@ -99,16 +106,16 @@ export function mountBatchHistory({button, panel, list, status, latest, close, s
     return normalizeHistory(await response.json(), context);
   };
   function setOpen(open, restoreFocus = false) {
-    panel.hidden = !open;
-    button.setAttribute('aria-expanded', String(open));
     if (open) {
-      panel.querySelector('a[aria-current=true], a, button')?.focus({preventScroll:true});
+      float.show(false);
+      (list.querySelector('a[aria-current=true]')||list.querySelector('a')||panel)?.focus({preventScroll:true});
       refresh();
-    } else if (restoreFocus) button.focus({preventScroll:true});
+    } else float.close(restoreFocus);
   }
   function draw() {
     const focused = list.contains(document.activeElement) ? document.activeElement.closest('[data-batch]')?.dataset.batch : '';
-    const scroll = panel.scrollTop;
+    const scroll = list.scrollTop;
+    const expanded = new Set([...list.querySelectorAll('details[open]')].map(row=>row.dataset.batch));
     const fragment = document.createDocumentFragment();
     let previousDay = '';
     for (const entry of data.entries) {
@@ -132,6 +139,7 @@ export function mountBatchHistory({button, panel, list, status, latest, close, s
           if (await select(entry.id)) setOpen(false, !panel.hidden);
         });
       } else {
+        row.open=expanded.has(entry.id);
         content = document.createElement('summary');
         row.append(content);
         const message = document.createElement('p');
@@ -158,7 +166,7 @@ export function mountBatchHistory({button, panel, list, status, latest, close, s
       const row = [...list.querySelectorAll('[data-batch]')].find(node => node.dataset.batch === focused);
       (row?.querySelector('summary') || row)?.focus({preventScroll:true});
     }
-    panel.scrollTop = scroll;
+    list.scrollTop = scroll;
     if (!data.entries.length && !request) status.textContent = '最近 5 天还没有选题记录。';
     latest.hidden = !current;
     latest.href = historyURL('', href());
@@ -201,16 +209,11 @@ export function mountBatchHistory({button, panel, list, status, latest, close, s
     event.preventDefault();
     if (await select('')) setOpen(false,!panel.hidden);
   });
-  const outside = event => {
-    if (!panel.hidden && !panel.contains(event.target) && !button.contains(event.target)) setOpen(false);
-  };
-  document.addEventListener('pointerdown', outside);
-  document.addEventListener('click', outside);
   document.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || document.fullscreenElement) return;
     const dialog = event.target?.closest?.('[role="dialog"]');
     if (dialog && dialog !== panel) return;
-    if (event.key === 'Escape' && !panel.hidden) { event.preventDefault(); setOpen(false,true); }
+    if (event.key === 'Escape' && !panel.hidden && float.isFront()) { event.preventDefault(); setOpen(false,true); }
   });
   return {
     async find(id) {

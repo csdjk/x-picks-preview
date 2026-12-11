@@ -1,3 +1,5 @@
+import {motionEnter,motionText,motionPulse,syncTabMotion} from './floating-window.js?v=2';
+import {mountFloatingWindow} from './floating-window.js?v=2';
 import {publicationFor, ingestPublicationReport, subscribePublications, safePublicationURL} from './publication-history.js?v=2';
 
 const localHost = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
@@ -28,7 +30,6 @@ const stateNames = {queued: '等待中', preparing: '准备素材', ready: '草�
   published: '已发布', login: '需要登录', user_editing: '草稿待处理', blocked: '等待继续', error: '未完成',
   uncertain: '需要核对', cancelled: '已取消'};
 const models = new Map();
-const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 let preferences = ['x', 'xhs'];
 let syncPreference = true;
 let stored = {};
@@ -75,12 +76,107 @@ export function withoutSourceLinks(text, entry) {
   return protect ? result.replace(marker, () => literal) : result;
 }
 
+
+// X topic policy mirrors the host. Do not touch source prompts or code.
+const xTagPattern = /(?<![A-Za-z0-9_/#＃])[#＃]([\p{L}\p{N}_-]+)/gu;
+const xDirective = /^(?:include|define|ifdef|ifndef|endif|pragma|if|else|elif|region|endregion|error|warning|version|extension|line|undef)$/i;
+const xHex = /^(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+export function withoutXHashtags(text, entry) {
+  if(typeof text!=='string')return text;
+  const literal=entry?.generation_prompt?.text, marker='\u0000verified-x-literal\u0000';
+  const protect=typeof literal==='string'&&literal.length&&text.includes(literal)&&!text.includes(marker);
+  const checked=protect?text.replace(literal,()=>marker):text;
+  let changed=false,fence=false;
+  function isTopic(token) {
+    const match=token.match(/^[#＃]([\p{L}\p{N}_-]+)$/u);
+    return Boolean(match&&/\p{L}/u.test(match[1])&&!xDirective.test(match[1])&&!xHex.test(match[1]));
+  }
+  const lines=checked.split('\n').flatMap(line=>{
+    if(/^\s*\x60{3,}/.test(line)){fence=!fence;return [line]}
+    if(fence)return [line];
+    const tokens=line.trim().split(/\s+/);
+    if(tokens.length&&tokens.every(isTopic)){changed=true;return []}
+    return [line.split(/(\x60[^\x60\n]*\x60|https?:\/\/\S+|\u0000verified-x-literal\u0000)/g).map((part,i)=>i%2?part:part.replace(xTagPattern,(all,word)=>{
+      if(!isTopic(all))return all;changed=true;return word
+    })).join('')];
+  });
+  if(!changed)return text;
+  const result=lines.join('\n').replace(/\n{3,}/g,'\n\n').trim();
+  return protect?result.replace(marker,()=>literal):result;
+}
+function cleanBody(text,entry,platform) {
+  const body=withoutSourceLinks(text,entry);
+  return platform==='x'?withoutXHashtags(body,entry):body;
+}
+
 const fallbackLimits = {
   x: {body:2500}, xhs:{title:20,body:1000,tags:5}, douyin:{title:30,body:1000,tags:5},
   kuaishou:{title:30,body:500,tags:5,body_includes_title:true},
   bilibili:{title:80,body:2000,tags:10,min_tags:1,body_excludes_tags:true},
   channels:{title:16,body:1000,tags:5,min_title:6,title_alphanumeric:true}
 };
+// BEGIN GENERATED TOPIC VOCABULARY
+const topicPolicy = {"rules":[["ChatGPT","(?<![a-z0-9])chatgpt(?![a-z0-9])"],["GPT","(?<![a-z0-9])(?:chatgpt|gpt)(?=$|[^a-z0-9]|[0-9])"],["GTA","(?<![a-z0-9])gta(?:[ -]?[456]|[ -]?[ivx]+)?(?![a-z0-9])|侠盗猎车手"],["Claude","(?<![a-z0-9])claude(?![a-z0-9])"],["Gemini","(?<![a-z0-9])gemini(?![a-z0-9])"],["Codex","(?<![a-z0-9])codex(?![a-z0-9])"],["Copilot","(?<![a-z0-9])copilot(?![a-z0-9])"],["OpenAI","(?<![a-z0-9])openai(?![a-z0-9])"],["NanoBanana","nano\\s*banana"],["Sora","(?<![a-z0-9])sora(?![a-z0-9])"],["DeepSeek","(?<![a-z0-9])deepseek(?![a-z0-9])|深度求索"],["Qwen","(?<![a-z0-9])qwen(?![a-z0-9])|通义千问"],["Midjourney","(?<![a-z0-9])midjourney(?![a-z0-9])"],["StableDiffusion","stable[ -]?diffusion|(?<![a-z0-9])sdxl(?![a-z0-9])"],["ComfyUI","(?<![a-z0-9])comfyui(?![a-z0-9])"],["Unity","(?<![a-z0-9])unity(?![a-z0-9])"],["UnrealEngine","unreal\\s*engine|(?<![a-z0-9])ue[45](?![a-z0-9])|虚幻引擎"],["Godot","(?<![a-z0-9])godot(?![a-z0-9])"],["Threejs","(?<![a-z0-9])three[. ]?js(?![a-z0-9])"],["Blender","(?<![a-z0-9])blender(?![a-z0-9])"],["Steam","(?<![a-z0-9])steam(?![a-z0-9])"],["Minecraft","(?<![a-z0-9])minecraft(?![a-z0-9])|我的世界"],["原神","原神|genshin\\s*impact"],["Roblox","(?<![a-z0-9])roblox(?![a-z0-9])"],["AI编程","ai\\s*编程|ai\\s*coding|vibe\\s*coding|氛围编程|ai\\s*写代码|ai\\s*开发|智能编程"],["AI绘画","ai\\s*(?:绘画|生图|生成图片|艺术|插画)|文生图|图生图|text.to.image"],["AI视频","ai\\s*(?:视频|生成视频)|文生视频|图生视频|text.to.video|image.to.video"],["大模型","大模型|语言模型|(?<![a-z0-9])llm[s]?(?![a-z0-9])|large language model"],["智能体","智能体|(?<![a-z0-9])ai\\s*agents?(?![a-z0-9])|agentic"],["代码可视化","代码可视化|代码结构图|code\\s*visualization"],["OCR","(?<![a-z0-9])ocr(?:ia)?(?![a-z0-9])|文字识别|文档识别"],["图像生成","图像生成|生成图像|图像风格|图像模型|image generation"],["视频生成","视频生成|生成视频|视频模型|video generation"],["三维重建","三维重建|3d\\s*重建|3d reconstruction|视觉重建|视频重建"],["科研可视化","科研可视化|科学研究.{0,8}可视化|数据可视化|scientific visualization"],["游戏开发","游戏开发|游戏引擎|game\\s*dev|game\\s*engine|游戏原型|游戏制作"],["独立游戏","独立游戏|(?<![a-z0-9])indie\\s*games?(?![a-z0-9])"],["游戏设计","游戏设计|关卡设计|game\\s*design|level\\s*design"],["游戏美术","游戏美术|游戏场景|game\\s*art|game\\s*environment"],["开放世界","开放世界|open.world"],["Shader","(?<![a-z0-9])shaders?(?![a-z0-9])|着色器|材质渲染"],["实时渲染","实时渲染|图形渲染|real.time render|ray tracing|光线追踪"],["游戏特效","游戏特效|粒子特效|(?<![a-z0-9])vfx(?![a-z0-9])"],["3D建模","3d\\s*(?:建模|模型|资产)|三维建模|3d\\s*model|3d\\s*asset"],["程序化生成","程序化生成|procedural generation|(?<![a-z0-9])pcg(?![a-z0-9])"],["像素艺术","像素艺术|像素风|pixel\\s*art"],["UI设计","ui\\s*(?:设计|界面|动效)|用户界面|ui\\s*design|ux\\s*design"],["动效设计","交互动效|动效设计|微交互|motion design|micro.interaction"],["效率工具","效率工具|自动化工具|办公自动化|productivity\\s*tool"],["开源项目","开源|open.source"]],"ai":["AI绘画","AI编程","AI视频","ChatGPT","Claude","Codex","ComfyUI","Copilot","DeepSeek","GPT","Gemini","Midjourney","NanoBanana","OpenAI","Qwen","Sora","StableDiffusion","大模型","智能体"],"games":["GTA","Godot","Minecraft","Roblox","Steam","Unity","UnrealEngine","原神","开放世界","游戏开发","游戏特效","游戏美术","游戏设计","独立游戏"],"dev":["Godot","Shader","Threejs","Unity","UnrealEngine","实时渲染","游戏开发","游戏特效","游戏设计","程序化生成"],"generic":["AI","GitHub","人工智能","创作工具","开源项目","技术分享","游戏","游戏开发","游戏设计","独立游戏"]};
+// END GENERATED TOPIC VOCABULARY
+
+// The vocabulary is generated from scripts/platform_copy.py; parity is tested.
+// Only used for unedited defaults from an older local service.
+const topicRules=topicPolicy.rules.map(([name,pattern])=>[name,new RegExp(pattern,'iu')]);
+const topicFold=value=>value.normalize('NFKC').toLowerCase();
+const escapeTopicRE=value=>value.replace(/[.*+?^$(){}|[\]\\]/g,'\\$&');
+export function recommendedTags(entry,part,platform) {
+  if(platform==='x')return [];
+  const literal=entry?.generation_prompt?.text;
+  let text=[entry?.title,entry?.topic,entry?.body,part?.title,part?.body].filter(v=>typeof v==='string').join('\n');
+  if(typeof literal==='string'&&literal)text=text.split(literal).join('');
+  text=topicFold(text.replace(/https?:\/\/[^\s<>"']+/gi,''));
+  const found=topicRules.filter(([,pattern])=>pattern.test(text)).map(([name])=>name);
+  const detected=new Set(found);
+  const intersects=values=>values.some(v=>detected.has(v));
+  const ai=entry?.scope==='ai'||intersects(topicPolicy.ai)||/(?<![a-z0-9])ai(?![a-z0-9])|人工智能|机器学习/u.test(text);
+  const game=entry?.scope==='game'||intersects(topicPolicy.games)||/游戏|(?<![a-z0-9])games?(?![a-z0-9])/u.test(text);
+  const repo=Boolean(entry?.repository)||entry?.scope==='github'||detected.has('开源项目');
+  const dev=intersects(topicPolicy.dev)||(game&&repo)||/游戏开发|代码|编程|开发者|shader/u.test(text);
+  const candidates=[],seen=new Set();
+  function add(tag){
+    if(typeof tag!=='string'||tag.length>20||!/^[\p{L}\p{N}_-]{1,20}$/u.test(tag))return;
+    const key=topicFold(tag);
+    if(!seen.has(key)){candidates.push(tag);seen.add(key)}
+  }
+  if(ai)add('AI');
+  if(game)add('游戏');
+  for(const tag of found)if(tag!=='开源项目')add(tag);
+  if(game&&dev)add('游戏开发');
+  if(ai&&(dev||/代码模型|编程模型|代码生成|编程助手/u.test(text))&&/编程|写代码|coding|代码|开发游戏/u.test(text))add('AI编程');
+  if(ai&&detected.has('视频生成'))add('AI视频');
+  if(ai&&detected.has('图像生成'))add('AI绘画');
+  if(repo)add('开源项目');
+  const suggestions=[...(Array.isArray(part?.tags)?part.tags:[]),...(Array.isArray(entry?.xhs?.tags)?entry.xhs.tags:[])];
+  for(const raw of suggestions){
+    if(typeof raw!=='string')continue;
+    const tag=raw.normalize('NFKC').trim().replace(/^[#＃]+/,'');
+    if(!tag||seen.has(topicFold(tag)))continue;
+    if(topicPolicy.generic.includes(tag)){
+      if(tag==='人工智能'&&ai)add(tag);
+      else if(tag==='GitHub'&&repo)add(tag);
+    }else if(new RegExp('(?<![a-z0-9])'+escapeTopicRE(topicFold(tag))+'(?![a-z0-9])','u').test(text))add(tag);
+  }
+  if(repo)add('GitHub');
+  if(ai)add('人工智能');
+  if(!candidates.length&&platform==='bilibili')add('技术分享');
+  const limit=fallbackLimits[platform];
+  if(!limit)return [];
+  const body=part?.body||'', title=part?.title||'';
+  const prefix=platform==='kuaishou'&&body.split('\n')[0].trim()!==title.trim()?title+'\n\n':'';
+  const selected=[];
+  for(const tag of candidates){
+    if(selected.length>=limit.tags)break;
+    const suffix='\n\n'+[...selected,tag].map(t=>'#'+t).join(' ');
+    if(limit.body_excludes_tags||(prefix+body+suffix).length<=limit.body)selected.push(tag);
+  }
+  return selected;
+}
+
 function limitFor(model, platform) {
   return {...fallbackLimits[platform], ...model.limits?.[platform]};
 }
@@ -92,7 +188,7 @@ function cleanEditableCopy(model) {
   if (!model.copy) return;
   for (const key of platforms) {
     if (usablePart(model.copy[key], key) && editablePlatform(model, key)) {
-      model.copy[key].body = withoutSourceLinks(model.copy[key].body, model.entry);
+      model.copy[key].body = cleanBody(model.copy[key].body, model.entry, key);
     }
   }
 }
@@ -125,7 +221,7 @@ function synchronizeField(model, source, field, value) {
     if (key === source || !usablePart(model.copy?.[key], key) || !editablePlatform(model, key)) continue;
     if (key === 'x' && field !== 'body') continue;
     const limit = limitFor(model, key);
-    if (field === 'body') model.copy[key].body = value;
+    if (field === 'body') model.copy[key].body = cleanBody(value, model.entry, key);
     else if (field === 'title') model.copy[key].title = fitSyncedTitle(value, limit);
     else if (field === 'tags') model.copy[key].tags = fitSyncedTags(value, limit);
   }
@@ -246,7 +342,13 @@ function applyReport(model, report, submitted = false) {
     if (!model.copy) model.copy = {};
     for (const key of platforms) {
       if (usablePart(report.copy[key], key) && (!model.edited || !usablePart(model.copy[key], key))) {
-        model.copy[key] = clone(report.copy[key]);
+        const part=clone(report.copy[key]);
+        const existing=report.job?.platforms?.[key]||model.job?.platforms?.[key]||
+          report.record?.platforms?.[key]||publicationFor(model.entry.id)?.platforms?.[key];
+        if(key!=='x'&&report.tag_policy!==1&&!existing&&!model.edited){
+          part.tags=recommendedTags(model.entry,part,key);
+        }
+        model.copy[key] = part;
       }
     }
   }
@@ -552,7 +654,7 @@ function buildPlatformEditors(panel) {
       input.dataset.copy = key + '-' + field; input.spellcheck = false;
       input.setAttribute('aria-label', name + (field === 'title' ? '标题' : field === 'body' ? '正文' : '话题，使用空格分隔'));
       if (field === 'title') input.placeholder = key === 'channels' ? '短标题' : '标题';
-      if (field === 'tags') input.placeholder = '#游戏开发 #AI';
+      if (field === 'tags') input.placeholder = '按内容推荐，可编辑话题';
       label.append(text, input); values[field] = input;
       if (field === 'title') {
         const count = document.createElement('span');
@@ -565,6 +667,20 @@ function buildPlatformEditors(panel) {
   }
   return fields;
 }
+
+// Existing exported geometry names are kept for callers/tests.
+export {constrainWindowRect as constrainPublisherRect, defaultWindowRect as defaultPublisherRect,
+  resizeWindowRect as resizePublisherRect} from './floating-window.js?v=2';
+function floatingPublisher(panel,opener,detail) {
+  return mountFloatingWindow(panel,opener,{
+    heading:panel.querySelector('.publish-heading'),
+    grip:panel.querySelector('.publish-drag-grip'),
+    resetButton:panel.querySelector('.publish-reset'),
+    closeButton:panel.querySelector('.publish-close'),
+    storageKey:'x-picks-publisher-window-v1',restoreParent:detail,handlePrefix:'publish-resize',
+    onRect:rect=>panel.classList.toggle('publish-window-wide',rect.width>=760)
+  });
+}
 export function mountPublisher(detail, entry, options) {
   const record = publicationFor(entry.id);
   const edition = options.history && record?.resume_edition || options.edition;
@@ -575,10 +691,15 @@ export function mountPublisher(detail, entry, options) {
     model.job = {id: jobId, event: entry.id, edition, state: 'ready', platforms: {}};
   }
   model.notify = options.inform;
-  const query = selector => detail.querySelector(selector);
-  const opener = query('.publish-open');
-  const label = query('.publish-open-label');
-  const panel = query('.publish-panel');
+  const opener = detail.querySelector('.publish-open');
+  const label = opener.querySelector('.publish-open-label');
+  const panel = detail.querySelector('.publish-panel');
+  const query = selector => panel.querySelector(selector);
+  const float = floatingPublisher(panel,opener,detail);
+  const title = entry.title || '当前选题';
+  setText(query('.publish-window-title'),title);
+  query('.publish-window-title').title=title;
+  panel.setAttribute('aria-label','发布管理：'+title);
   const notice = query('.publish-notice');
   const results = query('.publish-results');
   const historyNote = query('.publish-history-note');
@@ -620,7 +741,7 @@ export function mountPublisher(detail, entry, options) {
     for (const [key, report] of Object.entries(history?.platforms || {})) {
       if (platforms.includes(key) && !reports[key]) reports[key] = report;
     }
-    setText(label, publicationSummaryLabel(history, reports, busy, model.job));
+    motionText(label, publicationSummaryLabel(history, reports, busy, model.job));
     const historyMessage = [
       history?.manual && !history.has_success ? '手动标记已发送 · ' + receiptTime(history.manual_at) : '',
       receiptOnly ? '原选题内容未保存，已保留发送回执。' : '',
@@ -631,13 +752,13 @@ export function mountPublisher(detail, entry, options) {
       query(selector).hidden = receiptOnly;
     }
     opener.dataset.state = busy ? 'running' : model.job?.state || 'idle';
-    for (const target of detail.querySelectorAll('.publish-target')) {
+    for (const target of panel.querySelectorAll('.publish-target')) {
       const key = target.dataset.platform;
       target.checked = model.selected.includes(key);
       target.disabled = locked || !model.available.includes(key);
       target.closest('label').hidden = !model.available.includes(key) && !model.job?.platforms?.[key];
     }
-    for (const button of detail.querySelectorAll('.publish-tab')) {
+    for (const button of panel.querySelectorAll('.publish-tab')) {
       const key = button.dataset.platform;
       button.hidden = !model.selected.includes(key);
       button.setAttribute('aria-selected', String(tab === key));
@@ -652,7 +773,7 @@ export function mountPublisher(detail, entry, options) {
         node.disabled = locked || !usablePart(model.copy?.[key], key) || ['published', 'uncertain'].includes(platformReport(model, key)?.state);
       }
     }
-    for (const counter of detail.querySelectorAll('.publish-title-count')) {
+    for (const counter of panel.querySelectorAll('.publish-title-count')) {
       const key = counter.dataset.platform, length = (model.copy?.[key]?.title || '').length;
       const max = limitFor(model, key).title;
       setText(counter, length + (max ? '/' + max : ''));
@@ -678,12 +799,16 @@ export function mountPublisher(detail, entry, options) {
     cancel.hidden = !busy || !Object.values(model.job?.platforms || {}).some(report => platformBusy.has(report.state));
     cancel.disabled = model.pending || !model.job?.id;
     results.hidden = !Object.keys(reports).length;
+    query('.publish-empty-results').hidden = !results.hidden;
+    syncTabMotion(panel.querySelector('.publish-tabs'));
+    panel.classList.toggle('publish-window-receipts-only',receiptOnly);
     for (const [key, row] of Object.entries(rows)) {
       const report = reports[key];
       row.row.hidden = !report;
       if (!report) continue;
+      const changedState=row.row.dataset.state!==report.state;
       row.row.dataset.state = report.state;
-      setText(row.status, stateNames[report.state] || '待核对');
+      if(changedState){motionText(row.status,stateNames[report.state]||'待核对');if(report.state==='published')motionPulse(row.status)}else setText(row.status,stateNames[report.state]||'待核对');
       setText(row.message, report.message || '');
       row.message.hidden = !row.message.textContent;
       row.retry.hidden = receiptOnly || !actionableReports[key] || !report.can_retry || ['published', 'uncertain'].includes(report.state);
@@ -719,37 +844,24 @@ export function mountPublisher(detail, entry, options) {
     }
     draw(model);
   });
-  for (const tab of detail.querySelectorAll('.publish-tab')) {
+  for (const tab of panel.querySelectorAll('.publish-tab')) {
     const editor = query('[data-editor="' + tab.dataset.platform + '"]');
     tab.id = panel.id + '-tab-' + tab.dataset.platform;
     editor.id = panel.id + '-editor-' + tab.dataset.platform;
     tab.setAttribute('aria-controls', editor.id);
     editor.setAttribute('aria-labelledby', tab.id);
   }
-  let panelEffect;
-  function toggle(open) {
-    panelEffect?.cancel();
-    panel.hidden = !open;
-    opener.setAttribute('aria-expanded', String(open));
-    if (!open) { opener.focus({preventScroll: true}); opener.scrollIntoView({block:'nearest',inline:'nearest',behavior:reducedMotion.matches?'instant':'smooth'}); return; }
-    if (!reducedMotion.matches) {
-      const style = getComputedStyle(document.documentElement);
-      panelEffect = panel.animate([{opacity: .7, transform: 'translateY(-4px)'}, {opacity: 1, transform: 'none'}],
-        {duration: parseFloat(style.getPropertyValue('--motion-fast')) || 145,
-         easing: style.getPropertyValue('--ease-out').trim() || 'ease-out'});
-    }
-    // The detail pane is the only scrolling surface. Wait until the new
-    // panel participates in layout before positioning it.
-    panel.scrollIntoView({block:'start',inline:'nearest',behavior:reducedMotion.matches?'instant':'smooth'});
-    const history = publicationFor(model.entry.id);
-    if (options.history && history?.context_available === false) {
-      view.render();
-      return;
-    }
+  function toggle(open, focus=true) {
+    if (!open) { float.close(focus); return; }
+    if (float.open || !detail.isConnected) return;
+    float.show(focus);
+    syncTabMotion(panel.querySelector('.publish-tabs'));
+    const history=publicationFor(model.entry.id);
+    if (options.history && history?.context_available===false) { view.render(); return; }
     beginSelection(model);
     view.render();
     if (!model.requested || model.disconnected || model.recover || model.job) {
-      model.requested = true;
+      model.requested=true;
       fetchState(model);
     }
   }
@@ -759,30 +871,28 @@ export function mountPublisher(detail, entry, options) {
     for (const item of models.values()) { item.sync = syncPreference; draw(item); }
     persist(model);
   });
-  opener.addEventListener('click', () => toggle(panel.hidden));
+  opener.setAttribute('aria-haspopup','dialog');
+  opener.addEventListener('click', () => toggle(!float.open));
   query('.publish-close').addEventListener('click', () => toggle(false));
   panel.addEventListener('keydown', event => {
-    if (event.key === 'Escape') { event.preventDefault(); toggle(false); }
+    if (event.key === 'Escape' && !event.isComposing) { event.preventDefault(); event.stopPropagation(); toggle(false); }
   });
-  for (const target of detail.querySelectorAll('.publish-target')) {
+  for (const target of panel.querySelectorAll('.publish-target')) {
     target.addEventListener('change', () => {
-      const selected = [...detail.querySelectorAll('.publish-target:checked:not(:disabled)')].map(node => node.dataset.platform);
+      const selected = [...panel.querySelectorAll('.publish-target:checked:not(:disabled)')].map(node => node.dataset.platform);
       if (!selected.length) { target.checked = true; return; }
       choosePlatforms(model, selected);
       view.render();
     });
   }
-  const tabs = [...detail.querySelectorAll('.publish-tab')];
+  const tabs = [...panel.querySelectorAll('.publish-tab')];
   for (const button of tabs) {
     button.addEventListener('click', () => {
       if (model.tab === button.dataset.platform) return;
       model.tab = button.dataset.platform; persist(model); view.render();
       const editor = query('[data-editor="' + model.tab + '"]');
-      if (!reducedMotion.matches) {
-        editor.getAnimations().forEach(animation => animation.cancel());
-        editor.animate([{opacity:.65,transform:'translateY(2px)'},{opacity:1,transform:'none'}],
-          {duration:145,easing:'cubic-bezier(.16,1,.3,1)'});
-      }
+      motionEnter(editor,6,'view');
+      syncTabMotion(panel.querySelector('.publish-tabs'));
       button.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
     });
     button.addEventListener('keydown', event => {
@@ -832,6 +942,16 @@ export function mountPublisher(detail, entry, options) {
   });
   view.render();
   if (active(model)) fetchState(model);
+  return {
+    edition: options.edition,
+    get open(){return float.open;},
+    contains:node=>float.open && panel.contains(node),
+    show:focus=>toggle(true,focus),
+    dispose(){
+      float.close(false,true);
+      model.views.delete(view);
+    }
+  };
 }
 subscribePublications(({changed}) => {
   if (!changed.length) return;

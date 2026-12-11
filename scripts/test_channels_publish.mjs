@@ -24,7 +24,7 @@ class FakePage {
       covers:{landscape:image('',false),portrait:image('',false)},coverSignature:'empty',coverSlots:{landscape:false,portrait:false},
       coverOpen:false,cropOpen:false,coverDialogPreview:image('',false),blockedDialog:false,submitEnabled:false,errors:[],
       success:false,receiptTitle:'',receiptLink:'',receiptSignature:'',...overrides};
-    this.actions=[];this.keyboard={paste:async({text})=>{this.actions.push(['paste',text]);this.state.text=text;this.afterMutation?.('text');}};
+    this.actions=[];this.keyboard={insertText:async(text)=>{this.actions.push(['paste',text]);this.state.text=text;this.afterMutation?.('text');}};
   }
   async evaluate(fn,request) {
     if(!request?.mode)throw new Error('Unexpected DOM request');
@@ -664,8 +664,8 @@ test('derived-cover migration never admits changed copy, source, native edits or
 });
 
 test('completed paste with clipboard restoration warning is reconciled without another paste',async()=>{
-  const page=new FakePage(),paste=page.keyboard.paste;
-  page.keyboard.paste=async options=>{await paste(options);throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');};
+  const page=new FakePage(),paste=page.keyboard.insertText;
+  page.keyboard.insertText=async options=>{await paste(options);throw new Error('The paste completed, but ego-browser could not restore the clipboard. Do not retry the paste.');};
   const {ctx}=context(page);
   assert.equal((await prepareChannels(data(),ctx)).state,'ready');
   assert.equal(page.actions.filter(([name])=>name==='paste').length,1);
@@ -673,8 +673,8 @@ test('completed paste with clipboard restoration warning is reconciled without a
 });
 test('an interrupted copy operation only resumes after its exact result is visible and unrelated fields are unchanged',async()=>{
   for(const change of ['exact','empty','different','other-field']) {
-    const page=new FakePage(),paste=page.keyboard.paste;
-    page.keyboard.paste=async options=>{await paste(options);throw new Error('transport interrupted');};
+    const page=new FakePage(),paste=page.keyboard.insertText;
+    page.keyboard.insertText=async options=>{await paste(options);throw new Error('transport interrupted');};
     const {ctx}=context(page);
     assert.equal((await prepareChannels(data(),ctx)).state,'user_editing');
     assert.equal(ctx.draft.channels.pending_copy.kind,'text');

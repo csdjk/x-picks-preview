@@ -725,7 +725,7 @@ class Publisher:
             for platform, part in list(selected_copy.items()):
                 state = (job or {}).get("platforms", {}).get(platform, {}).get("state")
                 if state not in FINAL_LOCK and state not in {"queued", "preparing", "publishing"}:
-                    selected_copy[platform] = clean_part(part, entry)
+                    selected_copy[platform] = clean_part(part, entry, platform)
             media = entry.get("media")
             return {"entry": {"id": event, "edition": edition, "media": {
                         "type": "video" if media and (media.get("preview_video") or media["type"] == "video") else ("image" if media else "text"),
@@ -733,7 +733,7 @@ class Publisher:
                     "copy": selected_copy, "job": self._public(job) if job else None,
                     "record": self._record(event),
                     "available_platforms": self._available(entry, edition, job),
-                    "platform_limits": copy.deepcopy(PLATFORM_LIMITS)}
+                    "platform_limits": copy.deepcopy(PLATFORM_LIMITS), "tag_policy": 1}
 
     def submit(self, payload):
         require(isinstance(payload, dict) and not set(payload) - {"action", "edition", "event", "platforms", "copy", "job_id", "source_nonce"}, "发布请求格式无效。")
