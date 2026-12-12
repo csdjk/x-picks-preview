@@ -154,8 +154,6 @@ test('one button queues every reviewed draft with a single batch request',async 
   ui.open();await ui.refresh();
   const batch=document.querySelector('[data-comments-enqueue-all]');
   assert.equal(batch.hidden,false);assert.equal(batch.disabled,false);
-  batch.click();await tick();
-  assert.equal(posted.length,0);assert.equal(batch.textContent,'确认加入 2 条');
   batch.click();await flush();
   assert.equal(posted.length,1);
   assert.deepEqual(posted[0],{action:'enqueue_batch',items:[
@@ -200,7 +198,7 @@ test('batch sends the edited text and surfaces per-row rejections',async t=>{
   const editor=document.querySelector('.comment-input');
   editor.value='  我改过的观察🙂  ';editor.dispatchEvent(new Event('input',{bubbles:true}));
   const batch=document.querySelector('[data-comments-enqueue-all]');
-  batch.click();await tick();batch.click();await flush();
+  batch.click();await flush();
   assert.equal(posted.length,1);
   assert.equal(posted[0].items[0].draft,'我改过的观察🙂');
   assert.ok(notices.some(text=>text.includes('1 条需要先处理')&&text.includes('已变化')));

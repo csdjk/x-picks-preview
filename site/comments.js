@@ -111,7 +111,7 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
   const cards=new Map(),edits=new Map(),pending=new Set(),aborters=new Set(),cache=new Map();
   const selectionOverrides=new Map();
   let defaultSelected=true,selectedOnly=false,reviewing=false,reviewId='',previousFilter=false;
-  let batchPending=false,batchArmed=false,batchTimer;
+  let batchPending=false;
   const selectable=item=>item?.platform==='x'&&EDITABLE.has(item.state);
   const selected=item=>selectable(item)&&(selectionOverrides.get(item.id)??defaultSelected);
   const selectionRows=()=>items.filter(selectable);
@@ -160,7 +160,7 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     });
     ui['enqueue-all'].hidden=!reviewView()||!chosen.length;
     ui['enqueue-all'].disabled=!connected||batchPending||!sendable.length;
-    ui['enqueue-all'].textContent=batchPending?'加入中…':batchArmed?'确认加入 '+sendable.length+' 条':'全部入队';
+    ui['enqueue-all'].textContent=batchPending?'加入中…':'全部入队';
     ui['enqueue-all'].setAttribute('aria-label',sendable.length?'把已选 '+sendable.length+' 条待评论加入发送队列':'把已选待评论加入发送队列');
     ui['review-nav'].hidden=!reviewing||!reviewView();
     ui['review-position'].textContent=index>=0?(index+1)+' / '+chosen.length:'未定位 / '+chosen.length;
@@ -573,13 +573,6 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
     if(destroyed||!connected||batchPending||!reviewView())return;
     const rows=reviewRows();
     if(!rows.length)return;
-    // First press arms the action, second press submits every reviewed draft at once.
-    if(!batchArmed){
-      batchArmed=true;clearTimeout(batchTimer);
-      batchTimer=setTimeout(()=>{batchArmed=false;drawStatus()},5000);
-      drawStatus();return;
-    }
-    batchArmed=false;clearTimeout(batchTimer);batchTimer=undefined;
     const references=[];
     for(const item of rows){
       const edit=currentEdit(item);
@@ -699,7 +692,7 @@ export function mountComments({button,inform=()=>{},href=()=>location.href,fetch
   window.addEventListener('beforeunload',beforeUnload);
   if(new URL(href()).hash==='#comments')setOpen(true);
   return {open:()=>setOpen(true),close:()=>setOpen(false,true),refresh,selectView,
-    destroy(){destroyed=true;clearTimeout(timer);clearInterval(ticker);clearTimeout(batchTimer);refreshSerial++;for(const controller of aborters)controller.abort();
+    destroy(){destroyed=true;clearTimeout(timer);clearInterval(ticker);refreshSerial++;for(const controller of aborters)controller.abort();
       button.removeEventListener('click',toggle);float?.close(false);document.removeEventListener('keydown',escape);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('beforeunload',beforeUnload);
       panel?.remove();button.setAttribute('aria-expanded','false')}};
 }
