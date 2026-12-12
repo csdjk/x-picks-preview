@@ -159,6 +159,52 @@ class CommentServiceTests(unittest.TestCase):
         for text in ("","a"*281):
             with self.assertRaises(ValueError):self.service.enqueue(item["id"],1,text,"owner")
 
+    def test_batch_enqueue_queues_every_reviewed_draft_in_one_call(self):
+        rows=[self.add(str(123456700+i)) for i in range(24)]
+        refs=[{"id":row["id"],"revision":row["revision"],"draft":row["draft"]+" 第%d条"%(i+1),
+               "account_id":row["account"]["account_id"]} for i,row in enumerate(rows)]
+        result=self.service.enqueue_batch(refs)
+        self.assertEqual(result["count"],24)
+        self.assertEqual(result["skipped"],[])
+        self.assertEqual(len(result["items"]),24)
+        status=self.service.status()
+        self.assertEqual(status["counts_by_platform"]["x"]["queued"],24)
+        self.assertEqual(status["counts_by_platform"]["x"]["pending"],0)
+        self.assertEqual(len(self.launches),1)
+        with self.service.transaction() as db:
+            jobs=self.service.rows(db,"jobs")
+        self.assertEqual(len(jobs),24)
+        self.assertTrue(all(job["state"]=="queued" for job in jobs))
+        self.assertTrue(all(job["approval"]["digest"]==digest(job["approval"]) for job in jobs))
+        self.assertEqual({job["approval"]["text"] for job in jobs},
+                         {row["draft"]+" 第%d条"%(i+1) for i,row in enumerate(rows)})
+
+    def test_batch_enqueue_skips_only_the_rows_that_changed(self):
+        first,second=self.add("123456701"),self.add("123456702")
+        self.service.save(second["id"],second["revision"],"另一处已更新的草稿")
+        result=self.service.enqueue_batch([
+            {"id":first["id"],"revision":first["revision"],"draft":first["draft"],"account_id":"owner"},
+            {"id":second["id"],"revision":second["revision"],"draft":second["draft"],"account_id":"owner"}])
+        self.assertEqual(result["count"],1)
+        self.assertEqual([row["id"] for row in result["skipped"]],[second["id"]])
+        self.assertIn("已变化",result["skipped"][0]["message"])
+        status=self.service.status()
+        self.assertEqual(status["counts"]["queued"],1)
+        self.assertEqual(status["counts"]["pending"],1)
+
+    def test_batch_enqueue_rejects_bad_shapes_and_account_drift(self):
+        item=self.add()
+        for bad in ([], [{"id":item["id"],"revision":1,"draft":item["draft"]}],
+                    [{"id":item["id"],"revision":"1","draft":item["draft"],"account_id":"owner"}],
+                    [{"id":item["id"],"revision":1,"draft":item["draft"],"account_id":"owner"}]*101):
+            with self.assertRaises(ValueError):self.service.enqueue_batch(bad)
+        result=self.service.enqueue_batch([
+            {"id":item["id"],"revision":1,"draft":item["draft"],"account_id":"someone-else"}])
+        self.assertEqual(result["count"],0)
+        self.assertIn("账号",result["skipped"][0]["message"])
+        self.assertEqual(self.service.status()["counts"]["queued"],0)
+        self.assertEqual(self.launches,[])
+
     def test_skipping_can_be_undone_without_approval(self):
         item=self.add()
         skipped=self.service.skip(item["id"],1)["item"]
@@ -390,20 +436,73 @@ class CommentServiceTests(unittest.TestCase):
         self.assertEqual(self.service.status()["counts_by_platform"]["x"]["pending"],3)
         self.assertEqual(self.service.status()["settings"]["limits"],{"x":1,"xhs":19})
 
-    def test_review_capacity_100_keeps_individual_collection_limit(self):
+    def test_review_capacity_100_uses_inventory_deficit_and_persists_each_batch(self):
         self.service.configure_limit("x",100)
-        self.assertEqual(self.service.status()["settings"]["limits"]["x"],100)
+        task=self.service.collect()["collection"]
+        self.assertEqual(task["target_limit"],100)
+        self.assertEqual(task["limit"],100)
+        self.service.claim_collection(task["id"])
         for n in range(5):
-            task=self.service.collect()["collection"]
-            self.assertEqual(task["target_limit"],100)
-            self.assertEqual(task["limit"],24 if n<4 else 4)
-            self.service.claim_collection(task["id"])
             rows=[self.candidate(str(1000000+n*24+i)) for i in range(24)]
-            self.service.import_drafts({"items":rows},collection_id=task["id"])
+            result=self.service.import_drafts({"items":rows},collection_id=task["id"],more=n<4)
+            self.assertEqual(result["count"],24 if n<4 else 4)
+            self.assertEqual(self.service.status()["collection"]["count"],min((n+1)*24,100))
         self.assertEqual(self.service.status()["counts_by_platform"]["x"]["pending"],100)
         launches=len(self.launches)
         self.assertEqual(self.service.collect()["collection"]["limit"],0)
         self.assertEqual(len(self.launches),launches)
+
+    def test_collection_worker_batches_100_and_keeps_completed_rows_on_error(self):
+        self.service.configure_limit("x",100)
+        task=self.service.collect()["collection"]
+        rows=[{**self.candidate(str(123456700+i)), "author_handle":"author"+str(i),
+                "draft":"原帖的技术细节值得讨论"+str(i)} for i in range(100)]
+        calls=[]
+        def browser(request,method,**kwargs):
+            if method=="finishCommentSpace":return {"closed":True}
+            self.assertEqual(method,"collectComments")
+            self.assertEqual(request["limit_per_platform"],100)
+            return {"accounts":{"x":self.owner},"posts":rows}
+        def drafter(raw,**kwargs):
+            calls.append(raw["maximum_drafts"])
+            self.assertLessEqual(len(raw["posts"]),24)
+            if len(calls)==3:return {"status":"failed","items":[]}
+            return {"status":"ready","items":raw["posts"],
+                    "stats":{"collected":len(raw["posts"]),"eligible":len(raw["posts"]),"drafted":len(raw["posts"])}}
+        collect(self.service,task["id"],browser=browser,drafter=drafter,
+                preferences_loader=lambda **kw:{"preferences":{},"warnings":[]})
+        status=self.service.status()
+        self.assertEqual(calls,[24,24,24])
+        self.assertEqual(status["collection"]["state"],"failed")
+        self.assertEqual(status["collection"]["count"],48)
+        self.assertEqual(status["collection"]["stats"]["drafted"],48)
+        self.assertEqual(status["counts_by_platform"]["x"]["pending"],48)
+        self.assertEqual(status["counts"]["queued"],0)
+        self.assertEqual(self.service.collect()["collection"]["limit"],52)
+
+    def test_collection_worker_full_target_and_no_automatic_send(self):
+        self.service.configure_limit("x",100)
+        task=self.service.collect()["collection"]
+        rows=[{**self.candidate(str(223456700+i)), "author_handle":"author"+str(i),
+                "draft":"原帖的技术细节值得讨论"+str(i)} for i in range(100)]
+        calls=[]
+        def browser(request,method,**kwargs):
+            if method=="finishCommentSpace":return {"closed":True}
+            return {"accounts":{"x":self.owner},"posts":rows}
+        def drafter(raw,**kwargs):
+            calls.append(raw["maximum_drafts"])
+            return {"status":"ready","items":raw["posts"],
+                    "stats":{"collected":len(raw["posts"]),"eligible":len(raw["posts"]),"drafted":len(raw["posts"])}}
+        collect(self.service,task["id"],browser=browser,drafter=drafter,
+                preferences_loader=lambda **kw:{"preferences":{},"warnings":[]})
+        status=self.service.status()
+        self.assertEqual(calls,[24,24,24,24,4])
+        self.assertEqual(status["collection"]["state"],"ready")
+        self.assertEqual(status["collection"]["count"],100)
+        self.assertEqual(status["collection"]["stats"]["drafted"],100)
+        self.assertEqual(status["counts_by_platform"]["x"]["pending"],100)
+        self.assertEqual(status["counts"]["queued"],0)
+        self.assertEqual(self.launches,[("collect",task["id"])])
 
     def test_manual_notes_are_deduplicated_and_never_enter_the_send_queue(self):
         url="https://www.xiaohongshu.com/explore/694dfda90000000020000001"
@@ -609,6 +708,30 @@ class CommentApiTests(unittest.TestCase):
         self.assertEqual(self.request("POST","/api/comments",{"action":"settings","enabled":False,"auto_send":True},self.headers())[0],400)
         self.assertEqual(self.request("POST","/api/comments/items",{},self.headers())[0],405)
         self.assertEqual(self.request("HEAD","/api/comments/status")[0],405)
+
+    def test_batch_enqueue_route_accepts_a_large_review_body(self):
+        owner={"platform":"x","account_id":"owner","profile_id":"Default","handle":"owner",
+               "display_name":"作者","verified_at":"2026-12-10T13:00:00+08:00"}
+        rows=[]
+        for i in range(24):
+            ident=str(123456700+i)
+            rows.append({"platform":"x","source_id":ident,"source_url":"https://x.com/artist/status/"+ident,
+                         "author":"Artist","author_handle":"artist","text":"树叶的水彩边缘会随光线变化。",
+                         "context":[],"media":[],"metrics":{},"account":owner,
+                         "draft":"水彩边缘会随光线变化，这个细节真好看！","reason":"讨论原帖的具体效果"})
+        self.service.import_drafts({"items":rows,"accounts":{"x":owner}})
+        references=[{"id":row["id"],"revision":row["revision"],"draft":row["draft"]+"（批量）",
+                     "account_id":"owner"} for row in self.service.items("pending","x")["items"]]
+        self.assertEqual(len(references),24)
+        status,_,body=self.request("POST","/api/comments",{"action":"enqueue_batch","items":references},self.headers())
+        self.assertEqual(status,202)
+        result=json.loads(body)
+        self.assertEqual(result["count"],24);self.assertEqual(result["skipped"],[])
+        self.assertEqual(self.request("POST","/api/comments",{"action":"enqueue_batch","items":[]},self.headers())[0],400)
+        self.assertEqual(self.request("POST","/api/comments",
+            {"action":"enqueue_batch","items":[{"id":"x:1","revision":1,"draft":"a","account_id":"owner","send":True}]},
+            self.headers())[0],400)
+
 
 
 if __name__=="__main__":

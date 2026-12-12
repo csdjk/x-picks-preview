@@ -173,15 +173,85 @@
  .comments-limit input { width:48px; }
 }
 
-/* X-only workbench: actual inventory, collection funnel and review staging. */
+
+/* Compact review workspace: one list, one explicit send per draft. */
 .comments-inventory { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
-.comments-funnel { flex:none; margin:0 24px 10px; padding:9px 11px; border:1px solid var(--line); border-radius:7px; background:#111116; color:var(--muted); font-size:11px; line-height:1.7; font-variant-numeric:tabular-nums; }
-.comments-batch { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 24px 10px; font-size:12px; color:var(--muted); }
-.comments-batch label { display:flex; align-items:center; gap:6px; }
-.comments-batch input,.comment-select { accent-color:#b5a6ff; width:15px; height:15px; margin:0; flex:none; }
-.comments-batch .secondary { margin-left:auto; padding:5px 9px; min-height:29px; font-size:11px; }
-.comments-batch[hidden],.comments-funnel[hidden],.comment-select[hidden] { display:none !important; }
-@container (max-width:620px) {
- .comments-funnel,.comments-batch { margin-inline:12px; }
- .comments-inventory { font-size:11px; }
+.comments-panel .comments-heading { padding:8px 10px; }
+.comments-heading p { margin-top:2px; }
+.comments-window-body { padding-top:8px; }
+.comments-platform-row { padding:0 12px 7px; gap:8px; }
+.comments-limit { font-size:11px; gap:5px; }
+.comments-limit input { width:54px; min-height:27px; padding:3px 5px; font-size:12px; }
+.comments-tools { padding:0 12px 6px; gap:6px; }
+.comments-tabs { width:max-content; max-width:100%; padding:2px; gap:2px; border-radius:7px; }
+.comments-tabs button { min-height:28px; padding:4px 10px; font-size:12px; }
+.comments-funnel { flex:none; margin:0 12px 4px; color:var(--quiet); font-size:11px; line-height:1.5; font-variant-numeric:tabular-nums; }
+.comments-state-row { padding:0 12px; font-size:11px; gap:5px; }
+.comments-state-row:has(p:not([hidden])) { padding-bottom:5px; }
+.comments-coverage { margin:0 12px 6px; font-size:11px; }
+.comments-coverage summary { padding:2px 0; }
+.comments-coverage ul { max-height:100px; margin:4px 0 0; }
+.comments-queue-bar { margin:0 12px 6px; padding:4px 8px; gap:5px; }
+.comments-window-body .comments-list { flex:1 1 0; min-height:70px; padding:0 12px 8px; scroll-padding:5px; }
+.comment-card { padding:9px 0 10px; }
+.comment-heading { gap:6px; margin-bottom:5px; }
+.comment-identity { gap:5px; }
+.comment-identity strong { font-size:12px; font-weight:600; }
+.comment-excerpt { font-size:12px; line-height:1.52; -webkit-line-clamp:3; margin:0 0 4px; font-weight:450; }
+.comment-context { font-size:10px; margin:0 0 5px; }
+.comment-context summary { padding:0; }
+.comment-account { font-size:10px; margin:0 0 3px; }
+.comment-input { min-height:54px; max-height:220px; padding:7px 9px; border-radius:7px; font-size:12px; line-height:1.5; }
+.comment-actions { gap:5px; margin-top:5px; }
+.comment-actions .primary,.comment-actions .secondary,.comment-actions .comment-quiet { min-height:26px; padding:3px 8px; border-radius:6px; font-size:11px; }
+.comment-feedback { margin-top:4px; }
+.comment-sent-copy { padding:7px 9px; font-size:12px; line-height:1.5; }
+.comment-receipt { margin-top:3px; gap:5px; }
+.comments-panel .comments-footer { padding:6px 12px; gap:8px; font-size:10px; }
+.comments-empty { min-height:120px; padding:20px 8px; gap:5px; }
+.comments-empty h3 { font-size:14px; }
+.comments-empty p { font-size:12px; }
+@container (min-width:660px) {
+  .comment-card:has(.comment-editor) { display:grid; grid-template-columns:minmax(0,.95fr) minmax(0,1.05fr); gap:0 12px; align-items:start; }
+  .comment-card:has(.comment-editor) .comment-heading { grid-column:1/-1; }
+  .comment-card:has(.comment-editor) .comment-excerpt { grid-column:1; grid-row:2; }
+  .comment-card:has(.comment-editor) .comment-context { grid-column:1; grid-row:3; }
+  .comment-card:has(.comment-editor) .comment-editor { grid-column:2; grid-row:2/4; min-width:0; }
+}
+@container (max-width:410px) {
+  .comments-tabs button { padding-inline:6px; font-size:11px; }
+  .comments-inventory { font-size:11px; }
+  .comments-limit input { width:48px; }
+  .comments-tools,.comments-platform-row { padding-inline:8px; }
+  .comments-funnel,.comments-coverage,.comments-queue-bar { margin-inline:8px; }
+  .comments-window-body .comments-list,.comments-state-row { padding-inline:8px; }
+}
+
+
+/* Selection is a local review filter, never a submission action. */
+.comments-selection {
+  flex:none; display:flex; align-items:center; gap:8px; min-height:29px;
+  padding:0 12px 5px; color:var(--quiet); font-size:11px; font-variant-numeric:tabular-nums;
+}
+.comments-selection[hidden],.comment-select[hidden] { display:none !important; }
+.comments-select-all { display:inline-flex; align-items:center; gap:5px; cursor:pointer; }
+.comments-select-all input,.comment-select { width:14px; height:14px; margin:0; flex:none; accent-color:var(--accent); cursor:pointer; }
+.comments-selection .secondary { margin-left:auto; min-height:24px; padding:3px 7px; font-size:11px; border-radius:6px; }
+.comments-selection .secondary[aria-pressed=true] { color:var(--accent); border-color:var(--accent-line); background:var(--accent-wash); }
+@container (max-width:410px) { .comments-selection {padding-inline:8px;gap:6px;} }
+
+
+/* Review navigation is only local positioning, not a send action. */
+.comments-selection { flex-wrap:wrap; }
+.comments-selection .comments-review-start { min-height:25px; padding:3px 8px; font-size:11px; border-radius:6px; white-space:nowrap; }
+.comments-selection .comments-enqueue-all { min-height:25px; padding:3px 9px; font-size:11px; border-radius:6px; white-space:nowrap; }
+.comments-selection .comments-enqueue-all[disabled] { opacity:.55; cursor:default; }
+.comments-review-nav { display:flex; align-items:center; gap:4px; white-space:nowrap; }
+.comments-review-nav[hidden] { display:none!important; }
+.comments-review-nav .secondary { margin-left:0; min-width:24px; padding:3px 5px; line-height:1; font-size:16px; }
+.comments-review-nav [data-comments-review-position] { min-width:38px; text-align:center; font-variant-numeric:tabular-nums; }
+.comment-review-current { outline:1px solid var(--accent); outline-offset:-1px; border-radius:8px; scroll-margin:6px; }
+@container (max-width:410px) {
+  .comments-review-nav { margin-left:auto; }
+  .comments-selection .comments-review-start { padding-inline:6px; }
 }

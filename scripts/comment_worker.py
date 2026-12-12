@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import re
+from collections import Counter
 import json
 import os
 import subprocess
@@ -9,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from comments_service import Comments, PROJECT, ID, atomic_json, console_python
+from comments_service import Comments, PROJECT, ID, DRAFT_BATCH_MAX, atomic_json, console_python
 
 
 def browser_step(request, method, *, timeout=240):
@@ -61,7 +63,8 @@ def collect(service, ident, *, browser=browser_step, drafter=None, preferences_l
                "platforms": ["x"], "limit_per_platform": task.get("limit", 12),
                "channels": ["游戏开发", "AI", "艺术"], "action": "collect",
                "expected_accounts": service.status()["accounts"],
-               "resume_user_confirmed": task.get("resume_user_confirmed", False)}
+               "resume_user_confirmed": task.get("resume_user_confirmed", False),
+               "excluded_sources": service.existing_sources()}
     def close_collection():
         try:
             outcome = browser({**request, "reason": "collection_complete"}, "finishCommentSpace", timeout=60)
@@ -79,7 +82,6 @@ def collect(service, ident, *, browser=browser_step, drafter=None, preferences_l
         raw = browser(request, "collectComments", timeout=600)
         raw["posts"] = [p for p in raw.get("posts", []) if p.get("platform") == "x"]
         raw["accounts"] = {p:a for p,a in raw.get("accounts", {}).items() if p == "x"}
-        raw["maximum_drafts"] = request["limit_per_platform"]
         atomic_json(directory / "collection.json", raw)
         service.collection_phase(ident, "draft", "正在读原帖、筛选并准备评论…")
         if drafter is None:
@@ -91,15 +93,56 @@ def collect(service, ident, *, browser=browser_step, drafter=None, preferences_l
         loaded = preferences_loader(root=service.root, workspace=PROJECT.parent, at=service.clock())
         if loaded.get("preferences") is None:
             raise RuntimeError("用户反馈规则暂不可用，已有草稿已保留")
-        result = drafter(raw, output_dir=directory / "drafts", preferences=loaded["preferences"],
-                         existing_sources=service.existing_sources())
-        if result.get("status") in {"failed", "unavailable", "error"}:
-            raise RuntimeError("评论草稿暂未生成，请稍后刷新")
-        result["accounts"] = raw.get("accounts", {})
-        result["warnings"] = list(raw.get("warnings") or []) + list(loaded.get("warnings") or []) + list(result.get("warnings") or [])
-        result["coverage"] = result.get("coverage") or raw.get("coverage", [])
+        # Read-only source snapshot, bounded model batches, immediately durable
+        # drafts. A failed later batch must not erase earlier successes.
+        posts = raw["posts"][:request["limit_per_platform"]]
+        authors, draft_keys = Counter(), set()
+        collected = []
+        for offset in range(0, len(posts), DRAFT_BATCH_MAX):
+            remaining = service.collection_capacity(ident)
+            if not remaining:
+                break
+            part = {**raw, "posts": posts[offset:offset + DRAFT_BATCH_MAX],
+                    "maximum_drafts": min(DRAFT_BATCH_MAX, remaining)}
+            result = drafter(part, output_dir=directory / "drafts", preferences=loaded["preferences"],
+                             existing_sources=service.existing_sources())
+            if result.get("status") in {"failed", "unavailable", "error"}:
+                raise RuntimeError("评论草稿暂未生成，请稍后刷新")
+            result["accounts"] = raw.get("accounts", {})
+            result["coverage"] = result.get("coverage") or raw.get("coverage", [])
+            result["warnings"] = list(result.get("warnings") or [])
+            valid = []
+            rejected = Counter()
+            for item in result.get("items", []):
+                author = str(item.get("author_handle") or item.get("author") or "").casefold()
+                key = re.sub(r"[\W_]+", "", item.get("draft", "")).casefold()
+                if key in draft_keys:
+                    rejected["duplicate_draft"] += 1
+                    continue
+                if author and authors[author] >= 2:
+                    rejected["author_concentration"] += 1
+                    continue
+                valid.append(item)
+                if author:
+                    authors[author] += 1
+                draft_keys.add(key)
+            result["items"] = valid
+            if rejected:
+                stats = result.setdefault("stats", {})
+                prior = Counter(stats.get("rejected", {}))
+                prior.update(rejected)
+                stats["rejected"] = dict(prior)
+                stats["drafted"] = len(valid)
+            atomic_json(directory / f"drafts-{offset // DRAFT_BATCH_MAX + 1:02d}.json", result)
+            service.import_drafts(result, collection_id=ident, more=True)
+            collected.extend(valid)
+        task_status = service.collection(ident)
+        result = {"version": 1, "status": "ready" if collected else "empty",
+                  "items": collected, "accounts": raw.get("accounts", {}),
+                  "warnings": list(raw.get("warnings") or []) + list(loaded.get("warnings") or []),
+                  "coverage": raw.get("coverage", []), "stats": task_status.get("stats", {})}
         atomic_json(directory / "drafts.json", result)
-        service.import_drafts(result, collection_id=ident, workspace_pending=True)
+        service.import_drafts({**result, "items": [], "stats": {}}, collection_id=ident, workspace_pending=True)
         if raw.get("needs_user_action") or raw.get("blocked_platforms"):
             service.finish_collection_workspace(ident, closed=False, account_blocked=True,
                                                 reason="账号仍需用户处理，已保留原工作区")

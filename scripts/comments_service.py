@@ -28,7 +28,8 @@ QUEUE_STATES = ACTIVE | MANUAL_ACTIVE | {"uncertain"}
 EDITABLE = {"ready", "failed"}
 TABLES = {"kv", "items", "jobs", "collections"}
 COMMENT_LIMITS = {"x": 100, "xhs": 50}
-AUTO_BATCH_MAX = 24
+DRAFT_BATCH_MAX = 24
+BATCH_ENQUEUE_MAX = 100
 DEFAULT_LIMITS = {"x": 12, "xhs": 12}
 MAX_READING_CANDIDATES = 100
 
@@ -255,7 +256,7 @@ class Comments:
     def collection_stats(value):
         if not isinstance(value, dict):
             return {}
-        result = {k: value[k] for k in ("collected", "eligible", "included", "drafted")
+        result = {k: value[k] for k in ("collected", "eligible", "included", "drafted", "model_skipped")
                   if type(value.get(k)) is int and 0 <= value[k] <= 1000}
         for key in ("filtered", "rejected"):
             raw = value.get(key)
@@ -432,9 +433,9 @@ class Comments:
             target = saved_limits(settings)["x"]
             pending = sum(i["platform"] == "x" and i["state"] in EDITABLE for i in self.rows(db, "items"))
             capacity = max(0, target - pending)
-            # A large review inventory does not increase the size or frequency
-            # of automated preparation runs, nor authorize additional sends.
-            batch_limit = min(AUTO_BATCH_MAX, capacity)
+            # A collection targets the inventory deficit; model calls remain bounded.
+            # Preparing drafts never creates approval records or sends comments.
+            batch_limit = capacity
             if not cleanup_only and not batch_limit:
                 settings["next_run_at"] = next_slot(self.clock())
                 self.put(db, "settings", settings)
@@ -496,7 +497,7 @@ class Comments:
         with self.transaction() as db:
             task = self.get(db, ident, "collections")
             if task and task["state"] in {"queued", "running"}:
-                task.update(state="blocked" if blocked else "failed", message=message[:300],
+                task.update(state="blocked" if blocked else "failed", message=(f"已保存 {task.get('count', 0)} 条草稿；" + message if task.get("count") else message)[:300],
                             updated_at=self.clock().isoformat())
                 self.put(db, ident, task, "collections")
 
@@ -519,14 +520,23 @@ class Comments:
                 task["warnings"] = list(dict.fromkeys([*task.get("warnings", []), str(reason)[:200]]))[:20]
             self.put(db, ident, task, "collections")
 
-    def import_drafts(self, result, *, collection_id=None, workspace_pending=False):
+    def collection_capacity(self, ident):
+        with self.transaction() as db:
+            task = self.get(db, ident, 'collections')
+            if not task or task['state'] != 'running':
+                return 0
+            pending = sum(i['platform'] == 'x' and i['state'] in EDITABLE for i in self.rows(db, 'items'))
+            remaining = max(0, task.get('limit', 12) - task.get('count', 0))
+            return min(remaining, max(0, task.get('target_limit', 12) - pending))
+
+    def import_drafts(self, result, *, collection_id=None, workspace_pending=False, more=False):
         warnings, accepted = list(result.get("warnings") or []), 0
         with self.transaction() as db:
             bindings = self.get(db, "accounts")
             task = self.get(db, collection_id, "collections") if collection_id else None
             if collection_id and (not task or task["state"] != "running"):
                 raise RuntimeError("采集任务已结束")
-            collection_limit = min(AUTO_BATCH_MAX, comment_limit("x", task.get("limit", 12))) if task else None
+            collection_limit = max(0, comment_limit("x", task.get("limit", 12)) - task.get("count", 0)) if task else None
             if task and "target_limit" in task:
                 pending = sum(i["platform"] == "x" and i["state"] in EDITABLE for i in self.rows(db, "items"))
                 collection_limit = min(collection_limit, max(0, comment_limit("x", task["target_limit"]) - pending))
@@ -571,14 +581,25 @@ class Comments:
                 task = self.get(db, collection_id, "collections")
                 if not task or task["state"] != "running":
                     raise RuntimeError("采集任务已结束")
-                task.update(state="running" if workspace_pending else "ready",
-                            phase="cleanup" if workspace_pending else "draft",
-                            message="草稿已保存，正在关闭工作区…" if workspace_pending
-                                    else (f"新增 {accepted} 条评论草稿" if accepted else "暂时没有新的合适帖子"),
-                            count=accepted, warnings=warnings[:20], coverage=result.get("coverage", []),
-                            stats=self.collection_stats(result.get("stats")),
-                            updated_at=self.clock().isoformat())
-                if workspace_pending:
+                count = task.get("count", 0) + accepted
+                stats = self.collection_stats(task.get("stats"))
+                for k, value in self.collection_stats(result.get("stats")).items():
+                    if isinstance(value, dict):
+                        previous = stats.setdefault(k, {})
+                        for reason, n in value.items():
+                            previous[reason] = previous.get(reason, 0) + n
+                    else:
+                        stats[k] = stats.get(k, 0) + value
+                running = more or workspace_pending
+                task.update(state="running" if running else "ready",
+                            phase="draft" if more or not workspace_pending else "cleanup",
+                            message=f"已保存 {count} 条草稿，继续核验…" if more
+                                    else "草稿已保存，正在关闭工作区…" if workspace_pending
+                                    else (f"新增 {count} 条评论草稿" if count else "暂时没有新的合适帖子"),
+                            count=count, warnings=list(dict.fromkeys([*task.get("warnings", []), *warnings]))[:20],
+                            coverage=result.get("coverage") or task.get("coverage", []),
+                            stats=stats, updated_at=self.clock().isoformat())
+                if workspace_pending and not more:
                     task["workspace_cleanup_pending"] = True
                 self.put(db, collection_id, task, "collections")
         return {"ok": True, "count": accepted}
@@ -790,6 +811,25 @@ class Comments:
             self.put(db, ident, item, "items")
             return {"ok": True, "item": self.public_item(db, item)}
 
+    def _enqueue(self, db, item, revision, text):
+        """Write one approved draft as a queued job inside an open transaction."""
+        job_id = stamp_id("comment")
+        stamp = self.clock().isoformat()
+        approval = {"id": job_id, "candidate_id": item["id"], "revision": revision,
+                    "platform": item["platform"], "source_id": item["source_id"],
+                    "source_url": item["source_url"], "text": text,
+                    "account": copy.deepcopy(item["account"]), "approved_at": stamp}
+        approval["digest"] = digest(approval)
+        job = {"id": job_id, "candidate_id": item["id"], "approval": approval, "state": "queued",
+               "approved_at": stamp, "updated_at": stamp, "message": "已加入队列", "token": uuid.uuid4().hex,
+               "resume_user_confirmed": True,
+               "submission_marker": str(self.root / "jobs" / job_id / "submission.json")}
+        item.pop("review_staged", None)
+        item.update(draft=text, revision=revision+1, state="queued", job_id=job_id, updated_at=stamp)
+        self.put(db, job_id, job, "jobs")
+        self.put(db, item["id"], item, "items")
+        return job
+
     def enqueue(self, ident, revision, draft, account_id):
         with self.transaction() as db:
             item = self._editable(db, ident, revision)
@@ -799,24 +839,41 @@ class Comments:
             if not same_account(item["account"], bindings.get(item["platform"])) or account_id != item["account"]["account_id"]:
                 raise RuntimeError("发布账号已变化，请核对账号后重试")
             text = draft_text(draft, item["platform"])
-            job_id = stamp_id("comment")
-            stamp = self.clock().isoformat()
-            approval = {"id": job_id, "candidate_id": ident, "revision": revision,
-                        "platform": item["platform"], "source_id": item["source_id"],
-                        "source_url": item["source_url"], "text": text,
-                        "account": copy.deepcopy(item["account"]), "approved_at": stamp}
-            approval["digest"] = digest(approval)
-            job = {"id": job_id, "candidate_id": ident, "approval": approval, "state": "queued",
-                   "approved_at": stamp, "updated_at": stamp, "message": "已加入队列", "token": uuid.uuid4().hex,
-                   "resume_user_confirmed": True,
-                   "submission_marker": str(self.root / "jobs" / job_id / "submission.json")}
-            item.pop("review_staged", None)
-            item.update(draft=text, revision=revision+1, state="queued", job_id=job_id, updated_at=stamp)
-            self.put(db, job_id, job, "jobs")
-            self.put(db, ident, item, "items")
+            job = self._enqueue(db, item, revision, text)
             result = {"ok": True, "item": self.public_item(db, item), "job": self.public_job(job)}
         self.kick()
         return result
+
+    def enqueue_batch(self, references):
+        """Queue several reviewed drafts at once; one bad row never blocks the rest."""
+        if not isinstance(references, list) or not 1 <= len(references) <= BATCH_ENQUEUE_MAX:
+            raise ValueError("请选择 1 至 100 条待评论草稿")
+        queued, skipped, seen = [], [], set()
+        with self.transaction() as db:
+            bindings = self.get(db, "accounts")
+            for ref in references:
+                if not isinstance(ref, dict) or set(ref) != {"id", "revision", "draft", "account_id"}:
+                    raise ValueError("待评论版本无效")
+                ident, revision = ref["id"], ref["revision"]
+                if not isinstance(ident, str) or len(ident) > 100 or type(revision) is not int or ident in seen:
+                    raise ValueError("待评论版本无效")
+                seen.add(ident)
+                try:
+                    item = self._editable(db, ident, revision)
+                    if item["platform"] != "x":
+                        raise ValueError("小红书请使用独立人工发布队列")
+                    if (not same_account(item["account"], bindings.get(item["platform"]))
+                            or ref["account_id"] != item["account"]["account_id"]):
+                        raise RuntimeError("发布账号已变化，请核对账号后重试")
+                    self._enqueue(db, item, revision, draft_text(ref["draft"], item["platform"]))
+                except (ValueError, RuntimeError) as error:
+                    skipped.append({"id": ident,
+                                    "message": str(error)[:140] or "这条评论当前不能加入队列"})
+                    continue
+                queued.append(self.public_item(db, item))
+        if queued:
+            self.kick()
+        return {"ok": True, "count": len(queued), "items": queued, "skipped": skipped}
 
     def cancel(self, job_id):
         with self.transaction() as db:

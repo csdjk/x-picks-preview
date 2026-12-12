@@ -35,7 +35,7 @@ export function validateConfig(request={}) {
   const output_dir=safePrivatePath(root,request.output_dir||path.dirname(request.workspace_file||""),"output_dir");
   const workspace_file=safePrivatePath(root,request.workspace_file,"workspace_file");
   return {...request,private_root:root,job_id,workspace_owner_id:owner_id,output_dir,workspace_file,
-    limit_per_platform:Math.max(1,Math.min(24,Math.floor(Number(request.limit_per_platform)||12))),
+    limit_per_platform:Math.max(1,Math.min(100,Math.floor(Number(request.limit_per_platform)||12))),
     max_context:Math.max(0,Math.min(6,Math.floor(Number(request.max_context)||3)))};
 }
 export async function readJson(filename) {

@@ -138,6 +138,73 @@ test('per-item publish sends exact visible text and revision once, then moves ou
   assert.ok(notices.some(text=>text.includes('加入发送队列')));
   assert.equal(notices.some(text=>text.includes('已发送')),false);
 });
+test('one button queues every reviewed draft with a single batch request',async t=>{
+  const rows=[item(),item({id:'comment-2'})];
+  let posted=[],pendingRows=rows.slice(),current=status({counts:{pending:2,queued:0,sent:0}});
+  const {ui,notices}=mount(t,(url,options)=>{
+    if(options.method==='POST'){
+      posted.push(JSON.parse(options.body));
+      pendingRows=[];
+      current=status({counts:{pending:0,queued:2,sent:0},
+        queue:{paused:false,state:'waiting',items:[{id:'job-1',state:'queued'},{id:'job-2',state:'queued'}]}});
+      return reply({ok:true,count:2,skipped:[],items:rows.map(row=>({...row,state:'queued',revision:row.revision+1}))});
+    }
+    return reply(url.pathname.endsWith('/status')?current:{items:pendingRows});
+  });
+  ui.open();await ui.refresh();
+  const batch=document.querySelector('[data-comments-enqueue-all]');
+  assert.equal(batch.hidden,false);assert.equal(batch.disabled,false);
+  batch.click();await tick();
+  assert.equal(posted.length,0);assert.equal(batch.textContent,'确认加入 2 条');
+  batch.click();await flush();
+  assert.equal(posted.length,1);
+  assert.deepEqual(posted[0],{action:'enqueue_batch',items:[
+    {id:'comment-1',revision:1,draft:item().draft,account_id:'verified-x-owner'},
+    {id:'comment-2',revision:1,draft:item().draft,account_id:'verified-x-owner'}]});
+  assert.equal(document.querySelectorAll('.comment-card').length,0);
+  assert.ok(notices.some(text=>text.includes('加入发送队列')));
+  assert.equal(notices.some(text=>text.includes('已发送')),false);
+});
+test('batch keeps unsaved text, excludes unverified rows and reports what was skipped',async t=>{
+  const rows=[item(),item({id:'comment-2'})];
+  let posted=[];
+  const {ui,notices}=mount(t,(url,options)=>{
+    if(options.method==='POST'){
+      posted.push(JSON.parse(options.body));
+      return reply({ok:true,count:1,items:[{...rows[0],state:'queued',revision:2}],
+        skipped:[{id:'comment-2',message:'这条评论已变化，请刷新后查看'}]});
+    }
+    return reply(url.pathname.endsWith('/status')?status({counts:{pending:2,queued:0,sent:0},
+      accounts:{x:{...binding,account_id:'someone-else'},xhs:xhsBinding}}):{items:rows});
+  });
+  ui.open();await ui.refresh();
+  const batch=document.querySelector('[data-comments-enqueue-all]');
+  const editors=[...document.querySelectorAll('.comment-input')];
+  assert.equal(batch.disabled,true);
+  assert.equal(editors.length,2);
+  assert.match(document.querySelector('.comment-feedback').textContent,/账号尚未核实/);
+  assert.equal(posted.length,0);
+});
+test('batch sends the edited text and surfaces per-row rejections',async t=>{
+  const rows=[item(),item({id:'comment-2'})];
+  let posted=[];
+  const {ui,notices}=mount(t,(url,options)=>{
+    if(options.method==='POST'){
+      posted.push(JSON.parse(options.body));
+      return reply({ok:true,count:1,items:[{...rows[0],state:'queued',revision:2}],
+        skipped:[{id:'comment-2',message:'这条评论已变化，请刷新后查看'}]});
+    }
+    return reply(url.pathname.endsWith('/status')?status({counts:{pending:2,queued:0,sent:0}}):{items:rows});
+  });
+  ui.open();await ui.refresh();
+  const editor=document.querySelector('.comment-input');
+  editor.value='  我改过的观察🙂  ';editor.dispatchEvent(new Event('input',{bubbles:true}));
+  const batch=document.querySelector('[data-comments-enqueue-all]');
+  batch.click();await tick();batch.click();await flush();
+  assert.equal(posted.length,1);
+  assert.equal(posted[0].items[0].draft,'我改过的观察🙂');
+  assert.ok(notices.some(text=>text.includes('1 条需要先处理')&&text.includes('已变化')));
+});
 test('a changed draft remains preserved and requires reloading before approval',async t=>{
   let data=item();const {ui,requests}=mount(t,url=>reply(url.pathname.endsWith('/status')?status():{items:[data]}));
   ui.open();await ui.refresh();
@@ -367,7 +434,8 @@ test('X-only workbench hides legacy notes while preserving its own quantity sett
   assert.equal(panel.querySelector('[data-comments-add-note]'),null);
   assert.equal(panel.querySelectorAll('.comment-card').length,1);
   assert.match(panel.querySelector('[data-comments-inventory]').textContent,/1 \/ 100/);
-  assert.match(panel.querySelector('[data-comments-funnel]').textContent,/读取原帖 17 条.*通过预筛 14 条.*产出草稿 4 条/);
+  assert.match(panel.querySelector('[data-comments-funnel]').textContent,/上轮新增 4 条.*读取原帖 17 条/);
+  assert.match(panel.querySelector('.comments-coverage').textContent,/通过预筛 14 条.*合格草稿 4 条/);
   assert.match(panel.querySelector('.comments-coverage').textContent,/推广内容筛选 1 条/);
   assert.match(panel.querySelector('.comments-coverage').textContent,/未生成合格草稿 10 条/);
   const limit=panel.querySelector('[data-comments-limit]');
@@ -378,40 +446,112 @@ test('X-only workbench hides legacy notes while preserving its own quantity sett
   assert(requests.filter(r=>r.url.pathname.endsWith('/items')).every(r=>r.url.searchParams.get('platform')==='x'));
 });
 
-test('one-click all and selected review staging never approves or sends a comment',async t=>{
-  let rows=[item(),item({id:'comment-2',source_id:'2123456789123456790',source_url:'https://x.com/fixture_author/status/2123456789123456790',draft:'第二条真实草稿'})];
+test('legacy staged drafts are visible in one pending list without implicit send or extra confirmation',async t=>{
+  const rows=[item(),item({id:'comment-2',source_id:'2123456789123456790',source_url:'https://x.com/fixture_author/status/2123456789123456790',draft:'第二条真实草稿',review_staged:true})];
   const posts=[];
-  const makeStatus=()=>status({review_queue_supported:true,review_count:rows.filter(row=>row.review_staged===true).length,
-    counts_by_platform:{x:{pending:rows.length,queued:0,sent:0}}});
+  const makeStatus=()=>status({review_queue_supported:true,review_count:1,
+    counts_by_platform:{x:{pending:2,queued:0,sent:0}}});
   const {ui}=mount(t,(url,options)=>{
-    if(options.method==='POST'){
-      const body=JSON.parse(options.body);posts.push(body);assert.equal(body.action,'stage_review');
-      assert.equal(typeof body.staged,'boolean');
-      assert(body.references.every(ref=>Object.keys(ref).sort().join(',')==='id,revision'));
-      const ids=new Set(body.references.map(ref=>ref.id));
-      rows=rows.map(row=>ids.has(row.id)?{...row,review_staged:body.staged}:row);
-      return reply({ok:true,count:ids.size,review_count:makeStatus().review_count,items:rows.filter(row=>ids.has(row.id))});
-    }
+    if(options.method==='POST'){posts.push(JSON.parse(options.body));throw new Error('unexpected mutation')}
     return reply(url.pathname.endsWith('/status')?makeStatus():{items:rows});
   });
   ui.open();await ui.refresh();
+  assert.equal(document.querySelector('[data-view="review"]'),null);
+  assert.equal(document.querySelector('[data-comments-stage]'),null);
+  assert.equal(document.querySelectorAll('.comment-card').length,2);
+  assert.equal(document.querySelector('[data-count="pending"]').textContent,'2');
   const editor=card().querySelector('textarea');
   editor.value='保留这条尚未保存的具体观察';editor.dispatchEvent(new Event('input'));
-  document.querySelector('[data-comments-stage]').click();await flush();
-  assert.equal(posts.length,1);assert.equal(posts[0].references.length,2);
-  assert.equal(document.querySelectorAll('.comment-card').length,0);
-  document.querySelector('[data-view="review"]').click();await flush();
+  ui.selectView('review');await flush();
   assert.equal(document.querySelectorAll('.comment-card').length,2);
   assert.equal(card().querySelector('textarea').value,'保留这条尚未保存的具体观察');
   assert.ok(byText('发布评论',card()));
-  const check=card().querySelector('.comment-select');check.checked=true;check.dispatchEvent(new Event('change'));
-  document.querySelector('[data-comments-stage]').click();await flush();
-  assert.equal(posts[1].staged,false);assert.equal(posts[1].references.length,1);
-  assert.equal(document.querySelectorAll('.comment-card').length,1);
-  assert(posts.every(body=>body.action==='stage_review'));
-  ui.close();ui.open();await ui.refresh();
-  assert.equal(document.querySelectorAll('.comment-card').length,1);
+  assert.equal(posts.length,0);
 });
+test('draft selection defaults to all, preserves exclusions and editing through polling, and never posts',async t=>{
+  const make=(n,extra={})=>item({id:'selection-'+n,source_id:String(2123456789123456700n+BigInt(n)),
+    source_url:'https://x.com/fixture_author/status/'+String(2123456789123456700n+BigInt(n)),...extra});
+  let rows=[make(1),make(2),make(3,{state:'sent'}),make(4,{state:'uncertain'})];
+  const posts=[];
+  const {ui}=mount(t,(url,options)=>{
+    if(options.method==='POST'){posts.push(JSON.parse(options.body));throw new Error('selection must not mutate server')}
+    return reply(url.pathname.endsWith('/status')?status({counts:{pending:rows.filter(r=>r.state==='ready').length,queued:0,sent:0}}):{items:rows});
+  });
+  ui.open();await ui.refresh();
+  const get=n=>document.querySelector('[data-comments-'+n+']');
+  const row=n=>document.querySelector('[data-comment-id="selection-'+n+'"]');
+  const choose=n=>row(n).querySelector('.comment-select');
+  const check=(node,value)=>{node.checked=value;node.dispatchEvent(new Event('change'))};
+  assert.equal(get('select-all').checked,true);
+  assert.equal(get('selection-count').textContent,'2 / 2 已选');
+  assert.equal(choose(3).hidden,true);assert.equal(choose(4).hidden,true);
+  check(choose(2),false);
+  assert.equal(get('select-all').indeterminate,true);
+  const editor=row(2).querySelector('textarea');
+  editor.value='保留我的未保存修改';editor.dispatchEvent(new Event('input'));
+  rows=[make(1),make(2),make(5)];
+  await ui.refresh();
+  assert.equal(choose(2).checked,false);
+  assert.equal(choose(5).checked,true);
+  assert.equal(get('selection-count').textContent,'2 / 3 已选');
+  get('selected-only').click();
+  assert.equal(row(2),null);
+  assert.equal(row(1)!=null&&row(5)!=null,true);
+  get('selected-only').click();
+  assert.equal(row(2).querySelector('textarea').value,'保留我的未保存修改');
+  check(get('select-all'),false);
+  rows.push(make(6));await ui.refresh();
+  assert.equal(get('selection-count').textContent,'0 / 4 已选');
+  assert.equal(choose(6).checked,false);
+  check(get('select-all'),true);
+  assert.equal(get('selection-count').textContent,'4 / 4 已选');
+  ui.selectView('sent');await flush();
+  assert.equal(get('selection').hidden,true);
+  ui.selectView('pending');await flush();
+  assert.equal(get('selection-count').textContent,'4 / 4 已选');
+  assert.equal(posts.length,0);
+});
+
+test('review selected locates only chosen drafts, retains edits and requires a separate send click',async t=>{
+  const make=n=>item({id:'review-'+n,source_id:String(2123456789123456700n+BigInt(n)),
+    source_url:'https://x.com/fixture_author/status/'+String(2123456789123456700n+BigInt(n))});
+  let rows=[make(1),make(2),make(3)];
+  const posts=[];
+  const {ui}=mount(t,(url,options)=>{
+    if(options.method==='POST'){posts.push(JSON.parse(options.body));throw new Error('review must not mutate server')}
+    return reply(url.pathname.endsWith('/status')?status({counts:{pending:rows.length,queued:0,sent:0}}):{items:rows});
+  });
+  ui.open();await ui.refresh();
+  const get=n=>document.querySelector('[data-comments-'+n+']');
+  const row=n=>document.querySelector('[data-comment-id="review-'+n+'"]');
+  const current=()=>document.querySelector('.comment-review-current');
+  const check=row(2).querySelector('.comment-select');check.checked=false;check.dispatchEvent(new Event('change'));
+  get('review-start').click();
+  assert.equal(get('review-nav').hidden,false);
+  assert.equal(current().dataset.commentId,'review-1');
+  assert.equal(get('review-position').textContent,'1 / 2');
+  assert.equal(row(2),null);
+  const editor=row(1).querySelector('textarea');editor.value='保留审核中的修改';editor.dispatchEvent(new Event('input'));
+  get('review-next').click();
+  assert.equal(current().dataset.commentId,'review-3');
+  assert.equal(get('review-position').textContent,'2 / 2');
+  assert.equal(get('review-next').disabled,true);
+  get('review-prev').click();
+  assert.equal(row(1).querySelector('textarea').value,'保留审核中的修改');
+  rows.push(make(4));await ui.refresh();
+  assert.equal(current().dataset.commentId,'review-1');
+  assert.equal(get('review-position').textContent,'1 / 3');
+  rows=rows.filter(r=>r.id!=='review-1');await ui.refresh();
+  assert.equal(current(),null);
+  get('review-next').click();
+  assert.equal(current().dataset.commentId,'review-3');
+  get('review-start').click();
+  assert.equal(get('review-nav').hidden,true);
+  assert.equal(row(2)!=null,true);
+  assert.equal(current(),null);
+  assert.equal(posts.length,0);
+});
+
 test('X reading view supports 100 archived sources without drafting or enqueueing',async t=>{
   let limit=100,posts=[];
   const all=Array.from({length:120},(_,i)=>({id:'x:'+String(987654321000+i),platform:'x',

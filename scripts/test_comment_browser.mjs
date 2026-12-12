@@ -157,6 +157,18 @@ test("collection excludes own posts, irrelevant/promotional text and old visible
   assert.match(candidateReason({...p,text:"AI 游戏课程，私信领取，免费进群拿资料，持续更新项目。"},account),/引流/);
 });
 
+test("everyday channel accepts ordinary short posts without technical keywords, not promotions or own posts",()=>{
+  const p={text:"今天画完啦",author_handle:"artist",published_label:"35分钟前",observed_at:new Date().toISOString()};
+  for(const channel of ["游戏","游戏开发","AI","艺术"])assert.equal(candidateReason(p,account,channel),null);
+  assert.match(candidateReason(p,account,"选题来源"),/信息不足/);
+  assert.match(candidateReason({...p,text:"好了"},account,"艺术"),/信息不足/);
+  assert.match(candidateReason({...p,promoted:true},account,"艺术"),/推广/);
+  assert.match(candidateReason({...p,text:"私信领取，进群"},account,"AI"),/引流/);
+  assert.match(candidateReason({...p,author_handle:"fixture_owner"},account,"游戏"),/自己/);
+  assert.match(candidateReason({...p,published_label:"2025-01-01"},account,"艺术"),/7 天/);
+  assert.match(candidateReason(null,account,"艺术"),/未加载/);
+});
+
 test("native final check rejects post-permit text/account/parent changes before any click",async()=>{
   for(const platform of ["x","xhs"]) {
     const a=approval(platform),valid=platform==="x"?{

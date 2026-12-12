@@ -25,13 +25,16 @@ export function visibleAgeDays(label,observedAt=now()) {
   }
   return Math.max(0,Math.floor((today-date)/86400000));
 }
-export function candidateReason(post,account) {
+const DAILY_CHANNELS=new Set(["游戏","游戏开发","AI","艺术"]);
+export function candidateReason(post,account,channel="") {
+  if(!post)return "原帖未加载";
   const text=String(post.text||post.title||post.card_text||"").trim();
   if(post.promoted)return "推广内容";
   if(post.author_handle&&post.author_handle.toLowerCase()===account.handle?.toLowerCase())return "自己的帖子";
   if(post.author_id&&post.author_id===account.account_id)return "自己的帖子";
-  if(text.length<22)return "正文信息不足";
-  if(!TOPIC.test(text))return "主题不相关";
+  const daily=DAILY_CHANNELS.has(channel);
+  if(Array.from(text.replace(/\s/g,"")).length<(daily?4:22))return "正文信息不足";
+  if(!daily&&!TOPIC.test(text))return "主题不相关";
   if(SPAM.test(text))return "引流或不适合互动的内容";
   if(post.published_at&&Date.parse(post.published_at)<Date.now()-7*86400000)return "帖子超过 7 天";
   const age=visibleAgeDays(post.published_label,post.observed_at);
@@ -54,7 +57,9 @@ async function discoverX(page,config,account,coverage) {
   await page.goto("https://x.com/home",{timeout:45000});
   account=await verifyXAccount(page,account);
   const requested=(config.channels||["游戏开发","AI","艺术"]).map(c=>c==="游戏开发"?"游戏":c).filter(c=>["游戏","AI","艺术"].includes(c));
+  const excluded=new Set((Array.isArray(config.excluded_sources)?config.excluded_sources:[]).map(v=>xIdentity(v)?.source_id).filter(Boolean));
   const discovered=[],perChannel=Math.max(3,Math.ceil(config.limit_per_platform/Math.max(1,requested.length)));
+  const rounds=Math.min(12,Math.max(3,Math.ceil(perChannel/4)+2));
   for(const channel of [...new Set(requested)]) {
     const tab=await page.evaluate(name=>[...document.querySelectorAll('[role="tab"]')].filter(e=>e.innerText?.trim()===name).map(e=>({selected:e.getAttribute("aria-selected")==="true"})),channel);
     if(tab.length!==1){coverage.push({platform:"x",channel,state:"unavailable",discovered:0});continue;}
@@ -68,10 +73,13 @@ async function discoverX(page,config,account,coverage) {
       },{name:channel,previous},{timeout:16000}).catch(()=>{});
     }
     const found=new Map();
-    for(let round=0;round<3;round++) {
+    let stalled=0;
+    for(let round=0;round<rounds;round++) {
       const view=await inspectX(page);verifyXSnapshot(view,account);
-      for(const post of view.posts)if(!candidateReason(post,account))found.set(post.source_id,{...post,platform:"x",discovery_channel:channel});
-      if(found.size>=perChannel+2)break;
+      const previousSize=found.size;
+      for(const post of view.posts)if(!excluded.has(post.source_id)&&!candidateReason(post,account,channel))found.set(post.source_id,{...post,platform:"x",discovery_channel:channel});
+      stalled=found.size===previousSize?stalled+1:0;
+      if(found.size>=perChannel+2||stalled>=2)break;
       const rect=await page.evaluate(()=>{const e=document.querySelector("main");const r=e?.getBoundingClientRect();return r?{x:r.x+Math.min(r.width/2,400),y:Math.min(r.y+500,innerHeight-100)}:null;});
       if(!rect)break;
       await page.mouse.move(rect.x,rect.y,{label:"浏览频道讨论"});
@@ -84,7 +92,7 @@ async function discoverX(page,config,account,coverage) {
   const seeds=Array.isArray(config.seeds)?config.seeds:[];
   for(const seed of seeds.slice(0,12)) {
     const id=xIdentity(typeof seed==="string"?seed:seed.source_url||seed.url||"");
-    if(id)discovered.push({...id,platform:"x",discovery_channel:"选题来源",seed:true});
+    if(id&&!excluded.has(id.source_id))discovered.push({...id,platform:"x",discovery_channel:"选题来源",seed:true});
   }
   return {account,discovered:balanced(discovered).slice(0,config.limit_per_platform*2)};
 }
@@ -98,7 +106,7 @@ async function collectX(ctx,config,account,coverage,warnings) {
       const view=await openXSource(page,candidate.source_url);
       account=verifyXSnapshot(view,account);
       const original=view.posts.find(p=>p.source_id===candidate.source_id);
-      const reason=candidateReason(original,account);
+      const reason=candidateReason(original,account,candidate.discovery_channel);
       if(reason)continue;
       const context=view.posts.filter(p=>p.source_id!==original.source_id&&!p.promoted).slice(0,config.max_context)
         .map(p=>({author:p.author,author_handle:p.author_handle,text:p.text,source_url:p.source_url,published_at:p.published_at,relation:"visible_conversation"}));
@@ -106,7 +114,11 @@ async function collectX(ctx,config,account,coverage,warnings) {
       posts.push(post);
       await writeJson(path.join(config.output_dir,"evidence-x-"+candidate.source_id+".json"),view);
     }catch(e) {
-      if(e.needs_user_action)throw e;
+      if(e.needs_user_action||/ACCOUNT|LOGIN|VERIFICATION|USER|SPACE/.test(e.code||"")){
+        warnings.push("X："+e.message);
+        coverage.push({platform:"x",state:"blocked",reason:e.message});
+        return {account,posts,blocked:true};
+      }
       warnings.push("X "+candidate.source_id+"："+e.message);
     }
   }
@@ -161,6 +173,7 @@ export async function collectComments(request={}) {
     try {
       const value=await (platform==="x"?collectX:collectXhs)(ctx,config,bindings[platform],output.coverage,output.warnings);
       output.accounts[platform]=value.account;output.posts.push(...value.posts);
+      if(value.blocked)output.blocked_platforms.push(platform);
     }catch(e) {
       output.warnings.push(platform+"："+e.message);
       output.coverage.push({platform,state:"blocked",reason:e.message});

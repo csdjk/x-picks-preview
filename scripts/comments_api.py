@@ -2,6 +2,9 @@
 import json
 from urllib.parse import parse_qsl, urlsplit
 
+# A batch of 100 drafts needs room for the visible text of every row.
+MAX_BODY_BYTES = 96000
+
 
 def get(handler):
     try:
@@ -38,7 +41,7 @@ def post(handler):
         return
     try:
         size = int(handler.headers.get("Content-Length", "0"))
-        if urlsplit(handler.path).query or not 0 < size <= 12000 or "Transfer-Encoding" in handler.headers:
+        if urlsplit(handler.path).query or not 0 < size <= MAX_BODY_BYTES or "Transfer-Encoding" in handler.headers:
             raise ValueError("评论请求格式错误")
         payload = json.loads(handler.rfile.read(size).decode("utf-8"))
         if not isinstance(payload, dict):
@@ -68,6 +71,8 @@ def post(handler):
             result = service.save(payload["id"], payload["revision"], payload["draft"])
         elif action == "enqueue" and keys == {"action", "id", "revision", "draft", "account_id"}:
             result = service.enqueue(payload["id"], payload["revision"], payload["draft"], payload["account_id"])
+        elif action == "enqueue_batch" and keys == {"action", "items"}:
+            result = service.enqueue_batch(payload["items"])
         elif action == "skip" and keys == {"action", "id", "revision"}:
             result = service.skip(payload["id"], payload["revision"])
         elif action == "restore" and keys == {"action", "id", "revision"}:
@@ -84,7 +89,7 @@ def post(handler):
             result = service.configure(payload["enabled"])
         else:
             raise ValueError("评论操作无效")
-        handler._json(202 if action in {"collect", "enqueue", "reconcile"} else 200, result)
+        handler._json(202 if action in {"collect", "enqueue", "enqueue_batch", "reconcile"} else 200, result)
     except (ValueError, TypeError, UnicodeError, RecursionError) as error:
         handler._json(400, {"message": str(error)[:140] or "评论请求格式错误。"})
     except RuntimeError as error:
