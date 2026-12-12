@@ -1013,3 +1013,7 @@ body {
   .workbench-nav .workbench-entry { width:52px;min-height:38px;gap:2px;padding:4px 1px; }
   .workbench-nav .workbench-entry svg { width:16px;height:16px; }
 }
+
+/* Local validated checkpoint navigation. */
+.regenerate-partial:not([hidden]) { display:inline-flex; margin:2px 0 0 4px; color:var(--accent); font-weight:550; white-space:nowrap; text-decoration:underline; text-underline-offset:3px; }
+.batch-history-row[data-state=partial] .batch-history-mark { color:var(--accent); }

@@ -12,6 +12,8 @@ const iconPath = button.querySelector('svg path');
 const refreshIcon = iconPath.getAttribute('d');
 const status = document.getElementById('regenerate-status');
 const localLink = document.getElementById('regenerate-local');
+const partialLink = document.getElementById('regenerate-partial');
+let lastPartialCount=0,lastPartialId='';
 const labels = {
   idle: '换一批', starting: '正在提交', running: '生成中', ready: '查看新一批',
   checking: '正在检查', checkingEdition: '正在读取', reconnect: '检查进度', failed: '重试'
@@ -72,10 +74,24 @@ function alreadyViewed(target) {
 function withProgress(report, message) {
   const target = Number.isSafeInteger(report.target) && report.target > 0 ? report.target : 50;
   const completed = Number.isSafeInteger(report.completed) && report.completed > 0 ? Math.min(report.completed, target) : 0;
-  return completed ? message + ' · 已整理 ' + completed + ' / ' + target + ' 条' : message;
+  const verified=Number.isSafeInteger(report.partial_count)&&report.partial_count>0?report.partial_count:0;
+  return (completed ? message + ' · 已整理 ' + completed + ' / ' + target + ' 条' : message)+(verified?' · 可查看 '+verified+' 条':'');
 }
 
 function applyReport(report, submitted) {
+  const partialId = typeof report.partial_id==='string'&&/^[a-f0-9]{64}$/.test(report.partial_id)?report.partial_id:'';
+  const partialCount = Number.isSafeInteger(report.partial_count)&&report.partial_count>0?report.partial_count:0;
+  if(partialLink){
+    partialLink.hidden=!partialId||!partialCount;
+    if(partialId&&partialCount){
+      const url=new URL(location.href);url.search='';url.hash='';url.searchParams.set('batch',partialId);
+      partialLink.href=url.href;
+      motionText(partialLink,'查看已完成 '+partialCount+' 条');
+      if(lastPartialId===partialId&&lastPartialCount!==partialCount&&workspace.dataset.batch===partialId)
+        document.dispatchEvent(new CustomEvent('picks:partial-update',{detail:{id:partialId}}));
+    }
+  }
+  lastPartialId=partialId;lastPartialCount=partialCount;
   const active = report.state === 'queued' || report.state === 'running';
   if (active) {
     const total=Number.isSafeInteger(report.target)&&report.target>0?report.target:50;
@@ -95,7 +111,7 @@ function applyReport(report, submitted) {
     render('ready', '新一批选题已就绪。');
     return;
   }
-  const mine = submitted || report.source === 'scheduled'
+  const mine = submitted || Boolean(partialCount) || report.source === 'scheduled'
     || (pending && (pending.job_id ? pending.job_id === report.job_id : pending.base_edition === report.base_edition));
   if (report.state === 'failed' && mine) {
     if (report.source === 'scheduled' && report.slot) {

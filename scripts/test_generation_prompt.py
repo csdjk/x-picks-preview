@@ -172,6 +172,32 @@ class ArtEligibilityTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertTrue(self.check(item))
 
+    def test_visual_art_images_and_videos_do_not_need_prompt_or_high_reach(self):
+        from art_selection_policy import configure_pool
+        import importlib.util
+        spec=importlib.util.spec_from_file_location("art_policy_pool",Path.home()/".codex/skills/lcl-x-dev-picks/scripts/pool.py")
+        pool=importlib.util.module_from_spec(spec);spec.loader.exec_module(pool)
+        configure_pool(pool)
+        original=self.pool
+        self.pool=pool
+        try:
+            for media_kind,generated in (("official_screenshot",False),("official_screenshot",True),("official_video",True),("official_video",False)):
+                item=art_candidate()
+                item.update(scope="art",content_kind="artwork",media_kind=media_kind,ai_generated=generated,views=200,likes=2,bookmarks=0)
+                item.pop("generation_prompt")
+                # Visual expression is the contribution; no technical novelty or reach required.
+                item["quality"]["difference"]="Distinct composition, atmosphere and narrative"
+                self.assertEqual(self.check(item),"")
+                for change in ({"sha256":""},{"post":"https://example.org/unknown"},{"ai_generated":None},{"media_kind":"third_party_video"}):
+                    self.assertTrue(self.check({**item,**change}))
+                item["quality"]["appeal"]=4
+                self.assertTrue(self.check(item))
+            video=art_candidate()
+            video.update(scope="art",media_kind="official_video")
+            self.assertEqual(self.check(video),"")
+        finally:
+            self.pool=original
+
     def test_ready_art_registration_requires_original_prompt(self):
         item = art_candidate()
         item["generation_prompt"]["sha256"] = "0"*64

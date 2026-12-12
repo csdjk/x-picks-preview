@@ -81,6 +81,11 @@ def find_entry(directory, day, event, edition, *, include_favorites=True):
         retained = SelectionHistory(history_root).find_edition(edition)
         if retained and retained not in archives:
             archives.append(retained)
+        if day == edition[:10]:
+            from partial_selections import PartialSelections
+            partial = PartialSelections(history_root).entry(edition, event)
+            if partial:
+                return partial
     for path in archives:
         try:
             with ZipFile(path) as archive:

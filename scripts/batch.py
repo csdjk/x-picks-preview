@@ -29,7 +29,7 @@ MAX_SITE_BYTES = 900 * 1024 ** 2
 MAX_MANIFEST_BYTES = 640 * 1024
 MANIFEST = "data/latest.json"
 EVENT = re.compile(r"[a-z0-9][a-z0-9._-]{0,139}")
-SCOPE = {"game", "ai", "github"}
+SCOPE = {"game", "ai", "github", "art"}
 SOURCE_TYPES = {"official", "discovery", "evidence"}
 FORMAT = {".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "gif", ".mp4": "video"}
 
@@ -188,7 +188,7 @@ def validate_repository(entry):
     require(isinstance(repo, dict) and set(repo) == {"url", "domain", "stars"}, "上游仓库字段不符")
     url = repo["url"]
     require(isinstance(url, str) and repository_url(url) == url, "上游仓库地址无效")
-    require(repo["domain"] in (None, "game", "ai") and
+    require(repo["domain"] in (None, "game", "ai", "art") and
             (entry["scope"] == "github" or repo["domain"] == entry["scope"]), "仓库关联领域无效")
     require(repo["stars"] is None or (type(repo["stars"]) is int and repo["stars"] >= 0), "仓库 Star 读数无效")
     require(any(link["kind"] in {"official", "evidence"} and link["url"].lower() == url.lower()
@@ -288,9 +288,9 @@ def validate_manifest(batch):
         if "generation_prompt" in entry:
             require(entry.get("showcase", {}).get("post"), "原始提示词须保留作品作者原帖")
             prompt = validate_prompt(entry["generation_prompt"], entry.get("showcase", {}).get("post"))
-            require(entry["scope"] == "ai" and not entry["original"] and isinstance(asset, dict)
-                    and asset.get("type") == "image" and asset.get("ai_generated") is True,
-                    "原始提示词须配核实过的 AI 原始成图")
+            require(entry["scope"] in {"ai", "art"} and not entry["original"] and isinstance(asset, dict)
+                    and asset.get("type") in {"image", "video", "gif"} and asset.get("ai_generated") is True,
+                    "原始提示词须配核实过的 AI 原始成图或成片")
             require(prompt["text"] in entry["xhs"]["body"],
                     "小红书正文须完整保留原始提示词，不能改写、翻译、缩短或调整空白")
             require(any(link["url"] == prompt["source_url"] for link in entry["sources"]),
@@ -471,6 +471,8 @@ def read_selection(file, workspace, skill, rules=None, previous_archive=None, *,
     sys.path.insert(0, str(skill / "scripts"))
     import noon
     import pool
+    from art_selection_policy import configure_pool
+    configure_pool(pool)
     from feedback_rules import WINDOW, priority
     from media_identity import check_source_match
     from visual_review import reviewed_showcase, rank

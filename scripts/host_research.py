@@ -37,7 +37,7 @@ def validate_evidence(value, job_id):
     if not isinstance(value, dict) or value.get("version") != 1 or value.get("owner") != OWNER or value.get("job_id") != job_id or value.get("state") != "ready":
         raise ValueError("未取得完整的 X 频道观察记录")
     channels = value.get("channels")
-    if not isinstance(channels, list) or [c.get("name") for c in channels] != list(CHANNELS):
+    if not isinstance(channels, list) or not all(isinstance(c, dict) for c in channels) or [c.get("name") for c in channels] != list(CHANNELS):
         raise ValueError("X 频道观察范围不完整")
     for channel in channels:
         posts = channel.get("posts")
@@ -45,6 +45,8 @@ def validate_evidence(value, job_id):
             raise ValueError("X 频道没有可核实的观察记录")
         seen = set()
         for item in posts:
+            if not isinstance(item, dict):
+                raise ValueError("X 原帖观察记录不是对象")
             source = re.fullmatch(r"https://x\.com/[A-Za-z0-9_]{1,15}/status/(\d{10,25})", str(item.get("source_url", "")))
             if not source or item.get("source_id") != source.group(1) or source.group(1) in seen or item.get("channel") != channel["name"] or item.get("original_media_verified") is not False:
                 raise ValueError("X 原帖观察证据格式不一致")
@@ -62,8 +64,11 @@ def acquire_host_evidence(job, work):
         raise ValueError("选题研究目录不匹配")
     progress_file = work / "progress.json"
     progress = load(progress_file) or {}
-    blocked = progress.get("blocked") or {}
-    if blocked.get("kind") in {"auth", "captcha", "permission", "user_control"} and not bootstrap_block(progress):
+    if not isinstance(progress, dict):
+        progress = {}
+    blocked = progress.get("blocked")
+    # Older research agents stored an ordinary progress explanation as text.
+    if isinstance(blocked, dict) and blocked.get("kind") in {"auth", "captcha", "permission", "user_control"} and not bootstrap_block(progress):
         raise RuntimeError("原研究任务仍有人工登录、验证或权限事项，请先处理原空间；未创建新空间")
     # The host file and launcher are outside the Codex writable work directory.
     launcher = job / "host-channel-launcher.mjs"
@@ -77,7 +82,7 @@ def acquire_host_evidence(job, work):
         with log.open("ab") as output:
             result = subprocess.run([str(ego_browser()), "nodejs", "-e", "await import('" + launcher.as_uri() + "')"],
                                     cwd=PROJECT, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                                    timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                    timeout=240, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
         raise RuntimeError("Ego 频道读取超时，已保留原研究空间和进度，请重试") from None
     if result.returncode:

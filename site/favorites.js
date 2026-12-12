@@ -59,7 +59,7 @@ export function mountFavorites({button,panel,inform,changed,select,statusFor,leg
   const q=query.value.normalize('NFKC').trim().toLowerCase();
   return [...rows.values()].filter(r=>{
    const e=r.entry,s=statusFor(r.id);
-   return (scope.value==='all'||e.scope===scope.value||(scope.value==='github'&&e.repository))
+   return (scope.value==='all'||e.scope===scope.value||(scope.value==='art'&&Boolean(e.generation_prompt))||(scope.value==='github'&&e.repository))
     &&(status.value==='all'||status.value==='posted'&&s==='posted'||status.value==='unposted'&&s!=='posted'&&s!=='partial'||status.value==='partial'&&s==='partial')
     &&(!q||[e.title,e.body,e.topic,e.url].filter(Boolean).join(' ').normalize('NFKC').toLowerCase().includes(q));
   }).sort((a,b)=>sort.value==='oldest'?Date.parse(a.saved_at)-Date.parse(b.saved_at):sort.value==='title'?a.entry.title.localeCompare(b.entry.title,'zh-CN'):Date.parse(b.saved_at)-Date.parse(a.saved_at));
@@ -86,7 +86,7 @@ export function mountFavorites({button,panel,inform,changed,select,statusFor,leg
    if(img){const el=node('img');el.src=img;el.alt='';el.loading='lazy';el.addEventListener('error',()=>{thumbnail.replaceChildren(node('span','',m.type==='video'?'视频':'素材不可用'))},{once:true});thumbnail.append(el)}
    else thumbnail.textContent=m?.type==='video'?'视频':'文案';
    const copy=node('span','favorite-text'),title=node('strong','',e.title),meta=node('small'),flag=statusFor(r.id);
-   meta.textContent=[{game:'游戏与开发',ai:'AI',github:'GitHub'}[e.scope]||e.scope,flag==='posted'?'已发布':flag==='partial'?'部分发布':'未发布',date.format(new Date(r.saved_at))].filter(Boolean).join(' · ');
+   meta.textContent=[{game:'游戏与开发',ai:'AI',art:'艺术',github:'GitHub'}[e.scope]||e.scope,flag==='posted'?'已发布':flag==='partial'?'部分发布':'未发布',date.format(new Date(r.saved_at))].filter(Boolean).join(' · ');
    copy.append(title,meta);opener.append(thumbnail,copy);
    opener.addEventListener('click',()=>{select(r);float.close(false)});
    const star=node('button','favorite-remove','★');star.type='button';star.setAttribute('aria-label','取消收藏 '+e.title);star.title='取消收藏';star.disabled=pending;

@@ -1,6 +1,7 @@
 import {mountFloatingWindow, defaultWindowRect} from './floating-window.js?v=2';
 const localHost = host => /^(127\.0\.0\.1|localhost|\[::1\])$/.test(host);
-const states = {ready: '已生成', queued: '等待中', running: '生成中', failed: '未完成', cancelled: '已取消', completed: '已完成'};
+const states = {partial: '阶段成果', ready: '已生成', queued: '等待中', running: '生成中', failed: '未完成', cancelled: '已取消', completed: '已完成'};
+const readable = entry => ['ready','partial'].includes(entry?.status);
 const sourceNames = {scheduled: '定时', manual: '手动', imported: '历史'};
 const clock = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
 const day = new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'});
@@ -53,7 +54,7 @@ export function normalizeHistory(payload, href, now = Date.now()) {
     if (!Number.isFinite(time)) continue;
     const entry = {...value, count: Number.isSafeInteger(value.count) && value.count >= 0 ? value.count : 0,
       manifest_url: safeHistoryManifest(value.manifest_url, href), media_base: safeHistoryMediaBase(value.media_base)};
-    if (entry.status === 'ready' && (!entry.manifest_url || !Number.isFinite(Date.parse(entry.edition)))) continue;
+    if (readable(entry) && (!entry.manifest_url || !Number.isFinite(Date.parse(entry.edition)))) continue;
     items.set(entry.id, entry);
   }
   return {version: 1, current_edition: payload.current_edition || '', entries: [...items.values()].sort((a,b) =>
@@ -124,13 +125,13 @@ export function mountBatchHistory({button, panel, list, status, latest, close, s
         title.textContent = entry.date.replaceAll('-', ' / ');
         fragment.append(title); previousDay = entry.date;
       }
-      const row = document.createElement(entry.status === 'ready' ? 'a' : 'details');
+      const row = document.createElement(readable(entry) ? 'a' : 'details');
       row.className = 'batch-history-row';
       row.dataset.state = entry.status;
       row.dataset.batch = entry.id;
       const active = current === entry.id || !current && currentEdition === entry.edition;
       let content = row;
-      if (entry.status === 'ready') {
+      if (readable(entry)) {
         row.href = historyURL(entry.id, href());
         row.setAttribute('aria-current', String(active));
         row.addEventListener('click', async event => {
@@ -154,10 +155,11 @@ export function mountBatchHistory({button, panel, list, status, latest, close, s
       const time = document.createElement('strong');
       time.textContent = clock.format(new Date(entry.updated_at || entry.edition));
       const description = document.createElement('span');
-      description.textContent = entry.status === 'ready' ? entry.count + ' 条 · ' + (sourceNames[entry.source] || '精选') : states[entry.status];
+      description.textContent = entry.status === 'partial' ? '已核验 '+entry.count+' / '+(entry.target||50)+' 条 · '+(entry.job_state==='failed'?'未完成':'阶段成果') : entry.status === 'ready' ? entry.count + ' 条 · ' + (sourceNames[entry.source] || '精选') : states[entry.status];
+      if(entry.status==='partial'&&entry.message)row.title=entry.message;
       const marker = document.createElement('span');
       marker.className = 'batch-history-mark';
-      marker.textContent = active ? '当前查看' : entry.status === 'ready' ? '↗' : '';
+      marker.textContent = active ? '当前查看' : readable(entry) ? '↗' : '';
       content.append(time, description, marker);
       fragment.append(row);
     }
@@ -217,12 +219,12 @@ export function mountBatchHistory({button, panel, list, status, latest, close, s
   });
   return {
     async find(id) {
-      let entry = data.entries.find(item => item.id === id && item.status === 'ready');
+      let entry = data.entries.find(item => item.id === id && readable(item));
       if (!entry) {
         const pending = refresh();
         await primaryRequest;
-        entry = data.entries.find(item => item.id === id && item.status === 'ready');
-        if (!entry) { await pending; entry = data.entries.find(item => item.id === id && item.status === 'ready'); }
+        entry = data.entries.find(item => item.id === id && readable(item));
+        if (!entry) { await pending; entry = data.entries.find(item => item.id === id && readable(item)); }
       }
       return entry;
     },

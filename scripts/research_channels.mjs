@@ -161,12 +161,13 @@ export async function collectResearchChannels(folder,jobId){
       }
       await page.waitForFunction(()=>document.querySelector('article[data-testid=tweet] a[href*="/status/"] time'),undefined,{timeout:18000});
       let posts=[];
-      for(let round=0;round<3;round++){
+      const rounds=channel==='艺术'?7:4;
+      for(let round=0;round<rounds;round++){
         if(!(await selected(page)).includes(channel))throw error("RESEARCH_CHANNEL_CHANGED","频道状态变化，未混入其他频道内容");
         view=await inspectX(page);
         if(userBlock(view))throw error("RESEARCH_USER_CONTROL",userBlock(view));
         posts=mergeChannelPosts(posts,view.posts,channel);
-        if(posts.length>=24||round===2)break;
+        if(posts.length>=30||round===rounds-1)break;
         const seen=view.posts.map(p=>p.source_id);
         // Native wheel input only, on the feed; no background API.
         await page.mouse.move(650,530);

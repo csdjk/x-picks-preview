@@ -1,16 +1,16 @@
 import {motionEnter,motionPulse,motionShift,motionText,cancelMotion,cancelAllMotion,syncTabMotion} from './floating-window.js?v=2';
-import {mountFavorites} from "./favorites.js?v=2";
+import {mountFavorites} from "./favorites.js?v=3";
 import {mountComments} from "./comments.js?v=14";
 import {mountAnalytics} from "./analytics.js?v=5";
 import {feedbackURL, removeURL} from "./feedback.js?v=5";
 import {mountPublisher, withoutSourceLinks, withoutXHashtags} from "./publisher.js?v=12";
 import {mountXImport, mountAttachments} from "./x-import.js?v=2";
-import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=4";
+import {mountBatchHistory, historicalBatch, historyURL} from "./selection-history.js?v=5";
 import {mountGenerationPrompt} from "./generation-prompt.js?v=1";
 import {publications, publicationFor, refreshPublications, subscribePublications,
   rememberManualPublication, forgetManualPublication, historyEntry, historyConnection} from "./publication-history.js?v=2";
 
-const scopeLabels = {game: '游戏与开发', ai: 'AI', github: 'GitHub'};
+const scopeLabels = {game: '游戏与开发', ai: 'AI', art: '艺术', github: 'GitHub'};
 const mediaLabels = {image: '图片', video: '视频', gif: 'GIF', text: '纯文本'};
 const stateLabels = {skipped: '已跳过', posted: '已发送', partial: '部分发送'};
 const platformNames = {x: 'X', xhs: '小红书', douyin: '抖音', kuaishou: '快手', bilibili: 'B 站', channels: '视频号'};
@@ -1239,7 +1239,7 @@ function render({passive = false} = {}) {
   const pool = collection === 'favorites' ? favorites.entries() : collection === 'imports' ? xImports.entries() : collection === 'sent' ? sent : pending;
   for (const entry of pool) if (!searchIndex.has(entry.id) || cardEntries.get(entry.id) !== entry) searchIndex.set(entry.id, searchableText(entry));
   const candidates = pool.filter(entry =>
-    (scope === 'all' || entry.scope === scope || entry.repository?.domain === scope || (scope === 'github' && entry.repository))
+    (scope === 'all' || entry.scope === scope || (scope === 'art' && Boolean(entry.generation_prompt)) || entry.repository?.domain === scope || (scope === 'github' && entry.repository))
       && (media === 'all' || (entry.media?.type || 'text') === media || (media === 'video' && entry.media?.preview_video))
       && terms.every(term => searchIndex.get(entry.id).includes(term)));
   visible = candidates.filter(entry => matchesState(entry, state));
@@ -1351,11 +1351,11 @@ async function load(refresh = false, automatic = false, targetId = new URLSearch
     }
     const updated = new Date(batch.updated_at);
     const isToday = batch.date === dayKey(new Date());
-    get('title').textContent = targetId ? '历史精选' : isToday ? '今日精选' : '最近一期精选';
+    get('title').textContent = record?.status === 'partial' ? '阶段成果' : targetId ? '历史精选' : isToday ? '今日精选' : '最近一期精选';
     get('edition-date').dateTime = batch.date;
     get('edition-date').textContent = batch.date.replaceAll('-', ' / ');
     get('update').textContent = (isToday ? '' : dateFormatter.format(updated) + ' ') + clockFormatter.format(updated) + ' 更新'
-      + (targetId ? ' · ' + batch.items.length + ' 条' : '');
+      + (record?.status === 'partial' ? ' · 已核验 ' + batch.items.length + ' / '+(record.target||50)+' 条' : targetId ? ' · ' + batch.items.length + ' 条' : '');
     const editionChanged = batchEdition !== batch.updated_at;
     const old = new Map(entries.map(entry => [entry.id, entry]));
     entries = batch.items.map(next => {
@@ -1499,6 +1499,11 @@ const favorites=mountFavorites({
   }
 });
 window.addEventListener('focus',()=>void favorites.refresh());
+document.addEventListener('picks:partial-update',async event=>{
+  if(event.detail?.id!==batchId||!batchLoaded)return;
+  await batchHistory.refresh();
+  if(event.detail.id===batchId)await load(false,true,batchId);
+});
 const batchHistory = mountBatchHistory({
   href: batchHref,
   button:get('batch-history-open'), panel:get('batch-history-panel'),

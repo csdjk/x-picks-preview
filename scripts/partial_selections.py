@@ -58,7 +58,7 @@ class PartialSelections:
                 record = self.record(folder.name)
                 if record and retained(record["batch"]["date"], now):
                     yield record
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
 
     def asset(self, record, name):
@@ -104,7 +104,8 @@ class PartialSelections:
         require(set(media) == set(paths), "增量素材清单不一致")
         stamp = timestamp(single["updated_at"])
         now = datetime.now(BEIJING)
-        require(timestamp(base) < stamp <= now and stamp.date() == now.date(), "增量选题日期无效")
+        from selection_history import retained
+        require(timestamp(base) < stamp <= now and retained(single["date"], now), "增量选题日期无效")
         item = single["items"][0]
         with lease(folder / "write.lock") as acquired:
             require(acquired, "增量成果正在保存，请重试")

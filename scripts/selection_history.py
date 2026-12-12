@@ -213,6 +213,26 @@ class SelectionHistory:
             elif data["status"] == "completed" and data.get("result_edition") in ready_editions:
                 continue
             result["entries"].append(entry)
+        # Local-only incremental batches are separately addressable, never public releases.
+        from partial_selections import PartialSelections
+        partials = PartialSelections(self.directory)
+        completed_jobs = {row[4] for row in rows if row[2] and row[4]}
+        complete_editions = {row[1]["edition"] for row in rows if row[2]}
+        for record in partials.records(now):
+            if record["job_id"] in completed_jobs:
+                continue
+            batch = project(record["batch"], removed)
+            if batch["updated_at"] in complete_editions or not batch["items"]:
+                continue
+            attempt = next((row[1] for row in rows if row[4] == record["job_id"] and not row[2]), {})
+            entry = ready_entry(batch, record["id"], record["source"],
+                                media_base=f"{base_url}/api/selection/media/",
+                                manifest_url=f"{base_url}/api/selection/batch?id={record['id']}")
+            entry.update(status="partial", target=record["target"], updated_at=record["updated_at"],
+                         message=attempt.get("message", ""), phase=attempt.get("phase", ""),
+                         job_state=attempt.get("status", "running"))
+            result["entries"] = [row for row in result["entries"] if row["id"] != "attempt-" + record["job_id"]]
+            result["entries"].append(entry)
         result["entries"].sort(key=lambda item: (timestamp(item["updated_at"]), item["id"]), reverse=True)
         return result
 
@@ -227,6 +247,11 @@ class SelectionHistory:
         return batch, Path(row[2])
 
     def manifest(self, key, now=None, removed=()):
+        from partial_selections import PartialSelections
+        partial = PartialSelections(self.directory).record(key)
+        if partial is not None:
+            require(retained(partial["batch"]["date"], now), "增量批次已超过保留期限")
+            return project(partial["batch"], removed)
         return project(self._batch_row(key, now)[0], removed)
 
     def records(self, now=None):
@@ -251,6 +276,12 @@ class SelectionHistory:
         member = "media/" + name
         matching = [(entry, batch) for entry, batch in self.records(now)
                     if member in validate_manifest(batch)]
+        if not matching:
+            from partial_selections import PartialSelections
+            partials = PartialSelections(self.directory)
+            for record in partials.records(now):
+                if member in validate_manifest(record["batch"]):
+                    return partials.asset(record, name)
         require(matching, "历史素材已过期或不存在")
         target = self.cache / name
         if checked_file(target, name.split(".", 1)[0]) and target.resolve().parent == self.cache:

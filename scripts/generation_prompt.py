@@ -58,12 +58,12 @@ def art_prompt_block(item):
         validate_prompt(item.get("generation_prompt"), item.get("post"))
     except ValueError as error:
         return str(error)
-    if item.get("scope") != "ai" or item.get("ai_generated") is not True:
-        return "AI 艺术提示词选题须核实原图生成来源并标记 ai_generated=true"
-    if item.get("media_kind") != "official_screenshot" or not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", ""))):
-        return "AI 艺术提示词选题须保存作者原始成图和媒体指纹"
+    if item.get("scope") not in {"ai", "art"} or item.get("ai_generated") is not True:
+        return "AI 艺术提示词选题须核实作品生成来源并标记 ai_generated=true"
+    if item.get("media_kind") not in {"official_screenshot", "official_video"} or not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", ""))):
+        return "AI 艺术提示词选题须保存作者原始成图或成片和媒体指纹"
     if item.get("quality", {}).get("evidence_level") not in {"demonstrated", "comparison"}:
-        return "AI 艺术提示词须有作者成图与原始提示词的直接对应证据"
+        return "AI 艺术提示词须有作者作品与原始提示词的直接对应证据"
     return ""
 
 

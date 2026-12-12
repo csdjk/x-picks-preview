@@ -14,7 +14,7 @@ from batch import BEIJING, EVENT, require, timestamp
 
 WINDOW = timedelta(days=30)
 EXAMPLE_KEYS = ("id", "value", "topic", "scope", "date", "updated_at")
-SCOPES = {"game", "ai", "github"}
+SCOPES = {"game", "ai", "github", "art"}
 REPO = "https://api.github.com/repos/csdjk/x-picks-feedback"
 MARKER = "<!-- x-picks-feedback:v1 "
 
@@ -115,7 +115,7 @@ def observed_vote(connection, record):
         FROM pick_observations
         WHERE event = :id AND julianday(observed) < julianday(:end)
           AND julianday(observed) <= julianday(:updated_at)
-          AND json_extract(data, '$.scope') IN ('game', 'ai', 'github')
+          AND json_extract(data, '$.scope') IN ('game', 'ai', 'github', 'art')
           AND json_type(data, '$.topic') = 'text' AND length(json_extract(data, '$.topic')) BETWEEN 1 AND 110
           AND (:topic IS NULL OR (json_extract(data, '$.scope') = :scope AND json_extract(data, '$.topic') = :topic))
         ORDER BY julianday(observed) DESC, id DESC LIMIT 1

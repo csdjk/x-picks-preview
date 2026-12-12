@@ -6,12 +6,12 @@
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <title>X 每日选题</title>
-  <link rel="stylesheet" href="style.css?v=34">
+  <link rel="stylesheet" href="style.css?v=35">
   <link rel="stylesheet" href="analytics.css?v=3">
   <link rel="stylesheet" href="comments.css?v=9">
   <script type="application/json" id="media-sizes">{}</script>
-  <script type="module" src="app.js?v=50"></script>
-  <script type="module" src="regenerate.js?v=3"></script>
+  <script type="module" src="app.js?v=51"></script>
+  <script type="module" src="regenerate.js?v=4"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
@@ -57,7 +57,7 @@
     <div class="favorites-tools">
       <input type="search" data-favorites-query placeholder="搜索标题、正文、来源" aria-label="搜索收藏">
       <div class="favorites-filters">
-        <select data-favorites-scope aria-label="收藏题材"><option value="all">全部题材</option><option value="game">游戏与开发</option><option value="ai">AI</option><option value="github">GitHub</option></select>
+        <select data-favorites-scope aria-label="收藏题材"><option value="all">全部题材</option><option value="game">游戏与开发</option><option value="ai">AI</option><option value="art">艺术</option><option value="github">GitHub</option></select>
         <select data-favorites-state aria-label="收藏发布状态"><option value="all">全部状态</option><option value="unposted">未发布</option><option value="partial">部分发布</option><option value="posted">已发布</option></select>
         <select data-favorites-sort aria-label="收藏排序"><option value="newest">最近收藏</option><option value="oldest">最早收藏</option><option value="title">标题排序</option></select>
       </div>
@@ -81,7 +81,7 @@
 
         </div>
         <div class="batch-meta"><p id="update" aria-live="polite">正在读取选题…</p><a id="return-latest" class="return-latest" href="./" hidden>返回最新 ↗</a></div>
-        <p class="regenerate-status"><span id="regenerate-status" role="status" aria-live="polite" aria-atomic="true"></span> <a id="regenerate-local" href="http://127.0.0.1:18741/#regenerate" hidden>打开本机预览</a></p>
+        <p class="regenerate-status"><span id="regenerate-status" role="status" aria-live="polite" aria-atomic="true"></span> <a id="regenerate-partial" class="regenerate-partial" hidden>查看阶段成果</a> <a id="regenerate-local" href="http://127.0.0.1:18741/#regenerate" hidden>打开本机预览</a></p>
       </div>
 
           <div class="collection-row">
@@ -99,6 +99,7 @@
           <button type="button" data-scope="all" aria-pressed="true">全部</button>
           <button type="button" data-scope="game" aria-pressed="false">游戏与开发</button>
           <button type="button" data-scope="ai" aria-pressed="false">AI</button>
+          <button type="button" data-scope="art" aria-pressed="false">艺术</button>
           <button type="button" data-scope="github" aria-pressed="false">GitHub</button>
         </div>
         <div class="filter-tools filter-actions">

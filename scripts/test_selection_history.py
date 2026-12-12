@@ -63,6 +63,33 @@ class SelectionHistoryTests(unittest.TestCase):
         self.assertTrue(all(x["source"] == "scheduled" for x in index["entries"]))
         self.assertTrue(index["entries"][0]["manifest_url"].startswith("http://127.0.0.1:1234/api/selection/batch"))
 
+    def test_partial_batch_remains_readable_after_failure_and_separately_addressable(self):
+        from partial_selections import PartialSelections,partial_id
+        from draft_bridge import find_entry,open_asset
+        from datetime import datetime
+        stamp=datetime.now(BEIJING)-timedelta(minutes=1)
+        # Use a fully valid v7 entry, including the real asset fingerprint.
+        archive,old,media=package(self.root,stamp)
+        entry=old["items"][0]
+        entry.update(scope="art", repository=None, public_reason={"difference":"A complete visual work","takeaway":"Observe the composition"},
+                     showcase={"kind":"artwork","hook":"A clear visual composition","post":"https://x.com/artist/status/1234567890123456789","views":None,"observed_at":None},
+                     xhs={"title":"艺术作品","body":"看这张艺术作品。\n\n"+entry["url"],"tags":["艺术"]})
+        entry["sources"].append({"kind":"discovery","label":"Author post","url":entry["showcase"]["post"]})
+        entry["media"]["ai_generated"]=False
+        batch={**old,"version":7}
+        key=partial_id("a"*32)
+        store=PartialSelections(self.history.directory)
+        self.assertTrue(store.append("a"*32,"manual",batch,{entry["media"]["path"]:media},previous=set(),removed=(),base=(stamp-timedelta(hours=1)).isoformat()))
+        self.history.record_attempt("a"*32,"failed",phase="research",message="测试故障",started_at=stamp)
+        rows=self.history.index(base_url="http://127.0.0.1:18741")["entries"]
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows[0]["id"],rows[0]["status"],rows[0]["count"]),(key,"partial",1))
+        self.assertEqual(self.history.manifest(key),batch)
+        self.assertEqual(self.history.media(media.name).read_bytes(),media.read_bytes())
+        self.assertEqual(store.entry(batch["updated_at"],entry["id"])[1],entry)
+        self.assertEqual(self.history.all_batches(),[])
+        self.assertFalse(store.append("a"*32,"manual",batch,{entry["media"]["path"]:media},previous=set(),removed=(),base=(stamp-timedelta(hours=1)).isoformat()))
+
     def test_same_package_replay_does_not_create_an_extra_generation(self):
         archive, batch, _ = package(self.root, NOW)
         first = self.history.record_archive(archive, source="scheduled", now=NOW)

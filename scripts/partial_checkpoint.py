@@ -8,12 +8,51 @@ import sys
 import tempfile
 from pathlib import Path
 
-from batch import DAILY_TARGET, MAX_MANIFEST_BYTES, read_selection, require
+from batch import DAILY_TARGET, MAX_MANIFEST_BYTES, read_selection, require, validate_archive, validate_manifest
 from merge_selection import save
 from partial_selections import PartialSelections, partial_id
 
 PROJECT = Path(__file__).resolve().parents[1]
 SKILL = Path.home() / ".codex/skills/lcl-x-dev-picks"
+
+
+def check_copy(single, folder, skill):
+    manifest = folder / "manifest.json"
+    save(manifest, single)
+    result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(skill / "scripts/check_copy.py"), str(manifest)],
+                            cwd=folder, capture_output=True, timeout=45,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    require(result.returncode == 0, "文案校验未通过: " + result.stdout.decode("utf-8", errors="replace")[-300:])
+
+
+def recover_archive(job, source, base, previous, removed, *, skill=SKILL):
+    """Recover a previously built, sealed archive without publishing it."""
+    job = Path(job).resolve()
+    archive = job / "verified.zip"
+    if not archive.is_file():
+        return None
+    store = PartialSelections(job.parent.parent / "x-picks-selection-history")
+    key = partial_id(job.name)
+    old = store.record(key)
+    accepted = {item["id"] for item in old["batch"]["items"]} if old else set()
+    diagnostics = {}
+    # validate_archive verifies all original hashes before extracting to a private directory.
+    with tempfile.TemporaryDirectory(prefix="recovery-", dir=job) as temporary:
+        folder = Path(temporary)
+        batch = validate_archive(archive, site=folder)
+        for item in batch["items"]:
+            if item["id"] in accepted or item["id"] in removed:
+                continue
+            single = {**batch, "items": [item]}
+            try:
+                check_copy(single, folder, skill)
+                paths = {name: folder / name for name in validate_manifest(single)}
+                if store.append(job.name, source, single, paths, previous=previous, removed=removed, base=base):
+                    accepted.add(item["id"])
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+                diagnostics[item["id"]] = str(error)[:350]
+        save(job / "archive-recovery-diagnostics.json", {"accepted": len(accepted), "pending": diagnostics})
+    return store.record(key)
 
 
 def checkpoint(job, source, base, previous, removed, *, skill=SKILL, stop=None):
@@ -53,12 +92,7 @@ def checkpoint(job, source, base, previous, removed, *, skill=SKILL, stop=None):
                 batch, paths = read_selection(single_spec, work.resolve(), skill.resolve(), rules, require_copy_review=True)
                 if len(batch["items"]) != 1:
                     continue
-                manifest = folder / "manifest.json"
-                save(manifest, batch)
-                result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(skill / "scripts/check_copy.py"), str(manifest)],
-                                        cwd=folder, capture_output=True, timeout=45,
-                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                require(result.returncode == 0, "文案校验未通过")
+                check_copy(batch, folder, skill)
                 if store.append(job.name, source, batch, paths, previous=previous, removed=banned, base=base):
                     accepted.add(event)
                     print("CHECKPOINT", len(accepted), event, flush=True)

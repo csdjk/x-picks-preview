@@ -32,6 +32,14 @@ class HostResearchTests(unittest.TestCase):
         self.put(self.job/"host-space.json",{"owner":host.OWNER,"job_id":JOB,"state":"closed","space_id":17})
     def put(self,path,value):
         path.write_text(json.dumps(value),encoding="utf8")
+    def test_legacy_partial_progress_string_is_not_a_browser_blocker(self):
+        self.put(self.work/"progress.json", {"completed":36,"target":50,"stage":"partial_verified","blocked":"尚缺14条作品","space_id":17})
+        with patch("draft_bridge.ego_browser",return_value=Path("fixture-ego.exe")), patch("host_research.subprocess.run",return_value=SimpleNamespace(returncode=0)):
+            result=host.acquire_host_evidence(self.job,self.work)
+        self.assertEqual(result["state"],"ready")
+        self.assertEqual(regenerate.research_block(self.work),"")
+        self.assertEqual(json.loads((self.work/"progress.json").read_text(encoding="utf8"))["completed"],36)
+
     def test_bootstrap_failure_is_not_a_real_permission_handoff(self):
         self.assertTrue(host.bootstrap_block(self.progress))
         self.assertEqual(regenerate.research_block(self.work),"")
